@@ -108,13 +108,15 @@ class Step:
     code: dict
     tests: list
 
-    def fingerprint(self):
+    def evidence_fingerprint(self):
         return (
-            self.claims,
             self.source.split(":")[0] if self.code else self.source,
             list(self.code.values()),
             [(t["label"], t["source"].split(":")[0], list(t["lines"].values())) for t in self.tests],
         )
+
+    def fingerprint(self):
+        return (self.claims, *self.evidence_fingerprint())
 
 
 def _snapshot(root, tree):
@@ -160,12 +162,57 @@ def _snapshot(root, tree):
     return steps, files, manual
 
 
+def _changed_fields(current, previous):
+    return {k: v for k, v in current.items() if k not in previous or v != previous[k]}
+
+
+def _claim_difference(current, previous):
+    """Compare node properties by key and lists of strings by value, ignoring position."""
+    result = {}
+    for key, value in _changed_fields(current, previous).items():
+        old = previous.get(key)
+        if isinstance(value, dict) and isinstance(old, dict):
+            value = _claim_difference(value, old)
+        elif isinstance(value, list) and isinstance(old, list):
+            value = [text for text in value if text not in old]
+        if value or key not in previous:
+            result[key] = value
+    return result
+
+
+def _edited_claims(current, previous):
+    added = _claim_difference(current, previous)
+    if any(added.values()):
+        return added
+    # A pure reorder or deletion has no new text. Prefer the remaining affected fields.
+    remaining = _changed_fields(current, previous)
+    return remaining if any(remaining.values()) else current
+
+
 @dataclass
 class Change(Step):
     previous: Step | None
 
+    def _claim_scope(self) -> tuple[dict, bool]:
+        before = self.previous
+        if (
+            before
+            and self.claims != before.claims
+            and self.evidence_fingerprint() == before.evidence_fingerprint()
+        ):
+            return _edited_claims(self.claims, before.claims), True
+        return self.claims, False
+
+    def review_scope(self) -> tuple[dict, list[str]]:
+        """Only these claims and test labels can support a finding."""
+        claims, claims_only = self._claim_scope()
+        return claims, [] if claims_only else [t["label"] for t in self.tests]
+
     def payload(self):
         before = self.previous
+        claims, claims_only = self._claim_scope()
+        context = _claim_difference(self.claims, claims)
+        previous_claims = _changed_fields(before.claims, self.claims) if before else {}
         diff = (
             difflib.unified_diff(
                 list(before.code.values()),
@@ -179,14 +226,14 @@ class Change(Step):
         )
         return {
             "id": self.id,
-            "claims": self.claims,
+            "claims": claims,
+            "claims_only": claims_only,
+            "context": context,
             "source": self.source,
             "lines": self.code,
             "code_diff": list(diff),
             "tests": self.tests,
-            "previous_claims": {k: v for k, v in before.claims.items() if v != self.claims[k]}
-            if before
-            else {},
+            "previous_claims": _claim_difference(previous_claims, context),
         }
 
 
