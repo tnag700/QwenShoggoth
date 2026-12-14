@@ -1,0 +1,30 @@
+name: Semantic evidence replay
+
+on:
+  push:
+    branches: [test/semantic-accuracy-20261214]
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: github.repository == 'tnag700/QwenShoggoth' && github.actor == 'tnag700' && vars.FLOW_SEMANTIC_REVIEW != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(vars.FLOW_SEMANTIC_TIMEOUT_MINUTES || '15') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate the review pipeline offline
+        run: |
+          python3 -B -m unittest discover -s tools/semantic_review -p 'test_*.py'
+          python3 -B replay_accuracy.py
+      - name: Recheck the public sample twice and reverse the three retry claims
+        env:
+          FLOW_SEMANTIC_MAX_CALLS: ${{ vars.FLOW_SEMANTIC_MAX_CALLS }}
+          FLOW_SEMANTIC_MAX_BYTES: ${{ vars.FLOW_SEMANTIC_MAX_BYTES }}
+          FLOW_SEMANTIC_MAX_TOKENS: ${{ vars.FLOW_SEMANTIC_MAX_TOKENS }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: python3 -B replay_accuracy.py --send
