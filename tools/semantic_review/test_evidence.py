@@ -4,9 +4,10 @@ import json
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
-from evidence import collect, merge_revision
+from evidence import Change, Step, collect, merge_revision
 
 SOURCE = "src/Core/Retry.cs"
 TEST = "tests/RetryTests.cs"
@@ -45,6 +46,113 @@ def scenario():
         "notes": ["Проверить отмену"],
         "tests": [{"label": "Только одна попытка.", "source": TEST + ":1"}],
     }
+
+
+class ScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.test = {"label": "Одна попытка", "source": TEST + ":1", "lines": {1: "Assert.Single(calls);"}}
+        self.base = Step(
+            "retry/01",
+            GRAPH,
+            {"description": "Исходное описание", "notes": ["Отмена"]},
+            SOURCE + ":2",
+            {2: "Retry();"},
+            [self.test],
+        )
+        self.change = Change(**vars(self.base), previous=self.base)
+        self.change.claims = {**self.base.claims, "description": "Новое описание"}
+
+    def test_only_edited_claims_are_targets_even_when_the_ranges_move(self):
+        moved = replace(
+            self.change,
+            source=SOURCE + ":3",
+            code={3: "Retry();"},
+            tests=[{**self.test, "source": TEST + ":4", "lines": {4: "Assert.Single(calls);"}}],
+        )
+        payload = moved.payload()
+        self.assertEqual(payload["claims"], {"description": "Новое описание"})
+        self.assertEqual(moved.review_scope(), (payload["claims"], []))
+        self.assertIs(payload["claims_only"], True)
+        self.assertEqual(payload["context"], {"notes": ["Отмена"]})
+        self.assertEqual(payload["previous_claims"], {"description": "Исходное описание"})
+        self.assertEqual(payload["tests"], moved.tests)
+        self.assertEqual(payload["lines"], moved.code)
+        self.assertEqual(payload["code_diff"], [])
+
+    def test_all_claims_changed_and_new_fields_still_exclude_test_labels(self):
+        claims = {"description": "Новое описание", "notes": ["Повтор"], "owner": "Клиент"}
+        change = replace(self.change, claims=claims)
+        self.assertEqual(change.review_scope(), (claims, []))
+        payload = change.payload()
+        self.assertIs(payload["claims_only"], True)
+        self.assertEqual(payload["context"], {})
+        self.assertEqual(payload["previous_claims"], self.base.claims)
+
+    def test_only_new_list_entries_and_edited_node_properties_are_targets(self):
+        before = {
+            "notes": ["Отмена", "Повтор"],
+            "interfaces": ["IClient"],
+            "from": {"name": "Клиент", "type": "Client"},
+            "to": {"name": "Сервер", "type": "Server"},
+        }
+        after = {
+            "notes": ["Повтор", "Таймаут", "Отмена"],
+            "interfaces": ["IClient", "ITimer"],
+            "from": {"name": "Таймер", "type": "Client"},
+            "to": {"name": "Сервер", "type": "Remote"},
+        }
+        change = replace(self.change, claims=after, previous=replace(self.base, claims=before))
+        targets = {
+            "notes": ["Таймаут"],
+            "interfaces": ["ITimer"],
+            "from": {"name": "Таймер"},
+            "to": {"type": "Remote"},
+        }
+        self.assertEqual(change.review_scope(), (targets, []))
+        payload = change.payload()
+        self.assertEqual(payload["claims"], targets)
+        self.assertEqual(
+            payload["context"],
+            {
+                "notes": ["Повтор", "Отмена"],
+                "interfaces": ["IClient"],
+                "from": {"type": "Client"},
+                "to": {"name": "Сервер"},
+            },
+        )
+        self.assertEqual(payload["previous_claims"], {"from": {"name": "Клиент"}, "to": {"type": "Server"}})
+
+    def test_reorder_or_removal_without_new_text_has_no_review_targets(self):
+        before = replace(self.base, claims={"notes": ["Отмена", "Повтор"], "owner": "Клиент"})
+        for notes in (["Повтор", "Отмена"], ["Повтор"], []):
+            with self.subTest(notes=notes):
+                claims = {**before.claims, "notes": notes}
+                change = replace(self.change, claims=claims, previous=before)
+                self.assertEqual(change.review_scope(), ({}, []))
+                payload = change.payload()
+                self.assertIs(payload["claims_only"], True)
+                self.assertEqual(payload["claims"], {})
+                self.assertEqual(payload["context"], claims)
+
+    def test_new_steps_and_changes_to_evidence_keep_the_full_scope(self):
+        for patch in (
+            {"previous": None},
+            {"code": {2: "Cancel();"}},
+            {"source": "src/Other.cs:2"},
+            {"tests": [{**self.test, "label": "Две попытки"}]},
+            {"tests": [{**self.test, "source": "tests/Other.cs:1"}]},
+            {"tests": [{**self.test, "lines": {1: "Assert.Empty(calls);"}}]},
+            {"tests": []},
+        ):
+            with self.subTest(patch=patch):
+                change = replace(self.change, **patch)
+                labels = [test["label"] for test in change.tests]
+                self.assertEqual(change.review_scope(), (change.claims, labels))
+                payload = change.payload()
+                self.assertIs(payload["claims_only"], False)
+                self.assertEqual(payload["claims"], change.claims)
+                self.assertEqual(payload["context"], {})
+                self.assertEqual(payload["tests"], change.tests)
 
 
 class Repo(unittest.TestCase):
@@ -115,14 +223,25 @@ class EvidenceTests(Repo):
     def test_doc_only_and_test_only_changes(self):
         self.doc["edges"][0]["description"] = "После выдачи данных запрос повторяется."
         changed = self.change()
-        self.assertEqual(len(changed.items), 1)
+        (item,) = changed.items
+        self.assertEqual(item.review_scope(), ({"description": self.doc["edges"][0]["description"]}, []))
         self.base = changed.head
         self.write(TEST, "Assert.Equal(2, count);")
         changed = self.change()
-        self.assertIn("Assert.Equal(2", str(changed.items[0].payload()))
+        (item,) = changed.items
+        self.assertEqual(item.review_scope(), (item.claims, [self.doc["tests"][0]["label"]]))
+        self.assertIn("Assert.Equal(2", str(item.payload()))
         self.base = changed.head
         self.doc["invariant"] = "Возможны дубли."
-        self.assertEqual(len(self.change().items), 1)
+        (item,) = self.change().items
+        self.assertEqual(item.review_scope(), ({"invariant": "Возможны дубли."}, []))
+
+    def test_removal_without_new_text_keeps_the_step_in_the_plan(self):
+        self.doc["interfaces"] = []
+        (item,) = self.change().items
+        self.assertEqual(item.id, "retry/01")
+        self.assertEqual(item.review_scope(), ({}, []))
+        self.assertIs(item.payload()["claims_only"], True)
 
     def test_unchanged_range_moved_and_outside_source(self):
         self.write(SOURCE, "// new line\n\nif (!yieldedAny)\n    Retry();")
