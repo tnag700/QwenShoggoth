@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from http.client import HTTPException, HTTPSConnection
 
-MODEL = "~deepseek/deepseek-flash-latest"
+MODEL = "qwen/qwen4-35b-a3b"
 _MAX_RESPONSE = 128 * 1024
 
 
@@ -71,12 +71,12 @@ def _completion(data: bytes, key: str) -> Completion:
         cost = _usage_cost(envelope)
         choice = envelope["choices"][0]
         if "error" in envelope or "error" in choice or choice["finish_reason"] != "stop":
-            raise ProviderError("Генерация DeepSeek не завершилась штатно", cost=cost)
+            raise ProviderError("Генерация модели не завершилась штатно", cost=cost)
         content = choice["message"]["content"]
     except (ValueError, KeyError, TypeError, IndexError, RecursionError):
         raise ProviderError("Некорректный формат ответа OpenRouter", cost=cost) from None
     if not isinstance(content, str) or not content.strip():
-        raise ProviderError("Нет текста ответа DeepSeek", cost=cost)
+        raise ProviderError("Нет текста ответа модели", cost=cost)
     if key in content:
         raise ProviderError("Ответ OpenRouter отклонён", cost=cost)
     return Completion(content, cost)

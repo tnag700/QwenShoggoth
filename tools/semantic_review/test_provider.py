@@ -59,7 +59,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(call.kwargs["headers"]["Content-Type"], "application/json")
         body = call.kwargs["body"]
         self.assertNotIn(KEY.encode(), body)
-        self.assertEqual(MODEL, "~deepseek/deepseek-flash-latest")
+        self.assertEqual(MODEL, "qwen/qwen4-35b-a3b")
         self.assertEqual(
             json.loads(body),
             {

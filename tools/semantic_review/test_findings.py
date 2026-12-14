@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 from evidence import Change, Plan
 from provider import Completion
-from review import evaluate, markdown
+from review import _messages, evaluate, markdown
 
 UI = {
     10: "// действует немедленно, без рестарта хоста.",
@@ -48,6 +48,32 @@ def run_case(description, code, number, quote, **fields):
 
 
 class FindingTests(unittest.TestCase):
+    def test_messages_distinguish_rewording_from_an_implementation_change(self):
+        item = Change(
+            "sample/01",
+            "graph/sample.json",
+            {"owner": "shared", "description": "current"},
+            "src/File.cs:1-1",
+            {1: "Run();"},
+            [],
+            None,
+        )
+        item.previous = replace(item, claims={**item.claims, "description": "removed"})
+
+        def body():
+            return json.loads(_messages(item, 65536)[1]["content"])
+
+        packet = body()
+        self.assertEqual(packet["claims"], {"description": "current"})
+        self.assertNotIn("removed", str(packet))
+        self.assertNotIn("shared", str(packet))
+        self.assertEqual(packet["lines"], {"1": "Run();"})
+        item.code = {1: "Stop();"}
+        full = body()
+        self.assertIn("removed", str(full))
+        self.assertIn("shared", str(full))
+        self.assertIn("Run();", str(full["code_diff"]))
+
     def test_missing_status_is_an_invalid_reply_not_a_crash(self):
         item = Change("sample/01", "graph/sample.json", {}, "src/File.cs:1-1", {}, [], None)
         send = Mock(return_value=Completion('{"reason":"missing status"}', Decimal("0.001")))
@@ -108,6 +134,12 @@ class FindingTests(unittest.TestCase):
         for claim in ("Один счётчик на весь ход.", "Счётчик начинается с 0."):
             with self.subTest(claim=claim):
                 result = run_case(claim, COUNTER, 21, COUNTER[21], basis="initial_value")
+                self.assertEqual(result["results"][0]["status"], "uncertain")
+
+    def test_initial_value_requires_the_actual_literal_in_the_quote(self):
+        for number, quote in ((22, "while"), (21, "attempts"), (21, "attempts =")):
+            with self.subTest(quote=quote):
+                result = run_case("Счётчик начинается с 10.", COUNTER, number, quote, basis="initial_value")
                 self.assertEqual(result["results"][0]["status"], "uncertain")
 
     def test_support_is_checked_against_another_executable_line(self):
