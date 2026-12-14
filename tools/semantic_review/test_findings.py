@@ -156,6 +156,15 @@ class FindingTests(unittest.TestCase):
                 result = run_case("Счётчик начинается с 10.", COUNTER, number, quote, basis="initial_value")
                 self.assertEqual(result["results"][0]["status"], "uncertain")
 
+    def test_typed_and_annotated_initializers_prove_a_value_but_not_its_lifetime(self):
+        for line in ("var attempts = 0L;", "let attempts: number = 0;", "int attempts = 0; /* once */"):
+            with self.subTest(line=line):
+                code = {21: line}
+                initial = run_case("Счётчик начинается с 10.", code, 21, line, basis="initial_value")
+                self.assertEqual(initial["results"][0]["status"], "conflict")
+                scope = run_case("Счётчик сохраняется весь ход.", code, 21, line)
+                self.assertEqual(scope["results"][0]["status"], "uncertain")
+
     def test_support_is_checked_against_another_executable_line(self):
         for number, quote, status in (
             (22, "while (false)", "error"),
