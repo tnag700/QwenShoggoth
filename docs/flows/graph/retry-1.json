@@ -86,7 +86,7 @@
    "kind": "error",
    "label": "При сетевом сбое до данных",
    "contract": "RetryingLlmClient.StreamAsync → MoveNextAsync() · IsRetryable(exception, cancellationToken)",
-   "description": "Внутри вызова модели клиент может повторить запрос при сетевом сбое, обрыве или таймауте до первого фрагмента. HTTP-статус, отмена пользователя и сбой после выданного фрагмента проходят выше.",
+   "description": "После первого выданного фрагмента клиент всё ещё может повторить запрос при сетевом сбое, если остались попытки.",
    "source": "src/Shoggoth.Core/Llm/RetryingLlmClient.cs:30-87"
   },
   {

@@ -758,7 +758,7 @@ footer{margin-top:26px;padding-top:15px;border-top:1px solid var(--line);color:v
 <li data-transition="retry.3"><h3>При сетевом сбое до данных</h3>
 <p>Повтор запроса (RetryingLlmClient) → Повтор запроса (RetryingLlmClient) · Особый случай</p>
 <code>RetryingLlmClient.StreamAsync → MoveNextAsync() · IsRetryable(exception, cancellationToken)</code>
-<p>Внутри вызова модели клиент может повторить запрос при сетевом сбое, обрыве или таймауте до первого фрагмента. HTTP-статус, отмена пользователя и сбой после выданного фрагмента проходят выше.</p>
+<p>После первого выданного фрагмента клиент всё ещё может повторить запрос при сетевом сбое, если остались попытки.</p>
 <code class="thin">src/Shoggoth.Core/Llm/RetryingLlmClient.cs:30-87</code></li>
 <li data-transition="retry.4"><h3>При переполнении контекста</h3>
 <p>Цикл (AgentLoop) → Супервайзер (AgentSupervisor) · Особый случай</p>
@@ -4793,7 +4793,7 @@ footer{margin-top:26px;padding-top:15px;border-top:1px solid var(--line);color:v
      6,
      "При сетевом сбое до данных",
      "RetryingLlmClient.StreamAsync → MoveNextAsync() · IsRetryable(exception, cancellationToken)",
-     "Внутри вызова модели клиент может повторить запрос при сетевом сбое, обрыве или таймауте до первого фрагмента. HTTP-статус, отмена пользователя и сбой после выданного фрагмента проходят выше.",
+     "После первого выданного фрагмента клиент всё ещё может повторить запрос при сетевом сбое, если остались попытки.",
      "src/Shoggoth.Core/Llm/RetryingLlmClient.cs:30-87",
      "error"
     ],
