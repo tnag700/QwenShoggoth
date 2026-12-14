@@ -3,12 +3,13 @@
 import json
 import re
 import unicodedata
+from dataclasses import asdict
+from decimal import Decimal
 from urllib.parse import quote
 
+from limits import DEFAULT_LIMITS
 from provider import MODEL, ProviderError, complete
 
-MAX_CALLS = 3
-MAX_BYTES = 32768
 SECRET = re.compile(
     r"sk-(?:or-v1-|proj-)?[\w-]{20,}|gh[pousr]_[\w-]{20,}|github_pat_|-----BEGIN [\w ]*PRIVATE KEY|Bearer\s+[\w.-]{16,}",
     re.IGNORECASE,
@@ -85,46 +86,83 @@ def _verdict(raw, item, key):
     return row
 
 
-def _messages(item):
+def _messages(item, max_bytes):
     content = json.dumps(item.payload(), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if SECRET.search(content) or len((PROMPT + content).encode("utf8")) > MAX_BYTES:
+    if SECRET.search(content) or len((PROMPT + content).encode("utf8")) > max_bytes:
         return None
     return [{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]
 
 
-def evaluate(plan, *, key="", preview=False, send=complete):
+def _request(result, item, messages, key, send, limits):
+    try:
+        reply = send(messages, key=key, max_tokens=limits.max_tokens)
+    except ProviderError as error:
+        result.update(status="error", reason=str(error))
+        return error.cost, "Запросы остановлены после ошибки OpenRouter."
+    # A rejected verdict can still be billed. Only the provider envelope carries usage.
+    try:
+        result.update(_verdict(reply.content, item, key))
+    except (TypeError, ValueError, RecursionError):
+        result.update(status="error", reason="Ответ или цитата не прошли проверку.")
+    return reply.cost, ""
+
+
+def _account(costs):
+    known = [cost for cost in costs if cost is not None]
+    subtotal = format(sum(known, Decimal(0)), "f")
+    return {
+        "calls": len(costs),
+        "priced_calls": len(known),
+        "known_cost_usd": subtotal,
+        "cost_usd": subtotal if len(costs) == len(known) else None,
+    }
+
+
+def evaluate(plan, *, key="", preview=False, send=complete, limits=DEFAULT_LIMITS):
     results = []
-    calls = 0
-    stop = "Предпросмотр без модели." if preview else "" if key else "OPENROUTER_API_KEY недоступен."
+    costs = []
+    selected = 0
+    stop = "" if preview or key else "OPENROUTER_API_KEY недоступен."
     for item in plan.items:
         result = {"id": item.id, "doc": item.document, "source": item.source, "status": "skipped"}
         results.append(result)
-        if stop or calls >= MAX_CALLS:
+        if stop or selected >= limits.max_calls:
             result["reason"] = stop or "Достигнут лимит запросов."
             continue
-        messages = _messages(item)
-        if not messages or key in messages[1]["content"]:
+        messages = _messages(item, limits.max_bytes)
+        if not messages or (key and key in messages[1]["content"]):
             result["reason"] = "Слишком большой пакет или возможный секрет."
             continue
-        calls += 1
-        try:
-            result.update(_verdict(send(messages, key=key), item, key))
-        except ProviderError as error:
-            result.update(status="error", reason=str(error))
-            stop = "Запросы остановлены после ошибки OpenRouter."
-        except (TypeError, ValueError, RecursionError):
-            result.update(status="error", reason="Ответ или цитата не прошли проверку.")
+        selected += 1
+        if preview:
+            result.update(selected=True, reason="Отобрано для отправки. Предпросмотр без модели.")
+            continue
+        cost, stop = _request(result, item, messages, key, send, limits)
+        costs.append(cost)
     resolved = sum(r["status"] in ("ok", "conflict") for r in results)
     return {
         "base": plan.base,
         "revision": plan.head,
         "model": MODEL,
-        "calls": calls,
+        "limits": asdict(limits),
+        **_account(costs),
+        **({"planned_calls": selected} if preview else {}),
         "results": results,
         "skipped": plan.skipped,
         "outside": plan.outside,
         "complete": resolved == len(results) and not plan.skipped and not plan.outside,
     }
+
+
+def cost_line(report):
+    if report["cost_usd"] is not None:
+        return f"Стоимость запуска по данным OpenRouter — **{report['cost_usd']} USD**."
+    if not report["priced_calls"]:
+        return "Стоимость запуска неизвестна. Данные OpenRouter неполные."
+    return (
+        f"Стоимость запуска неполная. Учтено **{report['known_cost_usd']} USD** "
+        f"за {report['priced_calls']} из {report['calls']} запросов."
+    )
 
 
 def _location(row, repo, revision):
@@ -136,7 +174,7 @@ def _location(row, repo, revision):
     return f"[{row['id']}]({root}{quote(row['doc'])}) · [код, строка {line}]({root}{quote(path)}#L{line})"
 
 
-def markdown(report, repo=None):
+def markdown(report, repo=None, *, brief=False):
     rows = report["results"]
     total = len(rows) + len(report["skipped"])
     resolved = sum(r["status"] in ("ok", "conflict") for r in rows)
@@ -145,8 +183,18 @@ def markdown(report, repo=None):
         "### Семантическое ревью карты",
         "",
         f"`{report['base'][:8]}` → `{report['revision'][:8]}` · `{MODEL}` · запросов {report['calls']}",
+        "",
+        cost_line(report),
+        "",
         f"Проверено шагов **{resolved}/{total}** · возможных противоречий **{conflicts}**.",
     ]
+    limits = report["limits"]
+    lines.append(
+        f"Лимиты — {limits['max_calls']} запросов, {limits['max_bytes']} байт на вход, "
+        f"{limits['max_tokens']} токенов на ответ."
+    )
+    if "planned_calls" in report:
+        lines.append(f"Предпросмотр без отправки. Планируется запросов — {report['planned_calls']}.")
     if not total:
         lines.append("Изменений в связанных фрагментах и описаниях нет. Модель не вызывалась.")
     if not report["complete"]:
@@ -162,8 +210,10 @@ def markdown(report, repo=None):
         "uncertain": "Недостаточно данных",
         "skipped": "Пропущено",
     }
-    ordered = sorted(rows, key=lambda row: row["status"] == "skipped")
-    for row in ordered[:12]:
+    priority = {"conflict": 0, "error": 1, "uncertain": 2, "ok": 3, "skipped": 4}
+    ordered = sorted(rows, key=lambda row: priority[row["status"]])
+    limit = 12 if brief else max(12, limits["max_calls"])
+    for row in ordered[:limit]:
         lines.extend(["", f"**{labels[row['status']]}** · {_location(row, repo, report['revision'])}"])
         if row["status"] == "ok":
             continue
@@ -173,7 +223,9 @@ def markdown(report, repo=None):
         # Keep model and contributor text inert in Markdown, including mentions.
         text = "\n".join([*proof, row["reason"]]).replace("`", "ˋ").replace("@", "＠")
         lines.extend(["", "```text", text, "```"])
-    if len(ordered) > 12:
-        lines.append(f"Ещё шагов вне краткого отчёта — {len(ordered) - 12}.")
+    if len(ordered) > limit:
+        lines.append(f"Ещё шагов вне отчёта — {len(ordered) - limit}.")
+        if brief and report["calls"] > limit:
+            lines.append("Результаты всех запросов доступны в сводке Actions.")
     lines.extend(["", "Проверьте вывод по коду. Бот не запускает тесты и не утверждает PR."])
     return "\n".join(lines) + "\n"

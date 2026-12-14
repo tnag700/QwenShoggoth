@@ -21,7 +21,7 @@ jobs:
       github.event.repository.private == false &&
       vars.FLOW_SEMANTIC_REVIEW != 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: ${{ fromJSON(vars.FLOW_SEMANTIC_TIMEOUT_MINUTES || '15') }}
     steps:
       # For workflow_run github.sha is from the default branch. Never check out PR code here.
       - uses: actions/checkout@v7
@@ -31,6 +31,9 @@ jobs:
 
       - name: Сверить описание шагов с исходниками и тестами
         env:
+          FLOW_SEMANTIC_MAX_CALLS: ${{ vars.FLOW_SEMANTIC_MAX_CALLS }}
+          FLOW_SEMANTIC_MAX_BYTES: ${{ vars.FLOW_SEMANTIC_MAX_BYTES }}
+          FLOW_SEMANTIC_MAX_TOKENS: ${{ vars.FLOW_SEMANTIC_MAX_TOKENS }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: python3 -B tools/semantic_review/check.py --github

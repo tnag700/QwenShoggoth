@@ -2,10 +2,12 @@
 
 import json
 import unittest
+from dataclasses import FrozenInstanceError
+from decimal import Decimal
 from http.client import IncompleteRead
 from unittest.mock import patch
 
-from provider import MODEL, ProviderError, complete
+from provider import MODEL, Completion, ProviderError, complete
 
 KEY = "test-secret"
 MESSAGES = [{"role": "user", "content": "пример входа"}]
@@ -19,6 +21,11 @@ def envelope(content, reason="stop"):
     ).encode()
 
 
+def billed(body: bytes, cost: bytes) -> bytes:
+    # Keep numeric tokens exact, including values outside binary float range.
+    return b'{"usage":{"cost":' + cost + b"}," + body[1:]
+
+
 class ProviderTests(unittest.TestCase):
     def setUp(self):
         mocked = patch("provider.HTTPSConnection")
@@ -29,14 +36,21 @@ class ProviderTests(unittest.TestCase):
         self.response.status = 200
         self.response.read.return_value = envelope("проверено")
 
-    def fail_safely(self):
+    def request(self):
+        return complete(MESSAGES, key=KEY, max_tokens=731)
+
+    def fail_safely(self, expected_cost=None):
         with self.assertRaises(ProviderError) as error:
-            complete(MESSAGES, key=KEY)
+            self.request()
         for marker in (KEY, "пример входа", "remote-data"):
             self.assertNotIn(marker, str(error.exception))
+        self.assertEqual(error.exception.cost, expected_cost)
 
     def test_single_fixed_post_and_bounded_content(self):
-        self.assertEqual(complete(MESSAGES, key=KEY), "проверено")
+        result = self.request()
+        self.assertEqual(result, Completion("проверено"))
+        with self.assertRaises(FrozenInstanceError):
+            result.content = "changed"
         self.connect.assert_called_once_with("openrouter.ai", timeout=60)
         self.client.request.assert_called_once()
         call = self.client.request.call_args
@@ -51,7 +65,7 @@ class ProviderTests(unittest.TestCase):
             {
                 "model": MODEL,
                 "messages": MESSAGES,
-                "max_tokens": 2200,
+                "max_tokens": 731,
                 "temperature": 0,
                 "response_format": {"type": "json_object"},
                 "reasoning": {"enabled": False},
@@ -61,10 +75,61 @@ class ProviderTests(unittest.TestCase):
         self.response.read.assert_called_once_with(LIMIT + 1)
         self.client.close.assert_called_once()
 
+    def test_exact_cost_only_from_provider_usage(self):
+        content = '{"status":"ok","usage":{"cost":999}}'
+        for token in (b"0", b"-0.0", b"2", b"3e-18", b"999999.123456789012345678"):
+            with self.subTest(token=token):
+                self.response.read.return_value = billed(envelope(content), token)
+                result = self.request()
+                self.assertEqual(result.content, content)
+                self.assertIsInstance(result.cost, Decimal)
+                self.assertEqual(result.cost, Decimal(token.decode()))
+                self.assertFalse(result.cost.is_signed())
+
+        self.response.read.return_value = b'{"cost":999,"usage":null,' + envelope(content)[1:]
+        self.assertIsNone(self.request().cost)
+
+    def test_bad_cost_does_not_discard_review(self):
+        for token in (
+            b"null",
+            b"true",
+            b"false",
+            b'"0.001"',
+            b"[]",
+            b"{}",
+            b"-0.0001",
+            b"NaN",
+            b"Infinity",
+            b"-Infinity",
+            b"1000000",
+            b"1e-19",
+            b"1e99999",
+            b"0e99999",
+            b"0e-99999",
+            b"1e999999999999999999999",
+            b"1" * 5000,
+        ):
+            with self.subTest(token=token[:32]):
+                self.response.read.return_value = billed(envelope("проверено"), token)
+                self.assertEqual(self.request(), Completion("проверено"))
+
+    def test_rejected_review_retains_known_cost(self):
+        for body in (
+            b'{"error":"remote-data"}',
+            b'{"choices":[]}',
+            envelope(None),
+            envelope(" "),
+            envelope(f"remote-data {KEY}"),
+            envelope("remote-data", "length"),
+        ):
+            with self.subTest(body=body):
+                self.response.read.return_value = billed(body, b"0.00000891")
+                self.fail_safely(Decimal("0.00000891"))
+
     def test_invalid_key_never_sent(self):
         for key in ("", " ", "line\r\ninjection", "key value", "не-ASCII"):
             with self.subTest(key=key), self.assertRaises(ProviderError):
-                complete(MESSAGES, key=key)
+                complete(MESSAGES, key=key, max_tokens=731)
         self.connect.assert_not_called()
 
     def test_redirect_rate_limit_and_http_failure_never_follow_or_retry(self):

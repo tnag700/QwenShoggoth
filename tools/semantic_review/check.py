@@ -8,8 +8,9 @@ from pathlib import Path
 
 from bot import Bot, BotError
 from evidence import collect, git, merge_revision
+from limits import DEFAULT_LIMITS, Limits, LimitsError
 from provider import complete
-from review import evaluate, markdown
+from review import cost_line, evaluate, markdown
 
 
 def fetch_merge(root, repo, number):
@@ -27,7 +28,7 @@ def fetch_merge(root, repo, number):
     return "FETCH_HEAD"
 
 
-def run_bot(root, bot, event, key, *, send=complete):
+def run_bot(root, bot, event, key, *, send=complete, limits=DEFAULT_LIMITS):
     if not key:
         return "Семантическое ревью отключено. Секрет OPENROUTER_API_KEY не задан."
     target = bot.target(event)
@@ -35,15 +36,20 @@ def run_bot(root, bot, event, key, *, send=complete):
         return "Нет подходящего открытого PR или эта ревизия уже проверена."
     ref = fetch_merge(root, bot.repo, target.number)
     merged = merge_revision(root, ref, target.base, target.head)
-    report = evaluate(collect(root, target.base, merged), key=key, send=send)
-    text = f"PR #{target.number} · версия `{target.head[:8]}`\n\n" + markdown(report, bot.repo)
+    report = evaluate(collect(root, target.base, merged), key=key, send=send, limits=limits)
+    title = f"PR #{target.number} · версия `{target.head[:8]}`\n\n"
+    summary = title + markdown(report, bot.repo)
     if not target.has_comment and not any(report[k] for k in ("results", "skipped", "outside")):
-        return text
+        return summary
     # Do not charge a second time for the same scope when only the PR description changes.
     finished = not any(r["status"] == "error" for r in report["results"])
-    if not bot.publish(target, text, complete=finished):
-        return "Ревизия устарела или уже обработана. Комментарий не опубликован."
-    return text
+    try:
+        posted = bot.publish(target, title + markdown(report, bot.repo, brief=True), complete=finished)
+    except BotError as error:
+        raise BotError(f"{title}{error}\n\n{cost_line(report)}") from error
+    if not posted:
+        return "Ревизия устарела или уже обработана. Комментарий не опубликован.\n\n" + cost_line(report)
+    return summary
 
 
 def options(argv):
@@ -67,23 +73,28 @@ def main(argv):
     root = Path.cwd()
     key = os.environ.pop("OPENROUTER_API_KEY", "")
     try:
+        limits = Limits.from_env()
         if args.github:
             if os.environ.get("GITHUB_EVENT_NAME") != "workflow_run":
                 raise ValueError
             bot = Bot(os.environ["GITHUB_REPOSITORY"], os.environ.pop("GITHUB_TOKEN"))
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-            text = run_bot(root, bot, event, key)
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf8") as file:
+                try:
+                    text = run_bot(root, bot, event, key, limits=limits)
+                except BotError as error:
+                    file.write(str(error) + "\n")
+                    raise
                 file.write(text + "\n")
             return 0
         if args.send and not key:
             print("Для --send нужен OPENROUTER_API_KEY.", file=sys.stderr)
             return 2
         plan = collect(root, args.base, args.head or "HEAD")
-        report = evaluate(plan, key=key, preview=not args.send)
+        report = evaluate(plan, key=key, preview=not args.send, limits=limits)
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else markdown(report))
         return 2 if any(r["status"] == "error" for r in report["results"]) else 0
-    except BotError as error:
+    except (BotError, LimitsError) as error:
         print(error, file=sys.stderr)
     except (ValueError, KeyError, TypeError, RecursionError, AttributeError, OSError, IndexError):
         print(
