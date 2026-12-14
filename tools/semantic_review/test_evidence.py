@@ -122,14 +122,17 @@ class ScopeTests(unittest.TestCase):
         )
         self.assertEqual(payload["previous_claims"], {"from": {"name": "Клиент"}, "to": {"type": "Server"}})
 
-    def test_reorder_or_removal_without_new_text_keeps_a_nonempty_scope(self):
+    def test_reorder_or_removal_without_new_text_has_no_review_targets(self):
         before = replace(self.base, claims={"notes": ["Отмена", "Повтор"], "owner": "Клиент"})
         for notes in (["Повтор", "Отмена"], ["Повтор"], []):
             with self.subTest(notes=notes):
                 claims = {**before.claims, "notes": notes}
                 change = replace(self.change, claims=claims, previous=before)
-                self.assertEqual(change.review_scope(), ({"notes": notes} if notes else claims, []))
-                self.assertIs(change.payload()["claims_only"], True)
+                self.assertEqual(change.review_scope(), ({}, []))
+                payload = change.payload()
+                self.assertIs(payload["claims_only"], True)
+                self.assertEqual(payload["claims"], {})
+                self.assertEqual(payload["context"], claims)
 
     def test_new_steps_and_changes_to_evidence_keep_the_full_scope(self):
         for patch in (
@@ -232,6 +235,13 @@ class EvidenceTests(Repo):
         self.doc["invariant"] = "Возможны дубли."
         (item,) = self.change().items
         self.assertEqual(item.review_scope(), ({"invariant": "Возможны дубли."}, []))
+
+    def test_removal_without_new_text_keeps_the_step_in_the_plan(self):
+        self.doc["interfaces"] = []
+        (item,) = self.change().items
+        self.assertEqual(item.id, "retry/01")
+        self.assertEqual(item.review_scope(), ({}, []))
+        self.assertIs(item.payload()["claims_only"], True)
 
     def test_unchanged_range_moved_and_outside_source(self):
         self.write(SOURCE, "// new line\n\nif (!yieldedAny)\n    Retry();")

@@ -200,6 +200,9 @@ def evaluate(plan, *, key="", preview=False, send=complete, limits=DEFAULT_LIMIT
         if stop or selected >= limits.max_calls:
             result["reason"] = stop or "Достигнут лимит запросов."
             continue
+        if item.previous and not any(item.review_scope()):
+            result["reason"] = "Нет нового текста. Удаление или перестановку проверьте вручную."
+            continue
         messages = _messages(item, limits.max_bytes)
         if not messages or (key and key in messages[1]["content"]):
             result["reason"] = "Слишком большой пакет или возможный секрет."

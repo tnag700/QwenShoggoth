@@ -74,6 +74,20 @@ class FindingTests(unittest.TestCase):
         self.assertIn("shared", str(full))
         self.assertIn("Run();", str(full["code_diff"]))
 
+    def test_deletion_without_new_claims_stays_visible_without_spending_a_call(self):
+        item = Change("a/01", "a.json", {"notes": ["old"]}, "src/a.cs:1-1", {1: "A();"}, [], None)
+        item.previous = replace(item, claims={"notes": ["old", "removed"]})
+        plan = Plan("a" * 40, "b" * 40, [item], [], [])
+        send = Mock(return_value=Completion('{"status":"ok"}'))
+        for preview in (True, False):
+            with self.subTest(preview=preview):
+                report = evaluate(plan, key="fixture-not-a-key", send=send, preview=preview)
+                self.assertEqual(report.get("planned_calls", report["calls"]), 0)
+                self.assertEqual(report["results"][0]["status"], "skipped")
+                self.assertFalse(report["complete"])
+                self.assertIn("вручную", markdown(report))
+        send.assert_not_called()
+
     def test_missing_status_is_an_invalid_reply_not_a_crash(self):
         item = Change("sample/01", "graph/sample.json", {}, "src/File.cs:1-1", {}, [], None)
         send = Mock(return_value=Completion('{"reason":"missing status"}', Decimal("0.001")))

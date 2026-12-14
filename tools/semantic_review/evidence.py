@@ -180,15 +180,6 @@ def _claim_difference(current, previous):
     return result
 
 
-def _edited_claims(current, previous):
-    added = _claim_difference(current, previous)
-    if any(added.values()):
-        return added
-    # A pure reorder or deletion has no new text. Prefer the remaining affected fields.
-    remaining = _changed_fields(current, previous)
-    return remaining if any(remaining.values()) else current
-
-
 @dataclass
 class Change(Step):
     previous: Step | None
@@ -200,7 +191,7 @@ class Change(Step):
             and self.claims != before.claims
             and self.evidence_fingerprint() == before.evidence_fingerprint()
         ):
-            return _edited_claims(self.claims, before.claims), True
+            return _claim_difference(self.claims, before.claims), True
         return self.claims, False
 
     def review_scope(self) -> tuple[dict, list[str]]:
