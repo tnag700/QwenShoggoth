@@ -72,7 +72,7 @@
    "kind": "call",
    "label": "Прочитать контекст итерации",
    "contract": "IReadOnlyList<ChatMessage> messages · TurnContext · PromptSnapshot.Render(messages)",
-   "description": "Обычно цикл читает общий список. При наличии TurnContext он делает поверхностную копию списка под блокировкой и вставляет служебное сообщение только в копию. Снимок запроса зависит от SavePrompts.",
+   "description": "При наличии TurnContext цикл под блокировкой создаёт поверхностную копию списка. Служебное сообщение вставляется только в эту копию. Снимок запроса зависит от SavePrompts.",
    "source": "src/Shoggoth.Core/Agents/AgentLoop.cs:45-72"
   },
   {

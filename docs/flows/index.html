@@ -499,7 +499,7 @@ footer{margin-top:26px;padding-top:15px;border-top:1px solid var(--line);color:v
 <li data-transition="loop.2"><h3>Прочитать контекст итерации</h3>
 <p>Цикл (AgentLoop) → История сессии (List&lt;ChatMessage&gt;) · Вызов</p>
 <code>IReadOnlyList&lt;ChatMessage&gt; messages · TurnContext · PromptSnapshot.Render(messages)</code>
-<p>Обычно цикл читает общий список. При наличии TurnContext он делает поверхностную копию списка под блокировкой и вставляет служебное сообщение только в копию. Снимок запроса зависит от SavePrompts.</p>
+<p>При наличии TurnContext цикл под блокировкой создаёт поверхностную копию списка. Служебное сообщение вставляется только в эту копию. Снимок запроса зависит от SavePrompts.</p>
 <code class="thin">src/Shoggoth.Core/Agents/AgentLoop.cs:45-72</code></li>
 <li data-transition="loop.3"><h3>Отправить запрос модели</h3>
 <p>Цикл (AgentLoop) → Клиент модели (ILlmClient) · Вызов</p>
@@ -748,17 +748,17 @@ footer{margin-top:26px;padding-top:15px;border-top:1px solid var(--line);color:v
 <li data-transition="retry.1"><h3>Сохранить политику</h3>
 <p>Настройки (Settings.razor) → Параметры хоста (HostRuntimeOptions) · Запись</p>
 <code>HostOptions.RetryMode, RetryMaxAttempts, RetryBackoffBaseMs, RetryBackoffMaxMs, PersistentRetryMaxMinutes</code>
-<p>Интерфейс меняет общий объект и сохраняет его в файл. Отдельно обновляет Slots.SlotWaitTimeout. Подтверждение в интерфейсе обещает применение со следующего хода.</p>
+<p>Интерфейс сохраняет изменённые настройки в файл и обновляет Slots.SlotWaitTimeout. Сообщение в интерфейсе указывает на применение со следующего хода.</p>
 <code class="thin">src/Shoggoth.Host/Components/Pages/Settings.razor:2799-2812</code></li>
 <li data-transition="retry.2"><h3>Начать попытку</h3>
 <p>Супервайзер (AgentSupervisor) → Цикл (AgentLoop) · Вызов</p>
 <code>_loop.RunAsync(request, linkedCts.Token) → IAsyncEnumerable&lt;AgentEvent&gt;</code>
-<p>Счётчик повторов и время первого повтора принадлежат ходу. Каждая попытка снова запускает цикл с тем же AgentLoopRequest, накопленной историей и связанным токеном.</p>
+<p>Счётчик повторов и время первого повтора хранятся на уровне хода. Цикл повторно запускается с тем же AgentLoopRequest, накопленной историей и связанным токеном.</p>
 <code class="thin">src/Shoggoth.Core/Runtime/AgentSupervisor.cs:1535-1543</code></li>
 <li data-transition="retry.3"><h3>При сетевом сбое до данных</h3>
 <p>Повтор запроса (RetryingLlmClient) → Повтор запроса (RetryingLlmClient) · Особый случай</p>
 <code>RetryingLlmClient.StreamAsync → MoveNextAsync() · IsRetryable(exception, cancellationToken)</code>
-<p>Внутри вызова модели клиент может повторить запрос при сетевом сбое, обрыве или таймауте до первого фрагмента. HTTP-статус, отмена пользователя и сбой после выданного фрагмента проходят выше.</p>
+<p>После первого выданного фрагмента клиент всё ещё может повторить запрос при сетевом сбое, если остались попытки.</p>
 <code class="thin">src/Shoggoth.Core/Llm/RetryingLlmClient.cs:30-87</code></li>
 <li data-transition="retry.4"><h3>При переполнении контекста</h3>
 <p>Цикл (AgentLoop) → Супервайзер (AgentSupervisor) · Особый случай</p>
@@ -4242,7 +4242,7 @@ footer{margin-top:26px;padding-top:15px;border-top:1px solid var(--line);color:v
      2,
      "Прочитать контекст итерации",
      "IReadOnlyList\u003cChatMessage> messages · TurnContext · PromptSnapshot.Render(messages)",
-     "Обычно цикл читает общий список. При наличии TurnContext он делает поверхностную копию списка под блокировкой и вставляет служебное сообщение только в копию. Снимок запроса зависит от SavePrompts.",
+     "При наличии TurnContext цикл под блокировкой создаёт поверхностную копию списка. Служебное сообщение вставляется только в эту копию. Снимок запроса зависит от SavePrompts.",
      "src/Shoggoth.Core/Agents/AgentLoop.cs:45-72",
      "call"
     ],
@@ -4775,7 +4775,7 @@ footer{margin-top:26px;padding-top:15px;border-top:1px solid var(--line);color:v
      1,
      "Сохранить политику",
      "HostOptions.RetryMode, RetryMaxAttempts, RetryBackoffBaseMs, RetryBackoffMaxMs, PersistentRetryMaxMinutes",
-     "Интерфейс меняет общий объект и сохраняет его в файл. Отдельно обновляет Slots.SlotWaitTimeout. Подтверждение в интерфейсе обещает применение со следующего хода.",
+     "Интерфейс сохраняет изменённые настройки в файл и обновляет Slots.SlotWaitTimeout. Сообщение в интерфейсе указывает на применение со следующего хода.",
      "src/Shoggoth.Host/Components/Pages/Settings.razor:2799-2812",
      "write"
     ],
@@ -4784,7 +4784,7 @@ footer{margin-top:26px;padding-top:15px;border-top:1px solid var(--line);color:v
      3,
      "Начать попытку",
      "_loop.RunAsync(request, linkedCts.Token) → IAsyncEnumerable\u003cAgentEvent>",
-     "Счётчик повторов и время первого повтора принадлежат ходу. Каждая попытка снова запускает цикл с тем же AgentLoopRequest, накопленной историей и связанным токеном.",
+     "Счётчик повторов и время первого повтора хранятся на уровне хода. Цикл повторно запускается с тем же AgentLoopRequest, накопленной историей и связанным токеном.",
      "src/Shoggoth.Core/Runtime/AgentSupervisor.cs:1535-1543",
      "call"
     ],
@@ -4793,7 +4793,7 @@ footer{margin-top:26px;padding-top:15px;border-top:1px solid var(--line);color:v
      6,
      "При сетевом сбое до данных",
      "RetryingLlmClient.StreamAsync → MoveNextAsync() · IsRetryable(exception, cancellationToken)",
-     "Внутри вызова модели клиент может повторить запрос при сетевом сбое, обрыве или таймауте до первого фрагмента. HTTP-статус, отмена пользователя и сбой после выданного фрагмента проходят выше.",
+     "После первого выданного фрагмента клиент всё ещё может повторить запрос при сетевом сбое, если остались попытки.",
      "src/Shoggoth.Core/Llm/RetryingLlmClient.cs:30-87",
      "error"
     ],

@@ -66,7 +66,7 @@
    "kind": "write",
    "label": "Сохранить политику",
    "contract": "HostOptions.RetryMode, RetryMaxAttempts, RetryBackoffBaseMs, RetryBackoffMaxMs, PersistentRetryMaxMinutes",
-   "description": "Интерфейс меняет общий объект и сохраняет его в файл. Отдельно обновляет Slots.SlotWaitTimeout. Подтверждение в интерфейсе обещает применение со следующего хода.",
+   "description": "Интерфейс сохраняет изменённые настройки в файл и обновляет Slots.SlotWaitTimeout. Сообщение в интерфейсе указывает на применение со следующего хода.",
    "source": "src/Shoggoth.Host/Components/Pages/Settings.razor:2799-2812"
   },
   {
@@ -76,7 +76,7 @@
    "kind": "call",
    "label": "Начать попытку",
    "contract": "_loop.RunAsync(request, linkedCts.Token) → IAsyncEnumerable<AgentEvent>",
-   "description": "Счётчик повторов и время первого повтора принадлежат ходу. Каждая попытка снова запускает цикл с тем же AgentLoopRequest, накопленной историей и связанным токеном.",
+   "description": "Счётчик повторов и время первого повтора хранятся на уровне хода. Цикл повторно запускается с тем же AgentLoopRequest, накопленной историей и связанным токеном.",
    "source": "src/Shoggoth.Core/Runtime/AgentSupervisor.cs:1535-1543"
   },
   {
@@ -86,7 +86,7 @@
    "kind": "error",
    "label": "При сетевом сбое до данных",
    "contract": "RetryingLlmClient.StreamAsync → MoveNextAsync() · IsRetryable(exception, cancellationToken)",
-   "description": "Внутри вызова модели клиент может повторить запрос при сетевом сбое, обрыве или таймауте до первого фрагмента. HTTP-статус, отмена пользователя и сбой после выданного фрагмента проходят выше.",
+   "description": "После первого выданного фрагмента клиент всё ещё может повторить запрос при сетевом сбое, если остались попытки.",
    "source": "src/Shoggoth.Core/Llm/RetryingLlmClient.cs:30-87"
   },
   {
