@@ -275,6 +275,7 @@ public sealed class TurnOutcome
     public bool Canceled { get; set; }
 
     public string? Error { get; set; }
+    internal bool ProgressBlocked { get; set; }
 
     /// <summary>Какая терминальная тулза вызвана (сейчас единственная — send_message).</summary>
     public string? TerminalTool { get; set; }
@@ -341,7 +342,10 @@ public sealed partial class AgentSupervisor
             "profile_id=manager. Распредели между ними результаты и зависимости. Контролируй готовность карточек " +
             "и принимай результаты. Менеджеры сами набирают и контролируют воркеров, разбирают ошибки и повторы. " +
             "Получаешь только итоги, блокировки и вопросы. Не подтверждай получение каждой сводки.",
-        AgentRole.Manager => "Руководи своими исполнителями через spawn_agent с profile_id=worker. Сохраняй дочерние " +
+        AgentRole.Manager => "Сначала найди свободную карточку через list_tasks(ready_only=true). " +
+            "Для spawn_agent с profile_id=worker всегда передавай task_id свободной карточки Backlog или InProgress " +
+            "с завершёнными зависимостями. first_message не заменяет task_id. Если карточка занята, проверь отчёт " +
+            "исполнителя. Если работы нет, сообщи о препятствии без создания новых воркеров. Сохраняй дочерние " +
             "связи. Назначай и проверяй работу, разбирай ошибки и повторы сам. Прогресс оставляй локально через " +
             "[PROGRESS]. Директору передай в первой строке до 600 символов с ID задачи, результатом и ссылкой " +
             "на файл. Начни с [RESULT] для проверенного итога, [BLOCKED] для неустранимого препятствия, " +
@@ -391,12 +395,10 @@ public sealed partial class AgentSupervisor
     private ConcurrentDictionary<string, AgentProfile> _profiles = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<AgentId, AgentSession> _sessions = new();
 
-    // AgentId записей на диске, НЕ ставших сессиями (Dead либо пропуск D-18 —
-    // профиль не найден): их state.json/history.jsonl остаются в каталоге, и
-    // новый Spawn не должен переиспользовать id — иначе затёр бы запись старого
-    // агента (а при рестарте тот «восстал» бы с чужой историей). Заполняется
-    // только в RestoreSessions (до старта обработки запросов), читается в Spawn.
-    private readonly ConcurrentDictionary<AgentId, byte> _reservedAgentIds = new();
+    // У записей с диска и остановленных агентов остаётся история, ID не переиспользуем.
+    // Пропуск профиля при восстановлении не доказывает, что владелец завершил работу.
+    private enum Reservation { Unavailable, Retired }
+    private readonly ConcurrentDictionary<AgentId, Reservation> _reservedAgentIds = new();
 
     // Порядок спавна — для детерминированного переизбрания директора (P1-2).
     private long _spawnCounter;
@@ -673,11 +675,17 @@ public sealed partial class AgentSupervisor
                 && !string.IsNullOrWhiteSpace(profile.ServerId) && profile.ServerId != serverId)
                 throw new InvalidOperationException("В профиле уже закреплён другой сервер.");
         }
-        var id = Spawn(profileId, name, persistent, slotPriority: slotPriority, spawnedBy: spawnedBy, serverId: serverId);
+        var session = PrepareSpawn(profileId, name, persistent, null, slotPriority, spawnedBy, serverId, null, false, false);
+        var id = session.Agent.Id;
+        var newWorker = ManagedTeams && spawnedBy.HasValue && session.Profile.EffectiveRole == AgentRole.Worker;
+        if (newWorker && string.IsNullOrWhiteSpace(taskId))
+            throw MissingWorkerCard();
+        if (!newWorker) RegisterSpawn(session);
         try
         {
             if (!string.IsNullOrWhiteSpace(taskId))
-                await AssignTaskCore(id, taskId, actor, notify, taskNote, cancellationToken, firstMessage);
+                await AssignTaskCore(id, taskId, actor, notify, taskNote, cancellationToken, firstMessage,
+                    newWorker ? session : null);
             else if (!string.IsNullOrWhiteSpace(firstMessage))
                 Send(id, firstMessage, from: actor);
             return id;
@@ -691,7 +699,7 @@ public sealed partial class AgentSupervisor
         }
         catch
         {
-            await Kill(id, CancellationToken.None);
+            if (!newWorker) await Kill(id, CancellationToken.None);
             throw;
         }
     }
@@ -707,6 +715,21 @@ public sealed partial class AgentSupervisor
         string? systemPromptOverride = null,
         bool locked = false,
         bool humanInitiated = false)
+    {
+        var session = PrepareSpawn(profileId, name, persistent, taskId, slotPriority, spawnedBy, serverId,
+            systemPromptOverride, locked, humanInitiated);
+        // Синхронный Spawn не назначает карточку на доске и не готовит worktree.
+        if (ManagedTeams && spawnedBy.HasValue && !humanInitiated && session.Profile.EffectiveRole == AgentRole.Worker)
+            throw MissingWorkerCard();
+        RegisterSpawn(session);
+        return session.Agent.Id;
+    }
+
+    private static InvalidOperationException MissingWorkerCard() =>
+        new("Для создания воркера менеджеру нужен task_id свободной карточки. Выберите её через list_tasks(ready_only=true) и передайте в spawn_agent с назначением.");
+
+    private AgentSession PrepareSpawn(string profileId, string name, bool persistent, string? taskId, int slotPriority,
+        AgentId? spawnedBy, string? serverId, string? systemPromptOverride, bool locked, bool humanInitiated)
     {
         if (!_profiles.TryGetValue(profileId, out var profile))
         {
@@ -800,22 +823,35 @@ public sealed partial class AgentSupervisor
             });
         }
 
+        return session;
+    }
+
+    private void RegisterSpawn(AgentSession session)
+    {
         // Персист ДО мутации памяти (волна 3, W3-6): IO-сбой записи не оставляет
         // агента «в памяти, но не на диске» (после рестарта он бы исчез).
         _store?.SaveState(ToRecord(session));
 
-        _sessions[id] = session;
+        _sessions[session.Agent.Id] = session;
         SafeEvents.Invoke(SessionsChanged, OnEventError);
-        _events.Append(new DomainEvent
+        ReportSpawn(session.Agent);
+    }
+
+    private void ReportSpawn(Agent agent)
+    {
+        var id = agent.Id;
+        SafeEvents.AppendAfterCommit(_events, new DomainEvent
         {
             Type = DomainEventTypes.AgentSpawned,
             PayloadJson = JsonSerializer.Serialize(
-                new { id = id.Value, name, profileId, persistent, taskId, slotPriority, spawnedBy = spawnedBy?.Value, serverId, locked },
+                new { id = id.Value, name = agent.Name, profileId = agent.ProfileId, persistent = agent.Persistent,
+                    taskId = agent.CurrentTaskId, slotPriority = agent.SlotPriority, spawnedBy = agent.SpawnedBy?.Value,
+                    serverId = agent.ServerId, locked = agent.Locked },
                 DomainJson.Options),
             Actor = Actors.System,
-        });
+        }, $"создан агент {id.Value}");
 
-        if (profileId == DefaultProfiles.Director)
+        if (agent.ProfileId == DefaultProfiles.Director)
         {
             lock (_directorLock)
             {
@@ -825,8 +861,6 @@ public sealed partial class AgentSupervisor
                 }
             }
         }
-
-        return id;
     }
 
     public async Task<bool> Kill(AgentId id, CancellationToken cancellationToken = default)
@@ -874,6 +908,7 @@ public sealed partial class AgentSupervisor
             }
         }
 
+        _reservedAgentIds[id] = session.Running ? Reservation.Unavailable : Reservation.Retired;
         _sessions.TryRemove(id, out _);
 
         // Директор убит — сбрасываем и переизбираем (волна 2, P1-2; лок W3-7):
@@ -1717,6 +1752,8 @@ public sealed partial class AgentSupervisor
                                 break;
                             case AgentErrorEvent error:
                                 outcome.Error ??= error.Message;
+                                outcome.ProgressBlocked = request.ManagedTeams && request.Recovery.Pending
+                                    && error.Message.StartsWith(ProgressRecovery.Marker, StringComparison.Ordinal);
                                 break;
                         }
 
@@ -2249,7 +2286,10 @@ public sealed partial class AgentSupervisor
             var parent = FindSession(spawnerId.Value);
             if (parent is null || !IsManagedPair(parent.Profile.EffectiveRole, session.Profile.EffectiveRole))
                 return;
-            if (parent.Profile.EffectiveRole == AgentRole.Director)
+            if (outcome.ProgressBlocked)
+                lines = [$"[BLOCKED] {agent.Name} ({agent.Id.Value}), задача {agent.CurrentTaskId ?? "—"}. " +
+                    $"{outcome.Error} Смените гипотезу и предложите проверку с новым наблюдаемым результатом."];
+            else if (parent.Profile.EffectiveRole == AgentRole.Director)
                 lines = [$"[BLOCKED] Менеджер {agent.Name} ({agent.Id.Value}), задача {agent.CurrentTaskId ?? "—"}. Ход завершился ошибкой. Проверьте чат менеджера."];
         }
 
@@ -2528,9 +2568,9 @@ public sealed partial class AgentSupervisor
 
     private async Task AssignTaskCore(
         AgentId id, string taskId, string actor, bool? notify, string? taskNote,
-        CancellationToken cancellationToken, string? firstMessage)
+        CancellationToken cancellationToken, string? firstMessage, AgentSession? newWorker = null)
     {
-        var session = GetSession(id);
+        var session = newWorker ?? GetSession(id);
         string[] decisions;
         var assigned = false;
         var wake = false;
@@ -2546,6 +2586,15 @@ public sealed partial class AgentSupervisor
             return;
         }
         var card = CheckAssignmentStart(taskId, id);
+        KanbanService.WorkerAdmission? admission = null;
+        if (ManagedTeams && session.Profile.EffectiveRole == AgentRole.Worker &&
+            (newWorker is not null || actor != Actors.Human))
+        {
+            AgentId? retired = card.Assignee is { } owner && !_sessions.ContainsKey(owner) &&
+                _reservedAgentIds.GetValueOrDefault(owner) == Reservation.Retired ? owner : null;
+            admission = new(newWorker is null ? null : () => _sessions[id] = session, retired);
+            admission.Check(card);
+        }
 
         // Один владелец рабочего каталога: назначение не может сменить его во
         // время хода, компакции или другого назначения.
@@ -2584,20 +2633,40 @@ public sealed partial class AgentSupervisor
                 workDir = null; // прежний worktree не является ручной привязкой
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
-            lock (session)
+            void Attach()
             {
-                if (session.Killed) throw new InvalidOperationException("Агент уже остановлен");
-                card = _kanban.Assign(taskId, id, actor, out decisions)
-                    ?? throw new InvalidOperationException($"Задача {taskId} удалена во время назначения");
-                assigned = true;
                 session.WorkDir = workDir;
                 session.UsesTaskWorktree = repo is not null;
                 session.CheckRestoredWorktree = false;
                 session.Agent.CurrentTaskId = taskId;
+            }
+
+            if (newWorker is not null)
+            {
+                Attach();
+                cancellationToken.ThrowIfCancellationRequested();
+                // Если процесс остановится между сохранением доски и записью активной сессии,
+                // восстановление не создаст лишнего воркера и позволит заменить мёртвого.
+                if (_store is not null)
+                {
+                    var pending = ToRecord(session);
+                    pending.State = AgentState.Dead;
+                    _store.SaveState(pending);
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (session)
+            {
+                if (session.Killed) throw new InvalidOperationException("Агент уже остановлен");
+                card = _kanban.Assign(taskId, id, actor, out decisions, admission)
+                    ?? throw new InvalidOperationException($"Задача {taskId} удалена во время назначения");
+                assigned = true;
+                if (newWorker is null) Attach();
                 _store?.SaveState(ToRecord(session));
             }
 
+            if (newWorker is not null) ReportSpawn(newWorker.Agent);
             // Сохраняем задание до EndTurn. Другой AssignTask, в том числе из
             // SessionsChanged, не сможет обогнать это сообщение. Не держим
             // lock(session) при захвате InboxGate.
@@ -2618,6 +2687,11 @@ public sealed partial class AgentSupervisor
         {
             session.EndTurn();
             if (assigned) SafeEvents.Invoke(SessionsChanged, OnEventError);
+            else if (newWorker is not null && session.Agent.CurrentTaskId is not null)
+            {
+                _reservedAgentIds[id] = Reservation.Unavailable;
+                if (session.UsesTaskWorktree) await TryRemoveWorktreeAsync(session, CancellationToken.None);
+            }
         }
         if (wake) Wake(id);
     }
@@ -2677,7 +2751,7 @@ public sealed partial class AgentSupervisor
             {
                 // Мёртвая запись остаётся на диске (история) — id резервируем,
                 // чтобы новый Spawn не переиспользовал его и не затёр каталог.
-                _reservedAgentIds[new AgentId(record.Id)] = 0;
+                _reservedAgentIds[new AgentId(record.Id)] = Reservation.Retired;
                 continue;
             }
 
@@ -2687,7 +2761,7 @@ public sealed partial class AgentSupervisor
                 // (иначе сессия навсегда остаётся сиротой в state.json, а UI пуст).
                 // Id тоже резервируем: запись-сирота может «ожить» при возврате
                 // профиля, а коллизия со свежим Spawn затёрла бы её историю.
-                _reservedAgentIds[new AgentId(record.Id)] = 0;
+                _reservedAgentIds[new AgentId(record.Id)] = Reservation.Unavailable;
                 _events.Append(new DomainEvent
                 {
                     Type = DomainEventTypes.AgentRestoreSkipped,

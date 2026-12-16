@@ -159,12 +159,12 @@ public sealed class ListTasksTool : ITool
         {
             if (readyOnly || !string.IsNullOrWhiteSpace(statusText))
             {
-                return Task.FromResult("Error: укажите task_id отдельно от status и ready_only");
+                return Task.FromResult(context.Fail("Error: укажите task_id отдельно от status и ready_only"));
             }
 
             var card = all.FirstOrDefault(c => c.Id == taskId);
             return Task.FromResult(card is null
-                ? $"Error: задача {taskId} не найдена"
+                ? context.Fail($"Error: задача {taskId} не найдена")
                 : $"{card.Id} [{card.Status}] {card.Title}\nОписание:\n{card.Description}" +
                   $"\nКритерии приёмки:\n{card.AcceptanceCriteria}\n{readiness[card.Id].Reason}");
         }
@@ -174,7 +174,7 @@ public sealed class ListTasksTool : ITool
         {
             if (!TaskStatusParser.TryParse(statusText, out var parsed))
             {
-                return Task.FromResult($"Error: неизвестный статус '{statusText}'");
+                return Task.FromResult(context.Fail($"Error: неизвестный статус '{statusText}'"));
             }
 
             status = parsed;
@@ -261,7 +261,7 @@ public sealed class TaskHistoryTool : ITool
         var taskId = ToolArguments.GetString(document, "task_id");
         if (string.IsNullOrWhiteSpace(taskId))
         {
-            return Task.FromResult("Error: обязателен task_id");
+            return Task.FromResult(context.Fail("Error: обязателен task_id"));
         }
 
         var last = ToolArguments.GetInt(document, "last", 10);
@@ -364,12 +364,12 @@ public sealed class AssignTaskTool : ITool
         var agentRef = ToolArguments.GetString(document, "agent");
         if (string.IsNullOrWhiteSpace(taskId) || string.IsNullOrWhiteSpace(agentRef))
         {
-            return "Error: обязательны task_id и agent";
+            return context.Fail("Error: обязательны task_id и agent");
         }
 
         if (_kanban.Find(taskId) is null)
         {
-            return $"Error: задача {taskId} не найдена";
+            return context.Fail($"Error: задача {taskId} не найдена");
         }
 
         var session = TeamAccess.Find(_supervisor, context, agentRef);
@@ -385,7 +385,7 @@ public sealed class AssignTaskTool : ITool
         }
         catch (InvalidOperationException ex)
         {
-            return $"Error: {ex.Message}";
+            return context.Fail($"Error: {ex.Message}");
         }
         if (_supervisor.ManagedTeams && session.Profile.EffectiveRole == AgentRole.Manager)
             return $"Карточка {taskId} передана менеджеру {session.Agent.Name} для организации работы. Он сам назначит исполнителя.";
@@ -406,9 +406,10 @@ public sealed class SpawnAgentTool : ITool
             "Spawn an agent by profile. Returns the agent id. " +
             "Pass task_id to work on a card and, if needed, task_note with a clarification. " +
             "The agent gets the description, criteria and clarification in one message. " +
-            "For a standalone assignment use first_message (it replaces the card text).",
+            "In managed teams, spawning a worker requires task_id of an unassigned backlog or in_progress card with completed dependencies. " +
+            "first_message replaces the card text, but does not waive this requirement.",
         ParametersJsonSchema =
-            """{"type":"object","properties":{"profile_id":{"type":"string"},"name":{"type":"string"},"persistent":{"type":"boolean","description":"Persistent (lives between tasks)"},"task_note":{"type":"string","description":"Clarification for task_id. Incompatible with first_message."},"first_message":{"type":"string","description":"Full assignment instead of the card text. State the goal, paths, acceptance criteria and constraints."},"task_id":{"type":"string","description":"Optional: kanban card to link the agent to"},"slot_priority":{"type":"integer","description":"Server slot priority: when slots are scarce, agents with higher priority are served first (0 - normal)"}},"required":["profile_id"]}""",
+            """{"type":"object","properties":{"profile_id":{"type":"string"},"name":{"type":"string"},"persistent":{"type":"boolean","description":"Persistent (lives between tasks)"},"task_note":{"type":"string","description":"Clarification for task_id. Incompatible with first_message."},"first_message":{"type":"string","description":"Full assignment instead of the card text. State the goal, paths, acceptance criteria and constraints."},"task_id":{"type":"string","description":"Kanban card to assign. Required for workers in managed teams."},"slot_priority":{"type":"integer","description":"Server slot priority: when slots are scarce, agents with higher priority are served first (0 - normal)"}},"required":["profile_id"]}""",
     };
 
     // У прямых подключений и исполнителей остаётся прежняя схема и тот же префикс запроса.
@@ -429,7 +430,7 @@ public sealed class SpawnAgentTool : ITool
         var profileId = ToolArguments.GetString(document, "profile_id");
         if (string.IsNullOrWhiteSpace(profileId))
         {
-            return "Error: обязателен profile_id";
+            return context.Fail("Error: обязателен profile_id");
         }
 
         var name = ToolArguments.GetString(document, "name") ?? profileId;
@@ -440,13 +441,13 @@ public sealed class SpawnAgentTool : ITool
         if (!string.IsNullOrWhiteSpace(taskNote)
             && (string.IsNullOrWhiteSpace(taskId) || !string.IsNullOrWhiteSpace(firstMessage)))
         {
-            return "Error: task_note требует task_id и не совмещается с first_message";
+            return context.Fail("Error: task_note требует task_id и не совмещается с first_message");
         }
 
         var slotPriority = ToolArguments.GetInt(document, "slot_priority");
         var gatewayModel = ToolArguments.GetString(document, "gateway_model");
         if (document.RootElement.TryGetProperty("gateway_model", out _) && string.IsNullOrWhiteSpace(gatewayModel))
-            return "Error: укажите точный ID модели шлюза или уберите gateway_model";
+            return context.Fail("Error: укажите точный ID модели шлюза или уберите gateway_model");
 
         AgentId id;
         try
@@ -458,7 +459,7 @@ public sealed class SpawnAgentTool : ITool
         }
         catch (InvalidOperationException ex)
         {
-            return $"Error: {ex.Message}";
+            return context.Fail($"Error: {ex.Message}");
         }
 
         return $"Агент '{name}' заспавнен: id={id.Value}" +

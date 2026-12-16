@@ -42,12 +42,12 @@ public sealed class GrepTool : ITool
         var include = ToolArguments.GetString(document, "include");
         if (string.IsNullOrWhiteSpace(pattern))
         {
-            return "Error: обязателен pattern";
+            return context.Fail("Error: обязателен pattern");
         }
 
         if (context.WorkDir is null)
         {
-            return ToolPaths.NoWorkDir;
+            return context.Fail(ToolPaths.NoWorkDir);
         }
 
         var limits = _limits.Grep;
@@ -58,7 +58,7 @@ public sealed class GrepTool : ITool
         }
         catch (ArgumentException ex)
         {
-            return $"Error: невалидный regex: {ex.Message}";
+            return context.Fail($"Error: невалидный regex: {ex.Message}");
         }
 
         var builder = new StringBuilder();

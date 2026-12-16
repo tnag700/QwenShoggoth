@@ -26,6 +26,8 @@ public sealed class AgentLoop
     {
         var conversation = request.Conversation;
         var mcpSearch = McpToolSearch.ForTurn(request);
+        var recovery = request.ManagedTeams ? request.Recovery : null;
+        var available = mcpSearch?.Tools ?? request.Tools;
         var toolCallsExecuted = 0;
         var emptyRerolls = 0; // волна 4: счётчик рероллов пустого ответа.
         var retryingEmptyAnswer = false;
@@ -73,11 +75,12 @@ public sealed class AgentLoop
                 ? PromptSnapshot.Render(messages)
                 : null;
 
+            var restricted = recovery?.Pending == true;
             var llmRequest = new LlmRequest
             {
                 Messages = messages,
                 Model = request.Model,
-                Tools = mcpSearch?.Tools ?? request.Tools,
+                Tools = recovery?.Tools(available) ?? available,
                 Temperature = request.Temperature,
                 MaxTokens = request.MaxTokens,
                 TopP = request.TopP,
@@ -115,7 +118,7 @@ public sealed class AgentLoop
                         content.Append(text);
                         // Сначала может прийти текст, а затем вызов инструмента.
                         // До конца такой итерации публиковать сырой отчёт нельзя.
-                        if (request.PrepareFinalReport is null) yield return new TokenEvent(text);
+                        if (!restricted && request.PrepareFinalReport is null) yield return new TokenEvent(text);
                         break;
 
                     case LlmChunkKind.ReasoningDelta:
@@ -180,6 +183,22 @@ public sealed class AgentLoop
             // well-formedness) — НЕ добавляем его, рероллим запрос. Счётчик:
             // MaxEmptyRerolls раз, потом ошибка (иначе сломанная модель зациклит ход).
             var answer = content.ToString();
+            if (restricted)
+            {
+                // На этапе восстановления нельзя обойти проверку текстом, терминалом,
+                // пачкой вызовов или бесконечными пустыми рероллами.
+                if (!recovery!.Accept(toolCalls))
+                {
+                    if (recovery.Error is { } refusal)
+                    {
+                        yield return new AgentErrorEvent(refusal);
+                        yield break;
+                    }
+                    AddRecoveryNotice(request, recovery);
+                    continue;
+                }
+                answer = string.Empty;
+            }
             if (toolCalls.Count == 0 && string.IsNullOrWhiteSpace(answer))
             {
                 // MaxEmptyRerolls < 0 — рероллы без лимита (профиль отвечает за то,
@@ -243,6 +262,7 @@ public sealed class AgentLoop
             request.Context.CsEditsInBatch.Clear();
             var batch = new List<BatchResult>();
             var lastCsEditorIndex = -1;
+            var interrupted = false;
 
             // Сервис диагностики — один раз на батч. Дом не инициализирован
             // (прямой запуск цикла без InitializeHome) — диагностика недоступна,
@@ -263,6 +283,13 @@ public sealed class AgentLoop
             for (var i = 0; i < toolCalls.Count; i++)
             {
                 var call = toolCalls[i];
+                if (restricted && call.Name == "revise_hypothesis")
+                {
+                    // Служебное подтверждение без доступа к реестру и внешним ресурсам.
+                    AddToolResponse(request, call.Id, recovery!.Instruction, CallOutcome.None);
+                    yield return new ToolCallFinishedEvent(call.Name, recovery.Instruction);
+                    break;
+                }
                 if (TerminalTools.IsTerminal(call.Name))
                 {
                     // Новое finding (верификация волны 4): терминальные тулзы
@@ -477,8 +504,9 @@ public sealed class AgentLoop
 
                 // У модели нет графа зависимостей между вызовами. После сбоя
                 // возвращаем ей решение о повторе всей оставшейся части ответа.
-                if (stopOnFailure && StopsBatch(call.Name) &&
-                    (request.Context.Failure != ToolFailure.None || request.ToolRegistry is null))
+                interrupted = recovery?.Observe(call, result, batch[^1].Outcome != CallOutcome.None, available) == true;
+                if (interrupted || (stopOnFailure && StopsBatch(call.Name) &&
+                    (request.Context.Failure != ToolFailure.None || request.ToolRegistry is null)))
                 {
                     for (var j = i + 1; j < toolCalls.Count; j++)
                     {
@@ -486,7 +514,8 @@ public sealed class AgentLoop
                         {
                             CallId = toolCalls[j].Id,
                             CallName = toolCalls[j].Name,
-                            Result = $"(пропущено: ошибка {call.Name}, tool_call_id={call.Id})",
+                            Result = interrupted ? "(пропущено из-за зацикливания)"
+                                : $"(пропущено: ошибка {call.Name}, tool_call_id={call.Id})",
                             Outcome = CallOutcome.SkippedFailure,
                         });
                     }
@@ -556,9 +585,20 @@ public sealed class AgentLoop
                 });
                 staged.Clear();
             }
+            if (interrupted)
+            {
+                if (recovery!.Error is { } failure)
+                {
+                    yield return new AgentErrorEvent(failure);
+                    yield break;
+                }
+                AddRecoveryNotice(request, recovery);
+            }
         }
 
-        yield return new AgentErrorEvent($"reached iteration limit ({request.MaxIterations})");
+        yield return new AgentErrorEvent(recovery?.Pending == true
+            ? $"{ProgressRecovery.Marker} Превышен лимит итераций при смене гипотезы."
+            : $"reached iteration limit ({request.MaxIterations})");
     }
 
     private static bool StopsBatch(string name) =>
@@ -655,6 +695,13 @@ public sealed class AgentLoop
         AddToolResponse(request, result.CallId, saved, result.Outcome, result.DurationMs, result.Result.Length, output);
         return saved;
     }
+
+    private static void AddRecoveryNotice(AgentLoopRequest request, ProgressRecovery recovery)
+        => AddToConversation(request, new ChatMessage
+        {
+            Id = request.MessageIds.Next++, Role = ChatRole.User, From = Actors.Runtime,
+            Content = recovery.Instruction, Timestamp = DateTimeOffset.UtcNow
+        });
 
     private static void AddToolResponse(
         AgentLoopRequest request,

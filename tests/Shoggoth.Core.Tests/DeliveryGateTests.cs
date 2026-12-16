@@ -23,9 +23,9 @@ public sealed class DeliveryGateTests : IDisposable
     public async Task BrokenRuntimeOnApprovalReturnsWorkToManagerAndCannotSendDuplicate()
     {
         var lead = _supervisor.Spawn("manager", "QA", spawnedBy: _director);
-        var worker = _supervisor.Spawn("worker", "Verifier", spawnedBy: lead);
         var id = _board.Create("delivery").Id;
-        await _supervisor.AssignTask(worker, id, notify: false);
+        var worker = await _supervisor.SpawnAndAssignAsync("worker", "Verifier", false, id, "manager",
+            spawnedBy: lead, notify: false);
         _board.Move(id, Stage.Review, "agent");
         _compiler.Proof = new("A", false, "0xC0000005", false);
         var git = new Shoggoth.Infrastructure.Git.GitService();
@@ -95,9 +95,9 @@ public sealed class DeliveryGateTests : IDisposable
     public async Task RejectedDeliveryWakesResponsibleManagerOnlyOnceWithEvidence()
     {
         var lead = _supervisor.Spawn("manager", "QA", spawnedBy: _director);
-        var worker = _supervisor.Spawn("worker", "Verifier", spawnedBy: lead);
         var id = _board.Create("delivery").Id;
-        await _supervisor.AssignTask(worker, id, notify: false);
+        var worker = await _supervisor.SpawnAndAssignAsync("worker", "Verifier", false, id, "manager",
+            spawnedBy: lead, notify: false);
         _compiler.Proof = new("A", true, "ok", true);
         await _board.Builds!.CheckAsync(default);
         _board.Move(id, Stage.Review, "agent");

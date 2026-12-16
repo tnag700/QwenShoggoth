@@ -27,6 +27,8 @@ public sealed class ManagedTeamRoutingTests : IDisposable
         var slots = new SlotManager([new ServerEndpoint { Id = "local", BaseUrl = "http://test/v1" }], _ => _model);
         var registry = new InMemoryToolRegistry();
         registry.Register(new Shoggoth.Core.Tools.Files.WriteFileTool());
+        registry.Register(new Shoggoth.Core.Tools.Files.ReadFileTool(new()));
+        registry.Register(new Shoggoth.Core.Tools.Files.GrepTool(new()));
         _supervisor = new AgentSupervisor(registry, events, board, slots, defaultWorkDir: _root.FullName) { ManagedTeams = true };
         foreach (var role in new[] { AgentRole.Worker, AgentRole.Manager, AgentRole.Director })
         {
@@ -57,7 +59,6 @@ public sealed class ManagedTeamRoutingTests : IDisposable
     public async Task ChangedHandlerCannotStealHalfAssignedCard()
     {
         var card = _board.Create("files");
-        var first = _supervisor.Spawn("Worker", "First", spawnedBy: _manager);
         bool fired = false, denied = false;
         _board.Changed += () =>
         {
@@ -66,7 +67,8 @@ public sealed class ManagedTeamRoutingTests : IDisposable
             try { _board.Assign(card.Id, AgentId.New(), "other"); }
             catch (InvalidOperationException) { denied = true; }
         };
-        await _supervisor.AssignTask(first, card.Id, notify: false);
+        var first = await _supervisor.SpawnAndAssignAsync("Worker", "First", false, card.Id,
+            "manager", spawnedBy: _manager, notify: false);
         Assert.True(denied);
         Assert.Equal(first, _board.Find(card.Id)!.Assignee);
     }
@@ -75,9 +77,9 @@ public sealed class ManagedTeamRoutingTests : IDisposable
     public async Task ReplacedWorkerCannotContinueWritingThroughMessages()
     {
         var card = _board.Create("files");
-        var first = _supervisor.Spawn("Worker", "First", spawnedBy: _manager);
-        var second = _supervisor.Spawn("Worker", "Second", spawnedBy: _manager);
-        await _supervisor.AssignTask(first, card.Id, notify: false);
+        var first = await _supervisor.SpawnAndAssignAsync("Worker", "First", false, card.Id,
+            "manager", spawnedBy: _manager, notify: false);
+        var second = _supervisor.Spawn("Worker", "Second", spawnedBy: _manager, humanInitiated: true);
         _model.EnqueueToolCall("write_file", """{"path":"before.txt","content":"ok"}""").EnqueueText("done");
         await _supervisor.RunTurnAsync(first);
         Assert.True(File.Exists(Path.Combine(_root.FullName, "before.txt")));
@@ -91,9 +93,9 @@ public sealed class ManagedTeamRoutingTests : IDisposable
     public async Task IdleHandoffDetachesOnlyPreviousOwner()
     {
         var card = _board.Create("old");
-        var first = _supervisor.Spawn("Worker", "First", spawnedBy: _manager);
-        var second = _supervisor.Spawn("Worker", "Second", spawnedBy: _manager);
-        await _supervisor.AssignTask(first, card.Id, notify: false);
+        var first = await _supervisor.SpawnAndAssignAsync("Worker", "First", false, card.Id,
+            "manager", spawnedBy: _manager, notify: false);
+        var second = _supervisor.Spawn("Worker", "Second", spawnedBy: _manager, humanInitiated: true);
         await _supervisor.AssignTask(second, card.Id, notify: false);
         Assert.Null(_supervisor.GetSession(first).Agent.CurrentTaskId);
         Assert.Equal(card.Id, _supervisor.GetSession(second).Agent.CurrentTaskId);
@@ -106,8 +108,8 @@ public sealed class ManagedTeamRoutingTests : IDisposable
     public async Task NoReplacementDuringActiveOrQueuedWork()
     {
         var card = _board.Create("active");
-        var first = _supervisor.Spawn("Worker", "First", spawnedBy: _manager);
-        await _supervisor.AssignTask(first, card.Id, notify: false);
+        var first = await _supervisor.SpawnAndAssignAsync("Worker", "First", false, card.Id,
+            "manager", spawnedBy: _manager, notify: false);
         var session = _supervisor.GetSession(first);
         Assert.True(session.TryBeginTurn());
         try
@@ -136,7 +138,7 @@ public sealed class ManagedTeamRoutingTests : IDisposable
     [Fact]
     public async Task ManagerKeepsFullWorkerReportButDirectorGetsOnlyDecision()
     {
-        var worker = _supervisor.Spawn("Worker", "internal-name", spawnedBy: _manager);
+        var worker = _supervisor.Spawn("Worker", "internal-name", spawnedBy: _manager, humanInitiated: true);
         _model.EnqueueText("internal-report");
         await _supervisor.RunTurnAsync(worker);
         Assert.Empty(_supervisor.GetSession(_director).Inbox);
@@ -152,7 +154,7 @@ public sealed class ManagedTeamRoutingTests : IDisposable
     [Fact]
     public async Task WorkerFailureAndManagerProgressDoNotWakeDirector()
     {
-        var worker = _supervisor.Spawn("Worker", "local", spawnedBy: _manager);
+        var worker = _supervisor.Spawn("Worker", "local", spawnedBy: _manager, humanInitiated: true);
         var failed = await _supervisor.RunTurnAsync(worker);
         Assert.NotNull(failed.Error);
         Assert.Contains("local", Assert.Single(_supervisor.GetSession(_manager).Inbox).Text);
@@ -179,7 +181,7 @@ public sealed class ManagedTeamRoutingTests : IDisposable
     [Fact]
     public async Task LegacyTerminalCannotBypassTeamMessaging()
     {
-        var worker = _supervisor.Spawn("Worker", "private", spawnedBy: _manager);
+        var worker = _supervisor.Spawn("Worker", "private", spawnedBy: _manager, humanInitiated: true);
         _model.EnqueueToolCall("send_message", JsonSerializer.Serialize(new { to = _director.Value, text = "private" }))
             .EnqueueText("worker report");
         await _supervisor.RunTurnAsync(worker);
@@ -191,13 +193,36 @@ public sealed class ManagedTeamRoutingTests : IDisposable
     [Fact]
     public async Task RemovedManagerDoesNotRedirectPrivateWorkerReportsToDirector()
     {
-        var child = _supervisor.Spawn("Worker", "private", spawnedBy: _manager);
+        var child = _supervisor.Spawn("Worker", "private", spawnedBy: _manager, humanInitiated: true);
         Assert.True(await _supervisor.Kill(_manager));
         Assert.NotEqual(_director, _supervisor.GetSession(child).Agent.SpawnedBy);
         _model.EnqueueText("internal-report");
         await _supervisor.RunTurnAsync(child);
         await _supervisor.RunTurnAsync(child);
         Assert.Empty(_supervisor.GetSession(_director).Inbox);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LoopGoesOnlyToImmediateParentWithSanitizedReason(bool worker)
+    {
+        File.WriteAllText(Path.Combine(_root.FullName, "sample"), "private-evidence");
+        var id = worker ? await _supervisor.SpawnAndAssignAsync("Worker", "test", true,
+            _board.Create("probe").Id, "manager", spawnedBy: _manager) : _manager;
+        for (int i = 0; i < 3; i++)
+            _model.EnqueueToolCall("read_file", """{"path":"sample","limit":5}""");
+        _model.EnqueueText("done").EnqueueText("done");
+
+        var turn = await _supervisor.RunTurnAsync(id);
+        Assert.StartsWith("[LOOP]", turn.Error);
+        var parent = _supervisor.GetSession(worker ? _manager : _director);
+        var report = Assert.Single(parent.Inbox).Text;
+        Assert.Contains("[LOOP]", report);
+        Assert.Contains("гипотез", report);
+        Assert.DoesNotContain("private-evidence", report);
+        Assert.DoesNotContain("убей", report);
+        if (worker) Assert.Empty(_supervisor.GetSession(_director).Inbox);
     }
 
     public void Dispose() => _root.Delete(true);

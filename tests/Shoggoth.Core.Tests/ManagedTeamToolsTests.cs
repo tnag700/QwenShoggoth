@@ -8,6 +8,7 @@ using Shoggoth.Core.Testing;
 using Shoggoth.Core.Tools;
 using Shoggoth.Core.Tools.Management;
 using Shoggoth.Infrastructure.Storage;
+using Stage = Shoggoth.Core.Board.TaskStatus;
 
 namespace Shoggoth.Core.Tests;
 
@@ -37,7 +38,7 @@ public sealed class ManagedTeamToolsTests : IDisposable
         _director = _supervisor.Spawn("director", "Director");
         _lead = _supervisor.Spawn("manager", "Alpha", spawnedBy: _director);
         _peer = _supervisor.Spawn("manager", "Beta", spawnedBy: _director);
-        _worker = _supervisor.Spawn("worker", "Coder", spawnedBy: _lead);
+        _worker = _supervisor.Spawn("worker", "Coder", spawnedBy: _lead, humanInitiated: true);
         var session = _supervisor.GetSession(_worker);
         session.LastReport = "worker-private";
         session.Conversation.Add(new() { Role = ChatRole.Assistant, Content = "worker-private" });
@@ -113,7 +114,7 @@ public sealed class ManagedTeamToolsTests : IDisposable
     [Fact]
     public async Task ManagerCanControlOwnWorkerAndUseDuplicateNameInsideTeam()
     {
-        var other = _supervisor.Spawn("worker", "Coder", spawnedBy: _peer);
+        var other = _supervisor.Spawn("worker", "Coder", spawnedBy: _peer, humanInitiated: true);
         await Call(_lead, "set_slot_priority", new { agent = "Coder", priority = 7 });
         await Call(_peer, "set_slot_priority", new { agent = "Coder", priority = 8 });
         Assert.Equal(7, _supervisor.GetSession(_worker).Agent.SlotPriority);
@@ -158,6 +159,183 @@ public sealed class ManagedTeamToolsTests : IDisposable
             Assert.Contains("spawn_agent", result);
         }
         Assert.Empty(_llm.Requests);
+        Assert.Equal(4, _supervisor.Sessions.Count);
+    }
+
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(false, "  ")]
+    [InlineData(false, null)]
+    public async Task ManagerCannotReplaceTaskIdWithAMessage(bool persistent, string? taskId)
+    {
+        var result = await Call(_lead, "spawn_agent", new
+        {
+            profile_id = "worker", task_id = taskId, persistent, first_message = "fix T-3"
+        });
+        Assert.StartsWith("Error:", result);
+        Assert.Contains("task_id", result);
+        Assert.Equal(4, _supervisor.Sessions.Count);
+    }
+
+    [Theory]
+    [InlineData(Stage.Blocked)]
+    [InlineData(Stage.Review)]
+    [InlineData(Stage.Done)]
+    public async Task UnavailableCardCannotStartAWorkerOrWakeAnExistingOne(Stage status)
+    {
+        var task = _board.Create("Unavailable");
+        if (status == Stage.Done)
+            _board.Move(task.Id, Stage.Review, "human");
+        _board.Move(task.Id, status, "human");
+        Assert.StartsWith("Error:", await Call(_lead, "spawn_agent", new { profile_id = "worker", task_id = task.Id }));
+        Assert.StartsWith("Error:", await Call(_lead, "assign_task", new { agent = "Coder", task_id = task.Id }));
+        Assert.Equal(4, _supervisor.Sessions.Count);
+        Assert.Null(_board.Find(task.Id)!.Assignee);
+        Assert.Empty(_supervisor.GetSession(_worker).Inbox);
+    }
+
+    [Fact]
+    public async Task RejectedAdmissionReportsToolFailure()
+    {
+        var card = _board.Create("Unavailable");
+        _board.Move(card.Id, Stage.Blocked, "human");
+        var context = new ToolContext { AgentId = _lead };
+        await _tools.ExecuteAsync("spawn_agent", """{"profile_id":"worker"}""", context);
+        Assert.Equal(ToolFailure.Operation, context.Failure);
+        var retry = new ToolContext { AgentId = _lead };
+        await _tools.ExecuteAsync("assign_task", JsonSerializer.Serialize(new { agent = "Coder", task_id = card.Id }), retry);
+        Assert.Equal(ToolFailure.Operation, retry.Failure);
+    }
+
+    [Fact]
+    public async Task SpawnCannotStealFromAnIdleOwnerOrStartBeforeDependencies()
+    {
+        var task = _board.Create("In use");
+        var next = _board.Create("Depends on it", dependencies: [task.Id]);
+        await _supervisor.AssignTask(_worker, task.Id, notify: false);
+        foreach (var id in new[] { next.Id, task.Id, "T-404" })
+            Assert.StartsWith("Error:", await Call(_peer, "spawn_agent", new { profile_id = "worker", task_id = id }));
+        Assert.Equal(4, _supervisor.Sessions.Count);
+        Assert.Equal(_worker, _board.Find(task.Id)!.Assignee);
+        Assert.Equal(task.Id, _supervisor.GetSession(_worker).Agent.CurrentTaskId);
+        Assert.Null(_board.Find(next.Id)!.Assignee);
+    }
+
+    [Fact]
+    public async Task DeadOwnerCanBeReplacedButUnknownOwnerIsPreserved()
+    {
+        var card = _board.Create("Active");
+        var orphan = _board.Create("Unrestored");
+        var unknown = AgentId.New();
+        _board.Assign(orphan.Id, unknown, "human");
+        await _supervisor.AssignTask(_worker, card.Id, notify: false);
+        Assert.True(await _supervisor.Kill(_worker));
+        Task<string> Start(string id) => Call(_lead, "spawn_agent", new { profile_id = "worker", task_id = id });
+        Assert.StartsWith("Error:", await Start(orphan.Id));
+        Assert.Equal(unknown, _board.Find(orphan.Id)!.Assignee);
+        Assert.DoesNotContain("Error:", await Start(card.Id));
+        var next = Assert.Single(_supervisor.Sessions, s => s.Agent.CurrentTaskId == card.Id);
+        Assert.NotEqual(_worker, next.Agent.Id);
+        Assert.Equal(next.Agent.Id, _board.Find(card.Id)!.Assignee);
+    }
+
+    [Fact]
+    public async Task RestoreAllowsReplacingOnlyPersistedDeadOwners()
+    {
+        var store = new FileAgentStore(new JsonFileStore(_root.FullName));
+        var slots = new SlotManager([new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1" }], _ => _llm);
+        var supervisor = new AgentSupervisor(_tools, _events, _board, slots, store) { ManagedTeams = true };
+        supervisor.RegisterProfile(new AgentProfile { Id = "worker", Role = AgentRole.Worker });
+        supervisor.RegisterProfile(new AgentProfile { Id = "manager", Role = AgentRole.Manager });
+        var manager = supervisor.Spawn("manager", "Alpha");
+        var task = _board.Create("Release");
+        var skipped = _board.Create("Missing profile");
+        var id = AgentId.New();
+        store.SaveState(new() { Id = id.Value, ProfileId = "missing", CurrentTaskId = skipped.Id });
+        _board.Assign(skipped.Id, id, "human");
+        Task<AgentId> Start(AgentSupervisor target, string card) =>
+            target.SpawnAndAssignAsync("worker", "Work", true, card, "manager", spawnedBy: manager, notify: false);
+        var prior = await Start(supervisor, task.Id);
+        Assert.True(await supervisor.Kill(prior));
+        var restored = new AgentSupervisor(_tools, _events, _board, slots, store) { ManagedTeams = true };
+        restored.RegisterProfile(new AgentProfile { Id = "manager", Role = AgentRole.Manager });
+        restored.RegisterProfile(new AgentProfile { Id = "worker", Role = AgentRole.Worker });
+        Assert.Equal(1, restored.RestoreSessions());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Start(restored, skipped.Id));
+        Assert.Equal(id, _board.Find(skipped.Id)!.Assignee);
+        var replacement = await Start(restored, task.Id);
+        Assert.Equal(replacement, _board.Find(task.Id)!.Assignee);
+        Assert.Equal(task.Id, store.LoadState(replacement.Value)!.CurrentTaskId);
+    }
+
+    [Fact]
+    public void CommitRejectsChangesAfterPreflightBeforePublishingWorker()
+    {
+        var card = _board.Create("Available");
+        var published = false;
+        var admission = new KanbanService.WorkerAdmission(() => published = true, null);
+        admission.Check(card);
+        _board.Move(card.Id, Stage.Blocked, "human");
+        Assert.Throws<InvalidOperationException>(() =>
+            _board.Assign(card.Id, AgentId.New(), "manager", out _, admission));
+        Assert.False(published);
+        Assert.Null(_board.Find(card.Id)!.Assignee);
+        _board.Move(card.Id, Stage.Backlog, "human");
+        var claimed = _board.Assign(card.Id, _worker, "human");
+        Assert.Throws<InvalidOperationException>(() =>
+            _board.Assign(card.Id, AgentId.New(), "manager", out _, admission));
+        Assert.False(published);
+        Assert.Equal(_worker, _board.Find(card.Id)!.Assignee);
+        Assert.Equal(claimed!.Revision, _board.Find(card.Id)!.Revision);
+    }
+
+    [Fact]
+    public async Task CardIsLinkedBeforeAnyWorkerIsVisibleAndOnlyOneRacingManagerWins()
+    {
+        var card = _board.Create("Ready");
+        _board.Move(card.Id, Stage.InProgress, "owner");
+        var unassigned = new System.Collections.Concurrent.ConcurrentQueue<AgentId>();
+        _supervisor.SessionsChanged += () =>
+        {
+            foreach (var candidate in _supervisor.Sessions.Where(x => x.Agent.Name == "new"))
+                if (candidate.Agent.CurrentTaskId != card.Id || _board.Find(card.Id)!.Assignee != candidate.Agent.Id)
+                    unassigned.Enqueue(candidate.Agent.Id);
+        };
+        var race = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<string> Start(AgentId actor)
+        {
+            await race.Task;
+            return await Call(actor, "spawn_agent", new { profile_id = "worker", name = "new", task_id = card.Id });
+        }
+        var candidates = new[] { Start(_lead), Start(_peer) };
+        race.SetResult();
+        var answers = await Task.WhenAll(candidates);
+        Assert.Single(answers, text => text.StartsWith("Error:"));
+        Assert.Empty(unassigned);
+        var owner = Assert.Single(_supervisor.Sessions, s => s.Agent.Name == "new");
+        Assert.Equal(owner.Agent.Id, _board.Find(card.Id)!.Assignee);
+        Assert.Single(owner.Inbox);
+    }
+
+    [Fact]
+    public async Task FailedPreparationNeverPublishesAWorker()
+    {
+        var task = _board.Create("Bad repo", repo: "unconfigured");
+        var announced = false;
+        _supervisor.SessionsChanged += () => announced |= _supervisor.Sessions.Count > 4;
+        Assert.StartsWith("Error:", await Call(_lead, "spawn_agent", new { profile_id = "worker", task_id = task.Id }));
+        Assert.False(announced);
+        Assert.Equal(4, _supervisor.Sessions.Count);
+        Assert.Null(_board.Find(task.Id)!.Assignee);
+    }
+
+    [Fact]
+    public void RawSpawnCannotLeaveAWorkerWithoutAnAssignment()
+    {
+        var task = _board.Create("Exists");
+        Assert.Throws<InvalidOperationException>(() => _supervisor.Spawn("worker", "Extra", spawnedBy: _lead));
+        Assert.Throws<InvalidOperationException>(() => _supervisor.Spawn("worker", "Extra", taskId: task.Id, spawnedBy: _lead));
+        Assert.Null(_board.Find(task.Id)!.Assignee);
         Assert.Equal(4, _supervisor.Sessions.Count);
     }
 

@@ -345,8 +345,21 @@ public sealed partial class KanbanService
     public TaskCard? Assign(string taskId, AgentId? agentId, string actor) =>
         Assign(taskId, agentId, actor, out _);
 
-    // Решения фиксируем вместе с назначением, до уведомления подписчиков.
-    internal TaskCard? Assign(string taskId, AgentId? agentId, string actor, out string[] decisions)
+    internal sealed record WorkerAdmission(Action? Publish, AgentId? RetiredOwner)
+    {
+        internal void Check(TaskCard card)
+        {
+            if (card.Status is not (TaskStatus.Backlog or TaskStatus.InProgress))
+                throw new InvalidOperationException($"Задача {card.Id} в статусе {card.Status}. Для воркера нужна карточка Backlog или InProgress с выполненными зависимостями.");
+            if (Publish is not null && card.Assignee is { } owner && owner != RetiredOwner)
+                throw new InvalidOperationException($"У задачи {card.Id} уже есть исполнитель. Проверьте его отчёт или выберите свободную карточку через list_tasks(ready_only=true).");
+        }
+    }
+
+    // Проверку дублируем под блокировкой после подготовки рабочего каталога.
+    // Publish только добавляет подготовленную сессию в реестр до рассылки Changed.
+    internal TaskCard? Assign(string taskId, AgentId? agentId, string actor, out string[] decisions,
+        WorkerAdmission? admission = null)
     {
         decisions = [];
         TaskCard? card;
@@ -358,6 +371,7 @@ public sealed partial class KanbanService
                 return null;
             }
 
+            admission?.Check(found);
             if (agentId is not null) CheckDependencies(found);
             decisions = ActiveDecisions(found).Select(d => d.Text).ToArray();
             using var handoff = CheckAssignment(found, agentId);
@@ -366,6 +380,7 @@ public sealed partial class KanbanService
             found.UpdatedAt = DateTimeOffset.UtcNow;
             _board.Save(found);
             handoff?.Commit();
+            admission?.Publish?.Invoke();
             SafeEvents.AppendAfterCommit(_events, new DomainEvent
             {
                 Type = DomainEventTypes.TaskAssigned,

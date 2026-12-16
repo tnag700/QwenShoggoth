@@ -12,6 +12,7 @@ namespace Shoggoth.Core.Agents;
 public sealed class AgentLoopRequest
 {
     public bool ManagedTeams { get; init; }
+    internal ProgressRecovery Recovery { get; } = new();
 
     /// <summary>
     /// Итог пользователя перед публикацией. Если задан, текст накапливается до

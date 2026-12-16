@@ -45,21 +45,21 @@ public sealed class ReadFileTool : ITool
         var (fullPath, error) = ToolPaths.Resolve(context, path);
         if (fullPath is null)
         {
-            return error!;
+            return context.Fail(error!);
         }
 
         var limits = _limits.ReadFile;
         if (!File.Exists(fullPath))
         {
-            return $"Error: файл не найден: {ToolPaths.Display(context, fullPath)}";
+            return context.Fail($"Error: файл не найден: {ToolPaths.Display(context, fullPath)}");
         }
 
         var size = new FileInfo(fullPath).Length;
         if (size > limits.MaxFileBytes)
         {
-            return $"Error: файл слишком большой ({size / 1024 / 1024} МБ > лимита " +
+            return context.Fail($"Error: файл слишком большой ({size / 1024 / 1024} МБ > лимита " +
                    $"{limits.MaxFileBytes / 1024 / 1024} МБ). Режь через shell " +
-                   "(Get-Content -TotalCount / -Tail), целиком не читаем.";
+                   "(Get-Content -TotalCount / -Tail), целиком не читаем.");
         }
 
         var offset = ToolArguments.GetInt(document, "offset", 0);
@@ -69,7 +69,7 @@ public sealed class ReadFileTool : ITool
         // MaxWholeFileBytes < 0 — файл читается целиком при любом размере.
         if (limits.MaxWholeFileBytes >= 0 && !hasRange && size > limits.MaxWholeFileBytes)
         {
-            return TooLargeToReadWhole(context, fullPath, size, limits);
+            return context.Fail(TooLargeToReadWhole(context, fullPath, size, limits));
         }
 
         string[] lines;
@@ -80,14 +80,14 @@ public sealed class ReadFileTool : ITool
             var read = await stream.ReadAsync(head, cancellationToken);
             if (head.AsSpan(0, read).IndexOf((byte)0) >= 0)
             {
-                return "Error: бинарный файл — не читаем как текст.";
+                return context.Fail("Error: бинарный файл — не читаем как текст.");
             }
 
             lines = await File.ReadAllLinesAsync(fullPath, cancellationToken);
         }
         catch (IOException ex)
         {
-            return $"Error: не удалось прочитать файл: {ex.Message}";
+            return context.Fail($"Error: не удалось прочитать файл: {ex.Message}");
         }
 
         if (lines.Length == 0)
@@ -98,8 +98,8 @@ public sealed class ReadFileTool : ITool
         var start = Math.Max(hasRange ? offset : 1, 1);
         if (start > lines.Length)
         {
-            return $"{ToolPaths.Display(context, fullPath)} — offset {start} за концом файла " +
-                   $"({lines.Length} строк); читать нечего.";
+            return context.Fail($"{ToolPaths.Display(context, fullPath)} — offset {start} за концом файла " +
+                   $"({lines.Length} строк); читать нечего.");
         }
 
         // DefaultLimit < 0 — читать все строки до конца файла (кап выключен).

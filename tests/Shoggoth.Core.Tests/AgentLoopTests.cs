@@ -101,6 +101,39 @@ public class AgentLoopTests
     }
 
     [Fact]
+    public async Task ManagedLoopStopsTheBatchBeforeWritesAndTerminalCalls()
+    {
+        var root = Directory.CreateTempSubdirectory("shoggoth-guard-");
+        try
+        {
+            File.WriteAllText(Path.Combine(root.FullName, "sample"), "sample");
+            var tools = new InMemoryToolRegistry();
+            tools.Register(new ReadFileTool(new()));
+            tools.Register(new GrepTool(new()));
+            tools.Register(new WriteFileTool());
+            var request = new AgentLoopRequest
+            {
+                Conversation = [], ManagedTeams = true, ToolRegistry = tools, Tools = tools.Definitions,
+                Context = new ToolContext { AgentId = AgentId.New(), WorkDir = root.FullName },
+                Llm = new TwoCallLlmClient(
+                    (0, "1", "read_file", """{"path":"sample","limit":10}"""),
+                    (1, "2", "read_file", """{"limit":10,"path":"sample"}"""),
+                    (2, "3", "read_file", """{"path":"sample","limit":10,"offset":1}"""),
+                    (3, "4", "write_file", """{"path":"forbidden","content":"bad"}"""),
+                    (4, "5", "send_message", "{}"))
+            };
+            var events = await CollectAsync(request);
+            Assert.False(File.Exists(Path.Combine(root.FullName, "forbidden")));
+            Assert.DoesNotContain(events, e => e is TerminalToolCalledEvent or AgentDoneEvent);
+            Assert.Single(events.OfType<AgentErrorEvent>());
+            var results = request.Conversation.Where(m => m.Role == ChatRole.Tool).ToArray();
+            Assert.Equal(["1", "2", "3", "4", "5"], results.Select(m => m.ToolCallId));
+            Assert.All(results.Skip(3), r => Assert.Equal(CallOutcome.SkippedFailure, r.Evidence?.Outcome));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public async Task TextAnswer_DoneWithFinalText()
     {
         var client = new ScriptedLlmClient();
