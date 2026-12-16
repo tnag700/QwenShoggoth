@@ -1,0 +1,52 @@
+@inject SlotManager Slots
+@inject MultimodalOptions Multimodal
+
+<section class="events-block" aria-label="Состав контекста" style="overflow:auto;max-height:35vh">
+    <strong>Состав контекста</strong>
+    <button @onclick="Refresh">Обновить</button>
+    <button @onclick="Close">Закрыть</button>
+    <span class="muted">Снимок на @captured.ToString("HH:mm:ss") · обновление по кнопке</span>
+    <p>Последний ответ · @(report.LastServer ?? "маршрут неизвестен") · @(report.LastModel ?? "модель неизвестна") · данные сервера в токенах</p>
+    <p>Вход @Show(report.Latest?.ReportedPrompt) · выход @Show(report.Latest?.ReportedCompletion)
+        · из кеша @Show(report.Latest?.CachedTokens) · схемы @Show(report.Latest?.ToolBytes) Б</p>
+    <p>Текущая история · @route · окно @Show(report.Window) · оценка текста ≈ @report.TextTokens.ToString("N0") ток.</p>
+    <p>В символах · система @report.SystemChars · пользователь @report.UserChars · ответы @report.AssistantChars
+        · вызовы @report.CallChars · результаты @report.ResultChars · подсказки хода @report.ExtraChars</p>
+    <p>Схемы инструментов @report.SchemaBytes.ToString("N0") Б · изображений @report.Images
+        @if (report.Images > 0)
+        {
+            <span> · @(report.ImageTokens is long count ? $"оценка ≈ {count:N0} ток." : "обработка изображений не подтверждена")</span>
+        }
+    </p>
+    <small>Текст оценён по 4 символа на токен, без схем и изображений. Для кириллицы оценка может быть занижена.
+        Прочерк означает отсутствие подтверждённых данных.</small>
+</section>
+
+@code {
+    [Parameter, EditorRequired] public AgentSession Session { get; set; } = default!;
+    [Parameter, EditorRequired] public AgentSupervisor Supervisor { get; set; } = default!;
+    [Parameter] public EventCallback Close { get; set; }
+    private ContextBreakdown report = default!;
+    private string route = "";
+    private DateTimeOffset captured;
+    private static string Show(int? n) => n?.ToString("N0") ?? "—";
+
+    protected override void OnInitialized() => Refresh();
+
+    private void Refresh()
+    {
+        var pin = Session.Agent.ServerId ?? Session.Profile.ServerId;
+        captured = DateTimeOffset.Now;
+        var id = ContextBreakdown.ActiveRoute(pin, Slots.Usage.List()
+            .Where(x => x.AgentId == Session.Agent.Id.Value).Select(x => x.ServerId));
+        var endpoint = Slots.RoutedEndpoints.FirstOrDefault(e => e.Id == id && e.Enabled && Slots.GetState(e.Id) == EndpointState.Up);
+        route = endpoint is not null ? string.IsNullOrWhiteSpace(endpoint.Model) ? endpoint.Id : $"{endpoint.Id} · {endpoint.Model}" :
+            pin is null ? "авто, маршрут не подтверждён" : "закреплённый маршрут недоступен";
+        int window = endpoint is null ? 0 : Slots.ModelProfiles.Find(endpoint)?.ContextFor(endpoint) ?? endpoint.ContextLimit;
+        var tools = Supervisor.ContextTools(Session, out var extra);
+        if (Session.Profile.EffectiveRole == AgentRole.Director && Slots.ModelProfiles.DirectorNote(Slots) is { } note)
+            extra = extra is null ? note : extra + "\n" + note;
+        report = ContextBreakdown.Read(Session.ConversationSnapshot(), tools, extra, window,
+            endpoint?.Vision, Multimodal.ImageTokenEstimate);
+    }
+}

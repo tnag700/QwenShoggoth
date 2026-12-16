@@ -582,11 +582,16 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
 
     private static LlmUsage ParseUsage(JsonObject obj)
     {
-        var prompt = obj["prompt_tokens"]?.GetValue<int>() ?? 0;
-        var completion = obj["completion_tokens"]?.GetValue<int>() ?? 0;
+        static int? Read(JsonNode? node) =>
+            node is JsonValue value && value.TryGetValue<int>(out var n) && n >= 0 ? n : null;
+
+        var prompt = Read(obj["prompt_tokens"]);
+        var completion = Read(obj["completion_tokens"]);
         var cached = (obj["prompt_tokens_details"] as JsonObject)?["cached_tokens"] as JsonValue;
-        return new LlmUsage(prompt, completion)
+        return new LlmUsage(prompt ?? 0, completion ?? 0)
         {
+            HasPrompt = prompt.HasValue,
+            HasCompletion = completion.HasValue,
             CachedTokens = cached is not null && cached.TryGetValue<int>(out var hits) && hits >= 0 && hits <= prompt
                 ? hits
                 : null,

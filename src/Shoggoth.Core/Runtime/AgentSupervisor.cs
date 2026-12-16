@@ -3301,6 +3301,12 @@ public sealed class AgentSupervisor
         }
     }
 
+    public IReadOnlyList<ToolDefinition> ContextTools(AgentSession session, out string? gatewayCatalog)
+    {
+        var definitions = BuildToolDefinitions(session, out gatewayCatalog);
+        return Shoggoth.Core.Mcp.McpToolSearch.ForTurn(session.Profile, _tools, definitions)?.Tools ?? definitions;
+    }
+
     private IReadOnlyList<ToolDefinition> BuildToolDefinitions(AgentSession session, out string? gatewayCatalog)
     {
         gatewayCatalog = null;

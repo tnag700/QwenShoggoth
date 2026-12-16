@@ -21,13 +21,13 @@ internal sealed class McpToolSearch
 
     public IReadOnlyList<ToolDefinition> Tools { get; }
 
-    private McpToolSearch(AgentLoopRequest request, InMemoryToolRegistry registry, AgentProfile profile,
+    private McpToolSearch(IReadOnlyList<ToolDefinition> definitions, InMemoryToolRegistry registry, AgentProfile profile,
         Dictionary<string, McpTool> deferred)
     {
         _registry = registry;
         _profile = profile;
         _deferred = deferred;
-        var tools = request.Tools.Where(d => !deferred.ContainsKey(d.Name)).ToList();
+        var tools = definitions.Where(d => !deferred.ContainsKey(d.Name)).ToList();
         var names = deferred.Keys.Order(StringComparer.Ordinal).ToList();
         tools.Add(new ToolDefinition
         {
@@ -45,10 +45,13 @@ internal sealed class McpToolSearch
         Tools = tools;
     }
 
-    public static McpToolSearch? ForTurn(AgentLoopRequest request)
+    public static McpToolSearch? ForTurn(AgentLoopRequest request) =>
+        ForTurn(request.Profile, request.ToolRegistry, request.Tools);
+
+    public static McpToolSearch? ForTurn(AgentProfile? agent, IToolRegistry? source, IReadOnlyList<ToolDefinition> definitions)
     {
-        if (request.Profile is not { McpSearchThreshold: > 0 } profile ||
-            request.ToolRegistry is not InMemoryToolRegistry registry ||
+        if (agent is not { McpSearchThreshold: > 0 } profile ||
+            source is not InMemoryToolRegistry registry ||
             registry.Find(Search) is not null || registry.Find(Use) is not null ||
             profile.DeniedTools.Contains(Search, StringComparer.OrdinalIgnoreCase) ||
             profile.DeniedTools.Contains(Use, StringComparer.OrdinalIgnoreCase))
@@ -57,7 +60,7 @@ internal sealed class McpToolSearch
         }
 
         var deferred = new Dictionary<string, McpTool>(StringComparer.OrdinalIgnoreCase);
-        foreach (var definition in request.Tools)
+        foreach (var definition in definitions)
         {
             var name = definition.Name;
             if (registry.Find(name) is McpTool tool && ReferenceEquals(tool.Definition, definition)
@@ -69,7 +72,7 @@ internal sealed class McpToolSearch
         }
 
         return deferred.Count >= Math.Max(2, profile.McpSearchThreshold)
-            ? new McpToolSearch(request, registry, profile, deferred)
+            ? new McpToolSearch(definitions, registry, profile, deferred)
             : null;
     }
 

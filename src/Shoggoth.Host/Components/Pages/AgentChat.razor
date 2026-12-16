@@ -153,6 +153,7 @@ else
                             title="Показать/скрыть слои памяти агента (L1/L2/L3) — сводки сжатых сегментов разговора">
                         Память агента
                     </button>
+                    <button @onclick="() => { contextOpen = !contextOpen; CloseChatMenu(); }">Состав контекста</button>
                     <button @onclick="CompactNow" disabled="@(!CanCompact)"
                             title="@CompactTitle">Сжать контекст</button>
                     <button @onclick="CompactAllNow" disabled="@(!CanCompact)"
@@ -169,6 +170,11 @@ else
             }
         </div>
     </div>
+
+    @if (contextOpen)
+    {
+        <ContextPanel @key="session.Agent.Id" Session="session" Supervisor="Supervisor" Close="() => contextOpen = false" />
+    }
 
     @* TODO-панель (AGENT_TODO.md): логика в AgentTodoPanel (аудит: разрез
        бог-страницы). Открытость — здесь (тулбар), мутации — в компоненте. *@
@@ -435,6 +441,7 @@ else
     // НОВОМ сообщении; 🔓 — свободный скролл, авто-перемещений нет.
     // Per-agent в localStorage (тот же паттерн, что у драфта ввода).
     private bool chatLocked = true;
+    private bool contextOpen;
 
     private string LockKey => "shoggoth.chat.lock." + AgentId;
 

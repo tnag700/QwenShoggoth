@@ -134,6 +134,17 @@ public sealed record LlmChunk
 /// <summary>Расход токенов (только серверные значения, без оценок — DESIGN.md §16.1).</summary>
 public sealed record LlmUsage(int PromptTokens, int CompletionTokens)
 {
+    // В старой истории 0 также означал отсутствие поля. Сохраняем числовые
+    // счётчики для сумм сессии, наличие полей учитываем при отображении.
+    public bool? HasPrompt { get; init; }
+    public bool? HasCompletion { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int? ReportedPrompt => (HasPrompt ?? PromptTokens > 0) ? PromptTokens : null;
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int? ReportedCompletion => (HasCompletion ?? CompletionTokens > 0) ? CompletionTokens : null;
+
     /// <summary>Часть входа из кеша. Null — сервер не сообщил пригодное значение.</summary>
     public int? CachedTokens { get; init; }
 

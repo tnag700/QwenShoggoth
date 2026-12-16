@@ -324,9 +324,11 @@ else
 
         if (message.Usage is { } usage)
         {
-            parts.Add($"токены: {usage.PromptTokens} + {usage.CompletionTokens}");
+            parts.Add($"токены: {usage.ReportedPrompt?.ToString() ?? "?"} + {usage.ReportedCompletion?.ToString() ?? "?"}");
             parts.Add(usage.CachedTokens is { } cached
-                ? $"из кеша {cached:N0}, новый ввод {usage.PromptTokens - cached:N0}"
+                ? usage.ReportedPrompt is int prompt && prompt >= cached
+                    ? $"из кеша {cached:N0}, новый ввод {prompt - cached:N0}"
+                    : $"из кеша {cached:N0}, новый ввод неизвестен"
                 : "кеш — нет данных");
             if (usage.ToolBytes is > 0)
             {
