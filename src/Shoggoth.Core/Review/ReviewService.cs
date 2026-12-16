@@ -40,6 +40,20 @@ public sealed partial class ReviewService
     /// </summary>
     private readonly RefCountedGates _reviewGates = new();
 
+    // У разных карточек и даже разных проектов может быть одна и та же base.
+    private static readonly RefCountedGates BaseGates = new();
+
+    private async Task<T> WithBaseLockAsync<T>(RepoConfig repo, CancellationToken token, Func<Task<T>> action)
+    {
+        var common = await _git.RunAsync(repo.Path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], token);
+        var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(common.Success ? common.Output.Trim() : repo.Path));
+        var key = path + "\0" + repo.BaseBranch;
+        if (OperatingSystem.IsWindows()) key = key.ToUpperInvariant();
+        var gate = await BaseGates.AcquireAsync(key, token);
+        try { return await action(); }
+        finally { BaseGates.Release(key, gate); }
+    }
+
     public ReviewService(
         KanbanService kanban,
         GitWorkspace workspace,
@@ -194,10 +208,59 @@ public sealed partial class ReviewService
     private static ReviewResult StaleReview(string taskId) =>
         new(false, $"Ревью {taskId} устарело или уже выполняется. Обновите карточку.");
 
-    private async Task<ReviewResult> MergeReviewedAsync(
+    /// <summary>Новая ревизия от перетаскивания не должна делать восстановление Git невозможным.</summary>
+    public async Task<TaskCard?> DropCardAsync(KanbanService.CardDrag drag, TaskStatus status,
+        Func<bool> isCurrentProject, CancellationToken token = default)
+    {
+        if (drag.From is not (TaskStatus.Review or TaskStatus.Done))
+            return isCurrentProject() ? drag.Drop(_kanban, status) : null;
+
+        var gate = await _reviewGates.AcquireAsync(drag.Id, token);
+        try
+        {
+            if (_kanban.Find(drag.Id) is { Assignee: not null } card &&
+                _workspace.ResolveRepo(card.Repo) is { } repo &&
+                await PublicationBlockerAsync(repo, drag.Id, token) is { } blocker)
+                throw new InvalidOperationException(blocker);
+            return isCurrentProject() ? drag.Drop(_kanban, status) : null;
+        }
+        finally
+        {
+            _reviewGates.Release(drag.Id, gate);
+        }
+    }
+
+    private async Task<string?> PublicationBlockerAsync(RepoConfig repo, string taskId, CancellationToken token)
+    {
+        try
+        {
+            var pending = await ReadPublicationAsync(repo, taskId, token);
+            if (pending == null) return null;
+            var card = _kanban.Find(taskId);
+            if (card == null || !await CanResumeAsync(card, repo, pending.Entry, token))
+                return "Git уже обновлён. Чтобы восстановить запись по журналу, проверьте настройки, " +
+                    "ревизию карточки и состояние основной ветки.";
+            var action = card.Status == TaskStatus.Done
+                ? "Дописать журнал" : "Завершить по журналу";
+            return $"Git уже обновлён. Откройте карточку и выберите «{action}».";
+        }
+        catch (InvalidOperationException ex) { return ex.Message; }
+    }
+
+    private Task<ReviewResult> MergeReviewedAsync(
+        RepoConfig repo, TaskCard card, AgentId assignee, string actor, bool manual,
+        CancellationToken cancellationToken) =>
+        WithBaseLockAsync(repo, cancellationToken, () =>
+            MergeReviewedLockedAsync(repo, card, assignee, actor, manual, cancellationToken));
+
+    private async Task<ReviewResult> MergeReviewedLockedAsync(
         RepoConfig repo, TaskCard card, AgentId assignee, string actor, bool manual,
         CancellationToken cancellationToken)
     {
+        // Проверяем под общей блокировкой до любого изменения ветки задачи.
+        if (await PublicationBlockerAsync(repo, card.Id, cancellationToken) is { } blocker)
+            return new(false, blocker);
+
         // 1. Ветка агента → ветка задачи.
         var toTask = await _workspace.MergeAgentIntoTaskAsync(
             repo, card.Id, assignee.Value, cancellationToken);
@@ -226,7 +289,7 @@ public sealed partial class ReviewService
         }
 
         // 3. Ветка задачи → base.
-        var toBase = await MergeReservedAsync(repo, card, actor, cancellationToken);
+        var toBase = await MergeBaseAsync(repo, card, actor, cancellationToken);
         if (!toBase.Success)
         {
             return new ReviewResult(false, $"Мердж в base не удался:\n{toBase.Combined}");
@@ -330,10 +393,13 @@ public sealed partial class ReviewService
         if (card is null || approval is null)
             return new GitResult(false, -1, "", StaleReview(taskId).Message);
 
-        return await MergeReservedAsync(repo, card, Actors.Human, cancellationToken);
+        return await WithBaseLockAsync(repo, cancellationToken, async () =>
+            await PublicationBlockerAsync(repo, card.Id, cancellationToken) is { } blocker
+                ? new GitResult(false, -1, "", blocker)
+                : await MergeBaseAsync(repo, card, Actors.Human, cancellationToken));
     }
 
-    private async Task<GitResult> MergeReservedAsync(
+    private async Task<GitResult> MergeBaseAsync(
         RepoConfig repo, TaskCard card, string actor, CancellationToken cancellationToken)
     {
         var taskBranch = GitWorkspace.GetTaskBranch(card.Id, _workspace.ProjectId);

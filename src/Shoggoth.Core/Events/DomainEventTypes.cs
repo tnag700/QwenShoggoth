@@ -72,6 +72,7 @@ public static class DomainEventTypes
     public const string ReviewMergeStarted = "review.merge_started";
     public const string ReviewApproved = "review.approved";
     public const string RegressionChecked = "review.regression_checked";
+    public const string MergeCheckStarted = "review.merge_check_started";
     public const string MergeChecked = "review.merge_checked";
     public const string ReviewRejected = "review.rejected";
     public const string ReviewMergedManually = "review.merged_manually";

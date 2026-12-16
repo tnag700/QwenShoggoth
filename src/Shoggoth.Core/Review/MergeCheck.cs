@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Shoggoth.Core.Board;
 using Shoggoth.Core.Events;
 using Shoggoth.Core.Git;
@@ -15,7 +16,15 @@ public enum MergeCheckStatus { MergeFailed, Failed, TimedOut, Unverified, NoTest
 public sealed record MergeInputs(string TaskId, string Base, string Task, string Agent, string Config);
 
 public sealed record MergeCheckResult(MergeInputs Inputs, DateTimeOffset FinishedAt, MergeCheckStatus Status,
-    string? Tree, string Command, int? ExitCode, int? Executed, string Log);
+    string? Tree, string Command, int? ExitCode, int? Executed, string Log,
+    string? CheckId = null, long? Revision = null)
+{
+    // У старых записей нет идентификатора или ревизии. Их по-прежнему можно читать.
+    [JsonIgnore]
+    public bool CanMerge => Status == MergeCheckStatus.Passed && Executed > 0 && ExitCode == 0
+        && !string.IsNullOrWhiteSpace(CheckId) && Revision >= 0
+        && Tree is { Length: 40 or 64 } && Tree.All(Uri.IsHexDigit);
+}
 
 public sealed partial class ReviewService
 {
@@ -23,6 +32,7 @@ public sealed partial class ReviewService
     // середина (обычно шум) отбрасывается, но начало и конец команды видны.
     private const int MaxReportLogChars = 8000;
     private const int ReportLogHeadTailChars = MaxReportLogChars / 2;
+    public event Action<string>? MergeCheckRecorded;
 
     private (TaskCard Card, RepoConfig Repo) CheckTarget(string taskId)
     {
@@ -45,16 +55,25 @@ public sealed partial class ReviewService
         var hashes = refs.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (!refs.Success || hashes.Length != 3 || hashes.Any(h => h.Length is not (40 or 64) || !h.All(Uri.IsHexDigit)))
             throw new InvalidOperationException($"Не удалось определить три локальные ветки — {repo.BaseBranch}, {task}, {agent}.");
+        return new(card.Id, hashes[0], hashes[1], hashes[2], CheckConfig(card, repo));
+    }
+
+    private string CheckConfig(TaskCard card, RepoConfig repo)
+    {
+        var agent = GitWorkspace.GetAgentBranch(card.Id, card.Assignee!.Value.Value, _workspace.ProjectId);
         var context = JsonSerializer.SerializeToUtf8Bytes(new
         {
             repo.Name, repo.Path, repo.BaseBranch, repo.MergeCheckCommand, repo.MergeCheckTimeoutSeconds, agent,
             card.Description, card.DescriptionVersionId, card.AcceptanceCriteria, card.MergePolicy,
         });
-        return new(card.Id, hashes[0], hashes[1], hashes[2], Convert.ToHexString(SHA256.HashData(context)));
+        return Convert.ToHexString(SHA256.HashData(context));
     }
 
-    public Task<bool> IsCurrentAsync(MergeCheckResult result, CancellationToken token = default)
-        => IsCurrentAsync(result.Inputs, token);
+    public async Task<bool> IsCurrentAsync(MergeCheckResult result, CancellationToken token = default)
+        => result.CheckId is not null && result.Revision is { } revision
+            && await IsCurrentAsync(result.Inputs, token)
+            && _kanban.Find(result.Inputs.TaskId)?.Revision == revision
+            && LastMergeCheck(result.Inputs.TaskId) == result;
 
     public async Task<bool> IsCurrentAsync(MergeInputs inputs, CancellationToken token = default)
     {
@@ -73,11 +92,17 @@ public sealed partial class ReviewService
     {
         foreach (var ev in _events.Read().Reverse())
         {
-            if (ev.Type != DomainEventTypes.MergeChecked) continue;
             try
             {
+                if (ev.Type == DomainEventTypes.MergeCheckStarted)
+                {
+                    if (JsonSerializer.Deserialize<string>(ev.PayloadJson) == taskId) return null;
+                    continue;
+                }
+                if (ev.Type != DomainEventTypes.MergeChecked) continue;
                 var check = JsonSerializer.Deserialize<MergeCheckResult>(ev.PayloadJson, DomainJson.Options);
-                if (check?.Inputs?.TaskId == taskId) return check;
+                if (string.IsNullOrWhiteSpace(check?.Inputs?.TaskId)) return null;
+                if (check.Inputs.TaskId == taskId) return check;
             }
             catch (JsonException)
             {
@@ -99,21 +124,52 @@ public sealed partial class ReviewService
             var (card, repo) = CheckTarget(taskId);
             if (displayedRepo is not null && !ReferenceEquals(displayedRepo, repo))
                 throw new InvalidOperationException("Настройки изменились. Обновите карточку и проверьте команду.");
-            var inputs = await InputsAsync(card, repo, token);
-            var result = await RunCandidateAsync(repo, inputs, shell, token);
+            if (await PublicationBlockerAsync(repo, taskId, token) is { } blocker)
+                throw new InvalidOperationException(blocker);
+            // Обесцениваем старую проверку до чтения входных веток. Даже при
+            // отмене чтения SHA или остановке хоста прежний Passed уже не выдаётся.
             _events.Append(new DomainEvent
             {
-                Type = DomainEventTypes.MergeChecked,
-                Actor = Actors.Human,
-                PayloadJson = JsonSerializer.Serialize(result, DomainJson.Options),
+                Type = DomainEventTypes.MergeCheckStarted, Actor = Actors.Human,
+                PayloadJson = JsonSerializer.Serialize(taskId),
             });
-            return result;
+            NotifyCheckChanged(taskId);
+            var inputs = await InputsAsync(card, repo, token);
+            MergeCheckResult result;
+            try
+            {
+                result = await RunCandidateAsync(repo, inputs, shell, token);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or UnauthorizedAccessException
+                or InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // Прерванная повторная проверка также отменяет прежний успех.
+                SaveCheck(new(inputs, DateTimeOffset.UtcNow, MergeCheckStatus.Unverified, null,
+                    SecretRedactor.Redact(repo.MergeCheckCommand!), null, null, "Проверка прервана."), card.Revision);
+                throw;
+            }
+            return SaveCheck(result, card.Revision);
         }
         finally
         {
             _reviewGates.Release(taskId, gate);
         }
     }
+
+    private MergeCheckResult SaveCheck(MergeCheckResult result, long revision)
+    {
+        var saved = result with { CheckId = Guid.NewGuid().ToString("N"), Revision = revision };
+        _events.Append(new DomainEvent
+        {
+            Type = DomainEventTypes.MergeChecked, Actor = Actors.Human,
+            PayloadJson = JsonSerializer.Serialize(saved, DomainJson.Options),
+        });
+        NotifyCheckChanged(saved.Inputs.TaskId);
+        return saved;
+    }
+
+    private void NotifyCheckChanged(string taskId) =>
+        SafeEvents.Invoke(MergeCheckRecorded, taskId, ex => SafeEvents.ReportSubscriberError(_events, ex));
 
     private async Task<GitResult> MergeCandidateAsync(string dir, MergeInputs inputs, CancellationToken token)
     {
@@ -130,36 +186,55 @@ public sealed partial class ReviewService
         RepoConfig repo, MergeInputs inputs, IShellService shell, CancellationToken token)
     {
         var command = repo.MergeCheckCommand!;
-        MergeCheckResult Result(MergeCheckStatus status, string log, string? tree = null,
-            int? exitCode = null, int? executed = null)
+        ShellRunResult? run = null;
+        TrxSummary? summary = null;
+        var candidate = await BuildCandidateAsync(repo, inputs, token, async dir =>
         {
-            var clean = SecretRedactor.Redact(log);
-            if (clean.Length > MaxReportLogChars)
-            {
-                clean = clean[..ReportLogHeadTailChars] + "\n…\n" + clean[^ReportLogHeadTailChars..];
-            }
-            return new(inputs, DateTimeOffset.UtcNow, status, tree, SecretRedactor.Redact(command), exitCode, executed, clean);
-        }
+            // Отчёты из репозитория не попадут в новый каталог.
+            var results = "trx-" + Guid.NewGuid().ToString("N");
+            var reports = Directory.CreateDirectory(Path.Combine(dir, results)).FullName;
+            run = await shell.RunAsync(dir, command.Replace("{results}", results),
+                ShellInterpreter.Cmd, repo.MergeCheckTimeoutSeconds, token, isBuild: true);
+            if (!run.TimedOut) summary = TrxSummary.Read(reports);
+        });
+        var status = run switch
+        {
+            null => MergeCheckStatus.MergeFailed,
+            { TimedOut: true } => MergeCheckStatus.TimedOut,
+            { ExitCode: not 0 } => MergeCheckStatus.Failed,
+            _ when summary is null => MergeCheckStatus.Unverified,
+            _ when summary.Failed => MergeCheckStatus.Failed,
+            _ when summary.Executed == 0 => MergeCheckStatus.NoTests,
+            _ => MergeCheckStatus.Passed,
+        };
+        var log = SecretRedactor.Redact((run?.PartialOutput ?? run?.Combined) + candidate.Log);
+        if (log.Length > MaxReportLogChars)
+            log = log[..ReportLogHeadTailChars] + "\n…\n" + log[^ReportLogHeadTailChars..];
+        return new(inputs, DateTimeOffset.UtcNow, status, candidate.Tree,
+            SecretRedactor.Redact(command), run?.ExitCode, summary?.Executed, log);
+    }
 
-        // Берём хеши, а не подвижные имена веток. Порядок как в MergeManuallyAsync:
-        // даже после approve у агента могли появиться новые коммиты.
-        var parent = Path.Combine(_workspace.WorkspaceRoot, "_checks");
-        Directory.CreateDirectory(parent);
-        var dir = Path.Combine(parent, Guid.NewGuid().ToString("N"));
-        // Создание и удаление worktree доводим до конца даже при отмене из UI.
-        GitResult? added = null;
-        MergeCheckResult? result = null;
+    private sealed record Candidate(string? Commit, string? Tree, string Log);
+
+    // Обе операции собирают одно дерево по трём зафиксированным SHA.
+    // Команду передаёт только явная проверка, уже после чтения хеша дерева.
+    private async Task<Candidate> BuildCandidateAsync(RepoConfig repo, MergeInputs inputs,
+        CancellationToken token, Func<string, Task>? test = null)
+    {
+        var parent = Directory.CreateDirectory(Path.Combine(_workspace.WorkspaceRoot, "_checks"));
+        var dir = Path.Combine(parent.FullName, Guid.NewGuid().ToString("N"));
+        var added = await _git.RunAsync(repo.Path, ["worktree", "add", "--detach", dir, inputs.Task]);
+        Candidate? result = null;
         try
         {
-            result = await BuildCandidateAsync();
+            result = await BuildAsync();
         }
         finally
         {
             // При отказе post-checkout Git уже мог зарегистрировать рабочую копию.
-            if (added is { Success: true } || Directory.Exists(dir))
+            if (added.Success || Directory.Exists(dir))
             {
                 var cleanup = await _git.WorktreeRemoveAsync(repo.Path, dir, CancellationToken.None);
-                // Сбой уборки не глотает результат проверки — он добавляется в лог.
                 if (!cleanup.Success && result is not null)
                     result = result with
                     {
@@ -167,34 +242,19 @@ public sealed partial class ReviewService
                     };
             }
         }
-        return result!;
+        return result;
 
-        async Task<MergeCheckResult> BuildCandidateAsync()
+        async Task<Candidate> BuildAsync()
         {
-            added = await _git.RunAsync(repo.Path, ["worktree", "add", "--detach", dir, inputs.Task]);
-            if (!added.Success) return Result(MergeCheckStatus.MergeFailed, added.Combined);
+            if (!added.Success) return new(null, null, added.Combined);
             var merged = await MergeCandidateAsync(dir, inputs, token);
-            if (!merged.Success) return Result(MergeCheckStatus.MergeFailed, merged.Combined);
-            var tree = await _git.RunAsync(dir, ["rev-parse", "HEAD^{tree}"], token);
-            if (!tree.Success) return Result(MergeCheckStatus.MergeFailed, tree.Combined);
-
-            // Уникальная пустая папка исключает отчёты, уже лежавшие в репозитории.
-            var results = "trx-" + Guid.NewGuid().ToString("N");
-            var reports = Path.Combine(dir, results);
-            Directory.CreateDirectory(reports);
-            var run = await shell.RunAsync(dir, command.Replace("{results}", results),
-                ShellInterpreter.Cmd, repo.MergeCheckTimeoutSeconds, token, isBuild: true);
-            var summary = run.TimedOut ? null : TrxSummary.Read(reports);
-            var status = run switch
-            {
-                { TimedOut: true } => MergeCheckStatus.TimedOut,
-                { ExitCode: not 0 } => MergeCheckStatus.Failed,
-                _ when summary is null => MergeCheckStatus.Unverified,
-                _ when summary.Failed => MergeCheckStatus.Failed,
-                _ when summary.Executed == 0 => MergeCheckStatus.NoTests,
-                _ => MergeCheckStatus.Passed,
-            };
-            return Result(status, run.PartialOutput ?? run.Combined, tree.Output.Trim(), run.ExitCode, summary?.Executed);
+            if (!merged.Success) return new(null, null, merged.Combined);
+            var head = await _git.RunAsync(dir, ["rev-parse", "HEAD", "HEAD^{tree}"], token);
+            var hashes = head.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (!head.Success || hashes.Length != 2 || hashes.Any(h => h.Length != inputs.Base.Length || !h.All(Uri.IsHexDigit)))
+                return new(null, null, $"Не удалось прочитать коммит и дерево. {head.Combined}");
+            if (test != null) await test(dir);
+            return new(hashes[0], hashes[1], "");
         }
     }
 }

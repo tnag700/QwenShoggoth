@@ -39,7 +39,9 @@ public sealed class JsonTaskBoard : ITaskBoard
     {
         lock (_gate)
         {
-            var tasks = Snapshot;
+            // При отказе записи в памяти должна остаться последняя сохранённая
+            // ревизия. В частности, можно повторить переход Review → Done.
+            var tasks = Snapshot.ToList();
             var index = tasks.FindIndex(t => t.Id == card.Id);
             if (index >= 0)
             {
@@ -51,6 +53,7 @@ public sealed class JsonTaskBoard : ITaskBoard
             }
 
             _store.Write(FileName, new BoardFile { Tasks = tasks });
+            _snapshot = tasks;
         }
     }
 

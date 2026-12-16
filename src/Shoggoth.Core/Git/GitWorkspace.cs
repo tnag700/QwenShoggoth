@@ -297,6 +297,113 @@ public sealed class GitWorkspace
         return new GitResult(true, 0, string.Join("\n", outputs), "");
     }
 
+    private async Task<bool> OnBaseBranchAsync(RepoConfig repo, CancellationToken token)
+    {
+        var branch = await _git.RunAsync(repo.Path, ["symbolic-ref", "-q", "HEAD"], token);
+        return branch.Success && branch.Output.Trim() == $"refs/heads/{repo.BaseBranch}";
+    }
+
+    internal async Task<bool> IsBaseAtAsync(RepoConfig repo, string commit, string tree, CancellationToken token)
+    {
+        if (!await OnBaseBranchAsync(repo, token)) return false;
+        var head = await _git.RunAsync(repo.Path, ["rev-parse", "HEAD", "HEAD^{tree}"], token);
+        return head.Success && head.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries |
+            StringSplitOptions.TrimEntries).SequenceEqual([commit, tree]);
+    }
+
+    internal async Task CheckCleanBaseAsync(RepoConfig repo, string expected, CancellationToken token,
+        string? incoming = null)
+    {
+        if (!await OnBaseBranchAsync(repo, token))
+            throw new InvalidOperationException($"Рабочая копия должна быть на ветке {repo.BaseBranch}.");
+        var index = await _git.RunAsync(repo.Path, ["diff", "--cached", "--quiet", expected, "--"], token);
+        var status = await _git.RunAsync(repo.Path,
+            ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"], token);
+        if (!index.Success || !status.Success || status.Output.Length != 0)
+            throw new InvalidOperationException("Проверьте индекс и локальные изменения в рабочей копии базы.");
+        if (incoming != null) await CheckIgnoredPathsAsync(repo, expected, incoming, token);
+    }
+
+    // read-tree --dry-run допускает перезапись игнорируемого файла. Проверяем
+    // пересечения с новыми путями отдельно, включая замену каталога файлом.
+    private async Task CheckIgnoredPathsAsync(RepoConfig repo, string expected, string incoming, CancellationToken token)
+    {
+        async Task<string[]> PathsAsync(string[] args)
+        {
+            var result = await _git.RunAsync(repo.Path, args, token);
+            if (!result.Success || (result.Output.Length != 0 && !result.Output.EndsWith('\0')))
+                throw new InvalidOperationException("Не удалось сверить пути в рабочей копии базы.");
+            return result.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        var ignored = await PathsAsync(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
+        if (ignored.Length == 0) return;
+        var added = await PathsAsync(["diff", "-z", "--name-only", "--no-renames", "--diff-filter=A",
+            expected, incoming, "--"]);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var local in ignored)
+        {
+            var path = local.TrimEnd('/') + "/";
+            if (added.Any(name => (name + "/").StartsWith(path, comparison) || path.StartsWith(name + "/", comparison)))
+                throw new InvalidOperationException($"Слияние затрагивает игнорируемый путь {local}. Файлы сохранены.");
+        }
+    }
+
+    // HEAD уже опубликован. Сверяем индекс с деревьями явно: status относительно
+    // нового HEAD посчитает чистый старый индекс локальной правкой.
+    internal async Task FinishCheckoutAsync(RepoConfig repo, string expected, string commit, string tree)
+    {
+        var index = await _git.RunAsync(repo.Path, ["diff", "--cached", "--quiet", commit, "--"]);
+        if (index.ExitCode == 1)
+        {
+            var old = await _git.RunAsync(repo.Path, ["diff", "--cached", "--quiet", expected, "--"]);
+            var worktree = await _git.RunAsync(repo.Path, ["diff", "--quiet", "--ignore-submodules=none", "--"]);
+            var untracked = await _git.RunAsync(repo.Path, ["ls-files", "-z", "--others", "--exclude-standard"]);
+            if (!old.Success || !worktree.Success || !untracked.Success || untracked.Output.Length != 0)
+                throw new InvalidOperationException("Рабочая копия или индекс изменились. Локальные файлы сохранены.");
+            await CheckIgnoredPathsAsync(repo, expected, commit, CancellationToken.None);
+            if (!await IsBaseAtAsync(repo, commit, tree, CancellationToken.None))
+                throw new InvalidOperationException("После записи ветка изменилась. Сверьте HEAD и журнал.");
+            var checkout = await _git.RunAsync(repo.Path, ["read-tree", "-m", "-u", expected, commit]);
+            if (!checkout.Success)
+                throw new InvalidOperationException($"Ветка обновлена. Проверьте рабочую копию. {checkout.Combined}");
+        }
+        else if (!index.Success)
+            throw new InvalidOperationException("Не удалось проверить индекс базы.");
+
+        await CheckCleanBaseAsync(repo, commit, CancellationToken.None);
+        if (!await IsBaseAtAsync(repo, commit, tree, CancellationToken.None))
+            throw new InvalidOperationException("Вершина базы изменилась. Сверьте коммит с журналом.");
+    }
+
+    // Ссылки, занятые живыми worktree или сдвинувшиеся после проверки, оставляем.
+    // Не обходим чужие ветки агентов по маске.
+    internal async Task<GitResult> CleanupCheckedAsync(RepoConfig repo, string taskId, string agentId,
+        string taskSha, string agentSha)
+    {
+        var task = GetTaskBranch(taskId, ProjectId);
+        var path = GetTaskWorktreePath(taskId);
+        if (Directory.Exists(path))
+        {
+            var head = await _git.RunAsync(path, ["rev-parse", "HEAD"]);
+            if (!head.Success || head.Output.Trim() != taskSha)
+                return new(true, 0, "Рабочая копия задачи изменилась и сохранена.", "");
+            var removed = await RemoveCleanWorktreeAsync(repo, path, task, CancellationToken.None);
+            if (!removed.Success) return removed;
+        }
+
+        foreach (var (name, sha) in new[] { (task, taskSha), (GetAgentBranch(taskId, agentId, ProjectId), agentSha) })
+        {
+            var reference = $"refs/heads/{name}";
+            var info = await _git.RunAsync(repo.Path, ["for-each-ref", "--format=%(objectname) %(worktreepath)", reference]);
+            if (!info.Success) return info;
+            if (info.Output.Trim() != sha) continue;
+            var deleted = await _git.RunAsync(repo.Path, ["update-ref", "--no-deref", "-d", reference, sha]);
+            if (!deleted.Success) return deleted;
+        }
+        return new(true, 0, "", "");
+    }
+
     private static void TryRemoveEmptyDirectory(string path)
     {
         try

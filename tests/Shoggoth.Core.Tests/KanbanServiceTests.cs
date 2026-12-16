@@ -1,5 +1,7 @@
 using Shoggoth.Core.Agents;
 using Shoggoth.Core.Board;
+using Shoggoth.Core.Events;
+using Shoggoth.Core.Storage;
 using Shoggoth.Infrastructure.Storage;
 using Xunit;
 using TaskStatus = Shoggoth.Core.Board.TaskStatus;
@@ -59,6 +61,155 @@ public class KanbanServiceTests : IDisposable
         Assert.Contains(new FileEventLog(store).Read(),
             e => e.Type == "task.status_changed" && e.Actor == "director");
     }
+
+    [Fact]
+    public void Drag_UndoesManualBlockOfCompletedCard_WithoutUnlockingMove()
+    {
+        var service = CreateService(out var store);
+        var done = CreateDone(service);
+        var blocked = Drag(service, done, TaskStatus.Blocked);
+
+        Assert.False(KanbanService.IsTransitionAllowed(TaskStatus.Blocked, TaskStatus.Done));
+        Assert.Throws<InvalidOperationException>(() => service.Move(done.Id, TaskStatus.Done, "human"));
+        var repeat = new KanbanService.CardDrag(service, blocked);
+        var restored = Drag(service, blocked, TaskStatus.Done);
+        Assert.Null(repeat.Drop(service, TaskStatus.Done));
+
+        Assert.Equal(TaskStatus.Done, service.Find(done.Id)!.Status);
+        Assert.Equal(done.Revision + 2, restored.Revision);
+        var last = new FileEventLog(store).Read().Last();
+        Assert.Equal("task.status_changed", last.Type);
+        Assert.Equal("human", last.Actor);
+        using var entry = System.Text.Json.JsonDocument.Parse(last.PayloadJson);
+        Assert.Equal("Blocked", entry.RootElement.GetProperty("from").GetString());
+        Assert.Equal("Done", entry.RootElement.GetProperty("to").GetString());
+        Assert.Contains("блокировк", entry.RootElement.GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public void Drag_JournalFailureAfterSave_NotifiesBoardAndKeepsUndo()
+    {
+        var store = new JsonFileStore(_root);
+        using var log = new FileEventLog(store);
+        var journal = new FailingJournal(log);
+        var service = new KanbanService(new JsonTaskBoard(store), journal);
+        var review = Drag(service, service.Create("Проверено"), TaskStatus.Review);
+        var done = Drag(service, review, TaskStatus.Done);
+        var seen = new List<TaskStatus>();
+        service.Changed += () => seen.Add(service.Find(done.Id)!.Status);
+
+        journal.Failure = new IOException("Сбой журнала");
+        var blocked = Drag(service, done, TaskStatus.Blocked);
+        Assert.Equal(DomainEventTypes.SystemEventError, log.Read().Last().Type);
+        Assert.Equal(TaskStatus.Blocked, new JsonTaskBoard(store).Load().Single().Status);
+
+        journal.Failure = new UnauthorizedAccessException("Журнал недоступен");
+        journal.FailDiagnostics = true;
+        var restored = Drag(service, blocked, TaskStatus.Done);
+        Assert.Equal(done.Revision + 2, restored.Revision);
+        Assert.Equal(TaskStatus.Done, new JsonTaskBoard(store).Load().Single().Status);
+        Assert.Equal([TaskStatus.Blocked, TaskStatus.Done], seen);
+
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            service.Move(done.Id, TaskStatus.Blocked, "human"));
+    }
+
+    private sealed class FailingJournal(IEventLog log) : IEventLog
+    {
+        public Exception? Failure { get; set; }
+        public bool FailDiagnostics { get; set; }
+
+        public void Append(DomainEvent ev)
+        {
+            if (Failure is not null && (ev.Type == DomainEventTypes.TaskStatusChanged || FailDiagnostics))
+                throw Failure;
+            log.Append(ev);
+        }
+
+        public IReadOnlyList<DomainEvent> Read() => log.Read();
+    }
+
+    [Fact]
+    public void Drag_CannotCompleteAnUnreviewedOrProgrammaticallyBlockedCard()
+    {
+        var service = CreateService(out _);
+        var fresh = service.Create("Без ревью");
+        var blocked = Drag(service, fresh, TaskStatus.Blocked);
+        var error = Assert.Throws<InvalidOperationException>(() => Drag(service, blocked, TaskStatus.Done));
+        Assert.Contains("Ревью", error.Message);
+
+        var done = CreateDone(service);
+        var viaApi = service.Move(done.Id, TaskStatus.Blocked, "human")!;
+        Assert.Throws<InvalidOperationException>(() => Drag(service, viaApi, TaskStatus.Done));
+        Assert.Equal(2, service.List(TaskStatus.Blocked).Count);
+    }
+
+    [Fact]
+    public void Drag_RejectsStaleRevision_AndCannotUndoAfterAnEdit()
+    {
+        var service = CreateService(out _);
+        var blocked = Drag(service, CreateDone(service), TaskStatus.Blocked);
+        var drag = new KanbanService.CardDrag(service, blocked);
+        var edited = service.Update(blocked.Id, "Изменено", null, null, null, "human")!;
+
+        Assert.Null(drag.Drop(service, TaskStatus.Review));
+        Assert.Throws<InvalidOperationException>(() => Drag(service, edited, TaskStatus.Done));
+        Assert.Equal(edited.Revision, service.Find(blocked.Id)!.Revision);
+        Assert.Equal(TaskStatus.Blocked, service.Find(blocked.Id)!.Status);
+    }
+
+    [Fact]
+    public void Drag_IsBoundToOriginalBoard_EvenWithMatchingIdAndRevision()
+    {
+        var service = CreateService(out _);
+        var otherStore = new JsonFileStore(Path.Combine(_root, "other"));
+        var other = new KanbanService(new JsonTaskBoard(otherStore), new FileEventLog(otherStore));
+        var blocked = Drag(service, CreateDone(service), TaskStatus.Blocked);
+        var otherBlocked = Drag(other, CreateDone(other), TaskStatus.Blocked);
+        var drag = new KanbanService.CardDrag(service, blocked);
+
+        Assert.Equal((blocked.Id, blocked.Revision), (otherBlocked.Id, otherBlocked.Revision));
+        Assert.Null(drag.Drop(other, TaskStatus.Done));
+        Assert.Equal(TaskStatus.Blocked, service.Find(blocked.Id)!.Status);
+        Assert.Equal(TaskStatus.Blocked, other.Find(blocked.Id)!.Status);
+    }
+
+    [Fact]
+    public void Drag_DoesNotRecreateUndoFromJournalAfterRestart()
+    {
+        var service = CreateService(out _);
+        var blocked = Drag(service, CreateDone(service), TaskStatus.Blocked);
+        var restarted = CreateService(out _);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            Drag(restarted, restarted.Find(blocked.Id)!, TaskStatus.Done));
+    }
+
+    [Fact]
+    public void Drag_RespectsMergeReservation_AndRejectsLateDrop()
+    {
+        var service = CreateService(out _);
+        var card = service.Create("Проверка");
+        var review = Drag(service, card, TaskStatus.Review);
+        var drag = new KanbanService.CardDrag(service, review);
+        using (var reservation = service.TryReserveMerge(review)!)
+        {
+            Assert.Throws<InvalidOperationException>(() => drag.Drop(service, TaskStatus.Blocked));
+            reservation.Complete("director", "Проверено");
+        }
+        Assert.Null(drag.Drop(service, TaskStatus.Blocked));
+        Assert.Equal(TaskStatus.Done, service.Find(card.Id)!.Status);
+    }
+
+    private static TaskCard CreateDone(KanbanService service)
+    {
+        var card = service.Create("Проверенная задача");
+        service.Move(card.Id, TaskStatus.Review, "director");
+        return service.Move(card.Id, TaskStatus.Done, "director")!;
+    }
+
+    private static TaskCard Drag(KanbanService service, TaskCard card, TaskStatus status) =>
+        new KanbanService.CardDrag(service, card).Drop(service, status)!;
 
     [Fact]
     public void Move_WithReason_LogsReasonInPayload()

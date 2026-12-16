@@ -2,11 +2,28 @@
 @inject IShellService Shell
 @inject ProjectRegistry Projects
 
-@if (string.IsNullOrWhiteSpace(Repo.MergeCheckCommand))
+@if (error is not null)
+{
+    <p role="alert">@error</p>
+}
+@if (recovery is { } pending)
+{
+    <section class="panel">
+        <h3>@(Done ? "Задача завершена. Осталось дописать журнал." : "Git уже обновлён. Осталось завершить карточку.")</h3>
+        <pre class="diff">ID проверки   @pending.CheckId
+Коммит        @pending.Commit
+Дерево        @pending.Tree</pre>
+        <button class="btn btn-primary" disabled="@merging" @onclick="() => MergeChecked(pending.CheckId)">
+            @(Done ? "Дописать журнал" : "Завершить по журналу")
+        </button>
+        <span class="muted"> Без повторного слияния и запуска тестов</span>
+    </section>
+}
+else if (!Done && string.IsNullOrWhiteSpace(Repo.MergeCheckCommand))
 {
     <p class="muted">Для запуска тестов на результате слияния укажите команду в настройках репозитория.</p>
 }
-else
+else if (!Done)
 {
     <section class="panel">
         <h3>Проверка слияния · исполнитель → задача → @Repo.BaseBranch</h3>
@@ -18,17 +35,13 @@ else
         }
         else
         {
-            <button class="btn" @onclick="Run">Проверить слияние (@Repo.MergeCheckTimeoutSeconds с)</button>
-        }
-        @if (error is not null)
-        {
-            <p role="alert">@error</p>
+            <button class="btn" disabled="@merging" @onclick="Run">Проверить слияние (@Repo.MergeCheckTimeoutSeconds с)</button>
         }
         @if (last is not null && !running)
         {
             <p><strong>@(current ? "Версии совпали при последней сверке" : "Результат устарел или ветки недоступны")</strong>
                 · @last.FinishedAt.ToLocalTime().ToString("g")
-                <button class="btn" @onclick="Refresh">Сверить версии</button>
+                <button class="btn" disabled="@merging" @onclick="Refresh">Сверить версии</button>
             </p>
             <p>Git — @(last.Tree is null ? "слияние не удалось" : "слияние выполнено") · @Label(last.Status)
                 @if (last.Executed is { } count)
@@ -36,9 +49,19 @@ else
                     <span> · Выполнено тестов — @count</span>
                 }
             </p>
+            @if (last.CanMerge && current)
+            {
+                var checkId = last.CheckId!;
+                <button class="btn btn-primary" disabled="@merging" @onclick="() => MergeChecked(checkId)">
+                    Слить проверенный результат
+                </button>
+                <span class="muted"> Без повторного запуска тестов</span>
+            }
             <details>
                 <summary>Версии и вывод команды</summary>
-                <pre class="diff">База          @last.Inputs.Base
+                <pre class="diff">ID проверки   @last.CheckId
+Ревизия       @last.Revision
+База          @last.Inputs.Base
 Задача        @last.Inputs.Task
 Исполнитель   @last.Inputs.Agent
 Дерево        @last.Tree
@@ -56,14 +79,33 @@ else
     [Parameter, EditorRequired] public ProjectContainer Project { get; set; } = default!;
     [Parameter, EditorRequired] public string TaskId { get; set; } = "";
     [Parameter, EditorRequired] public RepoConfig Repo { get; set; } = default!;
+    [Parameter] public bool Done { get; set; }
 
     private MergeCheckResult? last;
     private bool running;
     private bool current;
+    private bool merging;
+    private ReviewService.CheckedMergeRecovery? recovery;
+    private int refreshVersion;
     private string? error;
     private CancellationTokenSource? active;
 
-    protected override Task OnInitializedAsync() => Refresh();
+    protected override Task OnInitializedAsync()
+    {
+        Project.Review.MergeCheckRecorded += OnCheckRecorded;
+        return Refresh();
+    }
+
+    private void OnCheckRecorded(string taskId)
+    {
+        if (taskId != TaskId) return;
+        _ = InvokeAsync(async () =>
+        {
+            if (running || merging) return;
+            await Refresh();
+            StateHasChanged();
+        });
+    }
 
     private static string Label(MergeCheckStatus status) => status switch
     {
@@ -77,16 +119,37 @@ else
 
     private async Task Refresh()
     {
+        var version = ++refreshVersion;
         current = false;
-        last = Project.Review.LastMergeCheck(TaskId);
-        if (last is not null)
-            current = await Project.Review.IsCurrentAsync(last);
+        var pending = await Project.Review.PendingCheckedAsync(TaskId);
+        if (version != refreshVersion) return;
+        recovery = pending;
+        last = Done || pending != null ? null : Project.Review.LastMergeCheck(TaskId);
+        if (last is null) return;
+        var upToDate = await Project.Review.IsCurrentAsync(last);
+        if (version == refreshVersion) current = upToDate;
+    }
+
+    private async Task MergeChecked(string checkId)
+    {
+        if (merging || running || !ReferenceEquals(Projects.Active, Project)) return;
+        merging = true;
+        error = null;
+        try
+        {
+            var result = await Project.Review.MergeCheckedAsync(TaskId, checkId);
+            if (!result.Success) error = result.Message;
+            await Refresh();
+        }
+        finally { merging = false; }
     }
 
     private async Task Run()
     {
-        if (running || !ReferenceEquals(Projects.Active, Project)) return;
+        if (running || merging || !ReferenceEquals(Projects.Active, Project)) return;
         running = true;
+        current = false;
+        refreshVersion++;
         error = null;
         last = null;
         using var cancel = new CancellationTokenSource();
@@ -112,5 +175,9 @@ else
     }
 
     private void Cancel() => active?.Cancel();
-    public void Dispose() => Cancel();
+    public void Dispose()
+    {
+        Project.Review.MergeCheckRecorded -= OnCheckRecorded;
+        Cancel();
+    }
 }

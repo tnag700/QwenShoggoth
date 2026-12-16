@@ -144,9 +144,10 @@ else
         }
     </div>
 
-    @if (card.Status == TaskStatus.Review && Workspace.ResolveRepo(card.Repo) is { } checkRepo)
+    @if (card.Status is TaskStatus.Review or TaskStatus.Done && Workspace.ResolveRepo(card.Repo) is { } checkRepo)
     {
-        <MergeCheckPanel @key="(Proj, card.Id, checkRepo)" Project="Proj" TaskId="@card.Id" Repo="checkRepo" />
+        <MergeCheckPanel @key="(Proj, card.Id, card.Revision, checkRepo)" Project="Proj" TaskId="@card.Id"
+                         Repo="checkRepo" Done="@(card.Status == TaskStatus.Done)" />
     }
 
     <h2>Правка</h2>

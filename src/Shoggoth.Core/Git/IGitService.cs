@@ -20,6 +20,11 @@ public interface IGitService
         CancellationToken cancellationToken = default,
         int timeoutSeconds = 60);
 
+    /// <summary>Передача данных Git через stdin в UTF-8 без BOM, включая NUL-разделители.</summary>
+    Task<GitResult> RunWithInputAsync(string workDir, IReadOnlyList<string> arguments, string input,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(new GitResult(false, -1, "", "Этот Git-сервис не поддерживает stdin."));
+
     Task<GitResult> StatusAsync(string workDir, CancellationToken cancellationToken = default);
 
     Task<GitResult> DiffAsync(string workDir, string? target = null, CancellationToken cancellationToken = default);

@@ -21,15 +21,25 @@ public sealed class GitService : IGitService
         _pipeReadGrace = pipeReadGrace ?? ProcessSupport.DefaultPipeReadGrace;
     }
 
-    public async Task<GitResult> RunAsync(
+    public Task<GitResult> RunAsync(
         string workDir,
         IReadOnlyList<string> arguments,
         CancellationToken cancellationToken = default,
-        int timeoutSeconds = 60)
+        int timeoutSeconds = 60) =>
+        RunCoreAsync(workDir, arguments, null, cancellationToken, timeoutSeconds);
+
+    public Task<GitResult> RunWithInputAsync(string workDir, IReadOnlyList<string> arguments, string input,
+        CancellationToken cancellationToken = default) =>
+        RunCoreAsync(workDir, arguments, input, cancellationToken, 60);
+
+    private async Task<GitResult> RunCoreAsync(string workDir, IReadOnlyList<string> arguments,
+        string? input, CancellationToken cancellationToken, int timeoutSeconds)
     {
         var startInfo = new ProcessStartInfo("git")
         {
             WorkingDirectory = workDir,
+            RedirectStandardInput = input is not null,
+            StandardInputEncoding = input is null ? null : new System.Text.UTF8Encoding(false),
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             // Git for Windows отдаёт пути (-z) в UTF-8 даже при OEM-кодировке консоли.
@@ -62,7 +72,20 @@ public sealed class GitService : IGitService
 
         try
         {
+            if (input is not null)
+            {
+                await process.StandardInput.WriteAsync(input.AsMemory(), timeoutCts.Token);
+                await process.StandardInput.FlushAsync(timeoutCts.Token);
+                process.StandardInput.Close();
+            }
             await process.WaitForExitAsync(timeoutCts.Token);
+        }
+        catch (IOException ex) when (input is not null)
+        {
+            ProcessSupport.KillTree(process);
+            var (stdout, _) = await ProcessSupport.SafeAsync(stdoutTask);
+            var (stderr, _) = await ProcessSupport.SafeAsync(stderrTask);
+            return new(false, -1, stdout, $"Не удалось передать данные Git. {ex.Message}\n{stderr}");
         }
         catch (OperationCanceledException)
         {
