@@ -404,7 +404,20 @@ ProjectContainer Factory(
     var attention = new AttentionService();
     attention.Restore(events);
     var board = new JsonTaskBoard(store);
-    var kanban = new KanbanService(board, events);
+    var buildConfig = builder.Configuration.GetSection("Shoggoth:Win64Build");
+    var buildEnabled = buildConfig["ProjectId"] == project.Id;
+    var gameDir = buildEnabled ? Path.GetFullPath(buildConfig["Directory"]
+        ?? throw new InvalidOperationException("Не задана рабочая папка Win64Build.")) : repoRoot;
+    var kanban = new KanbanService(board, events)
+    {
+        Builds = buildEnabled ? new ProjectBuildMonitor(new Shoggoth.Infrastructure.Builds.Win64AssemblyBuild(
+            gameDir, Path.Combine(runDir, "build", project.Id),
+            buildConfig["ZigPath"] ?? throw new InvalidOperationException("Укажите Win64Build:ZigPath."),
+            buildConfig["SdkLibDirectory"] ?? throw new InvalidOperationException("Укажите Win64Build:SdkLibDirectory."),
+            buildConfig["TrustedSourceDigest"], buildConfig["TrustedArtifactSha256"],
+            buildConfig.GetValue("IsolateNewBuilds", false)))
+            : null,
+    };
     kanban.Attention = attention;
     var agents = new FileAgentStore(store);
     // D-2 культура: битые строки history/inbox видны в логе и UI, а не
@@ -441,9 +454,12 @@ ProjectContainer Factory(
         hostOptions: hostOptions,
         roslynOptions: roslynOptions,
         multimodal: multimodal,
-        defaultWorkDir: repoRoot,
+        defaultWorkDir: gameDir,
         pinnedFiles: pinned,
-        browserHub: browserHub);
+        browserHub: browserHub)
+    {
+        ManagedTeams = builder.Configuration.GetValue("Shoggoth:ManagedTeams", false),
+    };
     supervisor.Attention = attention;
 
     // BROWSER.md §4.4: архивация скачиваний при удалении агента — директор мог
@@ -484,6 +500,7 @@ ProjectContainer Factory(
     ShelfTools.RegisterAll(toolRegistry, supervisor);
     GitTools.RegisterAll(toolRegistry, gitService, gitWorkspace, kanban, supervisor);
     ReviewTools.RegisterAll(toolRegistry, review);
+    if (kanban.Builds is { } builds) toolRegistry.Register(new CheckBuildTool(builds));
     FileTools.RegisterAll(toolRegistry, toolLimits);
     toolRegistry.Register(new OutputSearch(agents));
     LoadImageTools.RegisterAll(toolRegistry, multimodal, toolLimits);
@@ -620,7 +637,10 @@ builder.Services.AddSingleton(sp => new GatewayDiscovery(
     sp.GetRequiredService<SlotManager>(), sp.GetRequiredService<RoutingConfig>(), gatewayFile));
 builder.Services.AddHostedService(sp => sp.GetRequiredService<GatewayDiscovery>());
 builder.Services.AddHostedService<BackgroundJobRunnerService>();
-builder.Services.AddHostedService<ProjectWakeService>();
+if (!builder.Configuration.GetValue("Shoggoth:Win64Build:VerifyOnly", false))
+    builder.Services.AddHostedService<ProjectWakeService>();
+if (builder.Configuration["Shoggoth:Win64Build:ProjectId"] is not null)
+    builder.Services.AddHostedService<ProjectBuildWatcher>();
 builder.Services.AddHostedService<DetachedProcessWatcher>();
 builder.Services.AddHostedService<BrowserWatcherService>();
 
@@ -913,6 +933,16 @@ foreach (var container in projects.Containers)
     }
 }
 
+app.MapGet("/api/build-status", () =>
+{
+    var active = projects.Active;
+    if (active?.Kanban.Builds is not { } builds) return Results.NotFound();
+    var proof = builds.Current;
+    var cards = active.Kanban.List();
+    var accepted = proof is { Success: true, RuntimePassed: true } && cards.Count > 0 &&
+        cards.All(card => card.Status == Shoggoth.Core.Board.TaskStatus.Done);
+    return Results.Ok(new { state = proof is null ? "checking" : proof.Success ? "success" : "failed", accepted, proof });
+});
 app.MapGet("/health", () => Results.Ok(new
 {
     status = "ok",

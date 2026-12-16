@@ -1,0 +1,58 @@
+@implements IDisposable
+
+@if (Board.Builds is { RequiresRuntime: true } builds)
+{
+    var proof = builds.Current;
+    bool passed = proof is { Success: true, RuntimePassed: true };
+    var cards = Board.List();
+    bool accepted = passed && cards.Count > 0 && cards.All(c => c.Status == Shoggoth.Core.Board.TaskStatus.Done);
+    var label = busy || proof is null ? "Проверка результата…" : accepted ? "Результат принят"
+        : passed ? "Запуск проверен, есть открытые задачи" : "Результат не принят";
+    var accent = busy || proof is null || passed && !accepted ? "#dfad5e" : accepted ? "#55ba7b" : "#ef7979";
+    <section class="delivery-status" aria-label="Проверка результата" role="status"
+             style="border-left:3px solid @accent;padding:10px 14px;margin:0 0 14px;border-radius:4px;background:var(--panel,#1d2128);overflow-wrap:anywhere">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <strong style="color:@accent">@label</strong>
+            @if (proof?.ArtifactSha256 is { Length: >= 12 } sha)
+            {
+                <small class="muted" title="@sha">EXE · SHA-256 <code>@sha[..12]</code></small>
+            }
+            <button type="button" class="btn" disabled="@(busy || proof is null)" style="margin-left:auto"
+                    @onclick="Recheck">Проверить ещё раз</button>
+        </div>
+        <div style="margin-top:5px;line-height:1.45;white-space:pre-line">@(error ?? proof?.Detail ?? "Ждём проверку текущей версии.")</div>
+    </section>
+}
+
+@code {
+    [Parameter, EditorRequired] public KanbanService Board { get; set; } = default!;
+    private ProjectBuildMonitor? monitor;
+    private bool busy;
+    private string? error;
+
+    protected override void OnParametersSet()
+    {
+        if (monitor == Board.Builds) return;
+        Dispose();
+        monitor = Board.Builds;
+        if (monitor is not null) monitor.Changed += Refresh;
+    }
+
+    private void Refresh() => _ = InvokeAsync(() => { error = null; StateHasChanged(); });
+
+    private async Task Recheck()
+    {
+        if (busy || monitor is null) return;
+        busy = true;
+        error = null;
+        try { await monitor.CheckAsync(CancellationToken.None, force: true); }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
+        { error = "Не удалось выполнить проверку. Результат не подтверждён."; }
+        finally { busy = false; }
+    }
+
+    public void Dispose()
+    {
+        if (monitor is not null) monitor.Changed -= Refresh;
+    }
+}

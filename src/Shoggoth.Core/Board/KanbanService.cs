@@ -22,14 +22,15 @@ public sealed partial class KanbanService
     // новой ревизии восстановить право на отмену из истории нельзя.
     private readonly Dictionary<string, long> _blockedFromDone = new();
 
-    // Блокировку доски не держим во время Git. На этот период запрещаем
-    // только изменения конкретной карточки и разрешаем завершение владельцу.
+    // Блокировку доски не держим во время Git. До публикации защищаем
+    // карточку и сохраняем готовность цепочки её предшественников.
     internal sealed class MergeReservation(KanbanService board, string id) : IDisposable
     {
         // Если Git уже обновлён, до очистки журнала сохраняем запрет записи
         // даже после выхода из операции. У маркера нет внешнего владельца.
         internal bool IsRecoveryMarker { get; init; }
         internal bool KeepForRecovery { get; set; }
+        internal HashSet<string> Predecessors { get; } = [];
 
         public void Complete(string actor, string reason) =>
             board.MoveCore(id, TaskStatus.Done, actor, reason, this);
@@ -66,6 +67,7 @@ public sealed partial class KanbanService
                 return null;
 
             var reservation = new MergeReservation(this, expected.Id) { KeepForRecovery = recovery };
+            if (!recovery) CheckDependencies(current, reservation.Predecessors);
             _merging[expected.Id] = reservation;
             return reservation;
         }
@@ -79,9 +81,41 @@ public sealed partial class KanbanService
 
     private void EnsureWritable(string id, MergeReservation? owner = null)
     {
+        if (_writes.ContainsKey(id))
+            throw new InvalidOperationException($"Дождитесь окончания записи файлов по {id}.");
         if (_merging.GetValueOrDefault(id) != owner)
             throw new InvalidOperationException($"Задача {id} сейчас сливается в base. Повторите после завершения.");
     }
+
+    /// <summary>Проверка перед подготовкой исполнителя. При записи доска проверит цепочку повторно.</summary>
+    public void EnsureDependenciesDone(string taskId)
+    {
+        lock (_gate)
+        {
+            var task = Find(taskId) ?? throw new InvalidOperationException($"Задача {taskId} не найдена.");
+            CheckDependencies(task);
+        }
+    }
+
+    private void CheckDependencies(TaskCard task, HashSet<string>? predecessors = null)
+    {
+        if (task.DependsOn.IsDefaultOrEmpty) return;
+        var board = _board.Load().ToDictionary(card => card.Id);
+        if (TaskDependencies.BlockReason(task.DependsOn, board, predecessors) is { } reason)
+            throw new InvalidOperationException($"Задача {task.Id} пока недоступна. {reason}.");
+    }
+
+    private void EnsureNotRequiredForMerge(string id)
+    {
+        if (_writes.Values.Any(required => required.Contains(id)))
+            throw new InvalidOperationException($"Сейчас идёт запись по задаче, зависимой от {id}.");
+        foreach (var (task, reservation) in _merging)
+            if (reservation.Predecessors.Contains(id))
+                throw new InvalidOperationException($"Сейчас сливается задача {task}, зависящая от {id}. Повторите после завершения.");
+    }
+
+    private static bool RequiresCompletedDependencies(TaskStatus status) =>
+        status is TaskStatus.InProgress or TaskStatus.Review or TaskStatus.Done;
 
     /// <summary>Доска изменилась (создание/перемещение/назначение) — для live-UI.</summary>
     public event Action? Changed;
@@ -238,29 +272,18 @@ public sealed partial class KanbanService
 
             var from = found.Status;
             reason = ValidateMove(found, status, reason, boardDrop);
+            if (from == TaskStatus.Done && status != from) EnsureNotRequiredForMerge(taskId);
+            // После публикации Git осталось зафиксировать уже выполненное слияние в журнале.
+            if (RequiresCompletedDependencies(status) && owner is not { KeepForRecovery: true })
+                CheckDependencies(found);
+            if (status == TaskStatus.Done) CheckCompletion(found, owner);
 
-            found.Status = status;
-            found.Revision++;
-            found.UpdatedAt = DateTimeOffset.UtcNow;
+            var change = ApplyStatusChange(found, status, actor, reason);
             _board.Save(found);
             if (boardDrop && from == TaskStatus.Done && status == TaskStatus.Blocked)
                 _blockedFromDone[taskId] = found.Revision;
             else
                 _blockedFromDone.Remove(taskId);
-            var change = new DomainEvent
-            {
-                Type = DomainEventTypes.TaskStatusChanged,
-                PayloadJson = JsonSerializer.Serialize(
-                    new
-                    {
-                        task = taskId,
-                        from = from.ToString(),
-                        to = status.ToString(),
-                        reason = NormalizeReason(reason),
-                    },
-                    DomainJson.Options),
-                Actor = actor,
-            };
             try
             {
                 _events.Append(change);
@@ -277,6 +300,28 @@ public sealed partial class KanbanService
         if (journalError is not null) OnEventError(journalError);
         SafeEvents.Invoke(Changed, OnEventError); // D-8: вне лока
         return card;
+    }
+
+    private static DomainEvent ApplyStatusChange(TaskCard card, TaskStatus status, string actor,
+        string? reason, string? buildDigest = null)
+    {
+        var payload = new Dictionary<string, string?>
+        {
+            ["task"] = card.Id,
+            ["from"] = card.Status.ToString(),
+            ["to"] = status.ToString(),
+            ["reason"] = NormalizeReason(reason),
+        };
+        if (buildDigest != null) payload["buildDigest"] = buildDigest;
+        card.Status = status;
+        card.Revision++;
+        card.UpdatedAt = DateTimeOffset.UtcNow;
+        return new DomainEvent
+        {
+            Type = DomainEventTypes.TaskStatusChanged,
+            PayloadJson = JsonSerializer.Serialize(payload, DomainJson.Options),
+            Actor = actor,
+        };
     }
 
     /// <summary>Максимальная длина причины перемещения (журнал не должен пухнуть).</summary>
@@ -313,11 +358,14 @@ public sealed partial class KanbanService
                 return null;
             }
 
+            if (agentId is not null) CheckDependencies(found);
             decisions = ActiveDecisions(found).Select(d => d.Text).ToArray();
+            using var handoff = CheckAssignment(found, agentId);
             found.Assignee = agentId;
             found.Revision++;
             found.UpdatedAt = DateTimeOffset.UtcNow;
             _board.Save(found);
+            handoff?.Commit();
             SafeEvents.AppendAfterCommit(_events, new DomainEvent
             {
                 Type = DomainEventTypes.TaskAssigned,
@@ -358,7 +406,12 @@ public sealed partial class KanbanService
                 throw new InvalidOperationException("Карточка изменилась. Обновите её перед сохранением.");
 
             if (dependencies != null)
+            {
+                EnsureNotRequiredForMerge(taskId);
                 found.DependsOn = TaskDependencies.Validate(taskId, dependencies, _board.Load());
+                if (found.Assignee != null || RequiresCompletedDependencies(found.Status))
+                    CheckDependencies(found);
+            }
             if (title is not null)
             {
                 found.Title = title;
@@ -445,6 +498,7 @@ public sealed partial class KanbanService
                 return false;
             }
 
+            EnsureNotRequiredForMerge(taskId);
             _board.Delete(taskId);
             _blockedFromDone.Remove(taskId);
             _events.Append(new DomainEvent

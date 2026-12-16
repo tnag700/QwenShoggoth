@@ -70,6 +70,36 @@ public class AgentLoopTests
         }
     }
 
+    [Theory]
+    [InlineData(-1, 64)]
+    [InlineData(50, 50)]
+    public async Task UnlimitedToolCalls_ReadFromSettingsAcrossDefaultBoundary(int configured, int expected)
+    {
+        var root = Directory.CreateTempSubdirectory("shoggoth-tool-limit-");
+        try
+        {
+            var file = Path.Combine(root.FullName, "tools.json");
+            File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(new { maxToolCallsPerTurn = configured }));
+            var limits = Shoggoth.Infrastructure.Config.ToolLimitsStore.Load(file);
+            var conversation = new List<ChatMessage>();
+            var registry = new InMemoryToolRegistry();
+            registry.Register(new EchoTool());
+            var calls = Enumerable.Range(1, 64)
+                .Select(i => (i - 1, $"id-{i}", "echo", System.Text.Json.JsonSerializer.Serialize(new { text = i.ToString() }))).ToArray();
+            var events = await CollectAsync(new AgentLoopRequest
+            {
+                Conversation = conversation,
+                Llm = new TwoCallLlmClient(calls),
+                ToolRegistry = registry,
+                MaxToolCalls = Shoggoth.Core.Runtime.AgentSupervisor.ResolveMaxToolCalls(limits),
+                Context = NewContext(),
+            });
+            Assert.Equal(expected, conversation.Count(m => m.Role == ChatRole.Tool && m.Content.StartsWith("echo: ")));
+            Assert.Equal(configured == -1, events.OfType<AgentDoneEvent>().Any(e => e.FinalText == "Готово."));
+        }
+        finally { root.Delete(true); }
+    }
+
     [Fact]
     public async Task TextAnswer_DoneWithFinalText()
     {

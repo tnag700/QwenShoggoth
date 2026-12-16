@@ -36,6 +36,10 @@
 else
 {
     <h1>@session.Agent.Name <small>@session.Agent.Id.Value</small></h1>
+    @if (session.Profile.EffectiveRole == AgentRole.Director)
+    {
+        <DeliveryStatus Board="Proj.Kanban" />
+    }
 
     <div class="toolbar">
         <span class="badge state-@session.Agent.State"

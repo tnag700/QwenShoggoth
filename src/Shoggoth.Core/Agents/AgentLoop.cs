@@ -113,7 +113,9 @@ public sealed class AgentLoop
                     case LlmChunkKind.ContentDelta:
                         var text = chunk.Text ?? string.Empty;
                         content.Append(text);
-                        yield return new TokenEvent(text);
+                        // Сначала может прийти текст, а затем вызов инструмента.
+                        // До конца такой итерации публиковать сырой отчёт нельзя.
+                        if (request.PrepareFinalReport is null) yield return new TokenEvent(text);
                         break;
 
                     case LlmChunkKind.ReasoningDelta:
@@ -177,7 +179,8 @@ public sealed class AgentLoop
             // ни тулзов. Пустое assistant-сообщение засорило бы разговор (поломка
             // well-formedness) — НЕ добавляем его, рероллим запрос. Счётчик:
             // MaxEmptyRerolls раз, потом ошибка (иначе сломанная модель зациклит ход).
-            if (toolCalls.Count == 0 && string.IsNullOrWhiteSpace(content.ToString()))
+            var answer = content.ToString();
+            if (toolCalls.Count == 0 && string.IsNullOrWhiteSpace(answer))
             {
                 // MaxEmptyRerolls < 0 — рероллы без лимита (профиль отвечает за то,
                 // чем зацикливание сломанной модели ловят вместо потолка).
@@ -193,11 +196,17 @@ public sealed class AgentLoop
                 continue; // реролл: тот же разговор, пустое сообщение не добавлено.
             }
 
+            if (request.PrepareFinalReport is { } prepare)
+            {
+                if (toolCalls.Count == 0) answer = prepare(answer);
+                if (answer.Length > 0) yield return new TokenEvent(answer);
+            }
+
             var message = new ChatMessage
             {
                 Id = request.MessageIds.Next++,
                 Role = ChatRole.Assistant,
-                Content = content.ToString(),
+                Content = answer,
                 Reasoning = reasoning.Length > 0 ? reasoning.ToString() : null,
                 Usage = usage,
                 DurationMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds,
@@ -260,7 +269,7 @@ public sealed class AgentLoop
                     // тоже под политикой профиля — запрещённая DeniedTools не
                     // должна маршрутизироваться (H-1 закрыт полностью).
                     if (request.Profile is { } deniedProfile
-                        && !ToolPolicy.IsTerminalAllowed(deniedProfile, call.Name))
+                        && !ToolPolicy.IsTerminalAllowed(deniedProfile, call.Name, request.ManagedTeams))
                     {
                         batch.Add(new BatchResult
                         {

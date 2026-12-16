@@ -111,9 +111,26 @@ public sealed partial class ReviewService
                     $"Задача {taskId} не в статусе review (текущий: {card.Status})");
             }
 
-            return verdict == ReviewVerdict.Reject
-                ? await RejectAsync(card, comments, actor, cancellationToken)
-                : await ApproveAsync(card, actor, cancellationToken);
+            try
+            {
+                if (verdict == ReviewVerdict.Reject)
+                    return await RejectAsync(card, comments, actor, cancellationToken);
+                _kanban.EnsureDependenciesDone(taskId);
+                if (_kanban.Builds is { } builds)
+                {
+                    if (_workspace.ResolveRepo(card.Repo) is not null)
+                        return new(false, "Сборка общей папки не подтверждает изменения в git worktree.");
+                    var proof = await builds.CheckAsync(cancellationToken);
+                    if (!proof.Success)
+                    {
+                        if (proof.RuntimePassed is false)
+                            _supervisor.ReconcileDelivery(proof, reviewing: card);
+                        return new(false, ProjectBuildMonitor.Describe(proof));
+                    }
+                }
+                return await ApproveAsync(card, actor, cancellationToken);
+            }
+            catch (InvalidOperationException ex) { return new(false, ex.Message); }
         }
         finally
         {
@@ -380,8 +397,11 @@ public sealed partial class ReviewService
                 return new ReviewResult(false, "Репозиторий не настроен (config/repos.json)");
             }
 
+            if (_kanban.Builds is not null) return new(false, "Сборка общей папки не подтверждает изменения в git worktree.");
+            _kanban.EnsureDependenciesDone(taskId);
             return await MergeReviewedAsync(repo, card, assignee, actor, manual: true, cancellationToken);
         }
+        catch (InvalidOperationException ex) { return new(false, ex.Message); }
         finally
         {
             _reviewGates.Release(taskId, gate);
@@ -406,10 +426,16 @@ public sealed partial class ReviewService
                 return new GitResult(false, -1, "", blocker);
             if (await BasePublicationBlockerAsync(repo, cancellationToken) is { } baseBlocker)
                 return new GitResult(false, -1, "", baseBlocker);
-            using var approval = _kanban.TryReserveMerge(card);
-            return approval is null
-                ? new GitResult(false, -1, "", StaleReview(taskId).Message)
-                : await MergeBaseAsync(repo, card, Actors.Human, cancellationToken);
+            if (_kanban.Builds is not null)
+                return new GitResult(false, -1, "", "Сборка общей папки не подтверждает изменения в git worktree.");
+            try
+            {
+                using var approval = _kanban.TryReserveMerge(card);
+                return approval is null
+                    ? new GitResult(false, -1, "", StaleReview(taskId).Message)
+                    : await MergeBaseAsync(repo, card, Actors.Human, cancellationToken);
+            }
+            catch (InvalidOperationException ex) { return new GitResult(false, -1, "", ex.Message); }
         });
     }
 

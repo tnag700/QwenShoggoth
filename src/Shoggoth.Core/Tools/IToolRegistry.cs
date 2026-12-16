@@ -164,6 +164,8 @@ public sealed class InMemoryToolRegistry : IToolRegistry
 
         try
         {
+            using var write = tool.Definition.Name is ToolNames.WriteFile or ToolNames.EditFile
+                ? context.BeforeFileWrite?.Invoke() : null;
             return await tool.ExecuteAsync(argumentsJson, context, cancellationToken);
         }
         catch (OperationCanceledException)

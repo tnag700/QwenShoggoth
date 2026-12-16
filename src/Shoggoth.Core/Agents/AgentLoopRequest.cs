@@ -11,6 +11,14 @@ namespace Shoggoth.Core.Agents;
 /// </summary>
 public sealed class AgentLoopRequest
 {
+    public bool ManagedTeams { get; init; }
+
+    /// <summary>
+    /// Итог пользователя перед публикацией. Если задан, текст накапливается до
+    /// конца ответа, когда можно отличить отчёт от вызова инструмента.
+    /// </summary>
+    public Func<string, string>? PrepareFinalReport { get; init; }
+
     /// <summary>Разговор; цикл мутирует его (добавляет assistant- и tool-сообщения).</summary>
     public required List<ChatMessage> Conversation { get; init; }
 

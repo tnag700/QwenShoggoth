@@ -32,12 +32,33 @@ public static class TaskDependencies
 
         TaskReadiness Classify(TaskCard card)
         {
-            var waiting = card.DependsOn.Where(id => board.GetValueOrDefault(id)?.Status != TaskStatus.Done)
-                .Select(id => board.ContainsKey(id) ? id : $"{id} (удалена)").ToArray();
-            if (waiting.Length > 0) return new(false, "Зависит от " + string.Join(", ", waiting));
+            if (BlockReason(card.DependsOn, board) is { } reason) return new(false, reason);
             if (card.Status != TaskStatus.Backlog) return new(false, $"Статус {card.Status}");
             if (card.Assignee != null) return new(false, "Уже назначена");
             return new(true, "Готова к старту");
         }
+    }
+
+    // У завершённого предшественника могли заново открыть или удалить его зависимости.
+    // Для слияния сохраняем посещённые ID до публикации, даже если препятствий нет.
+    internal static string? BlockReason(ImmutableArray<string> dependencies,
+        IReadOnlyDictionary<string, TaskCard> board, HashSet<string>? visited = null)
+    {
+        if (dependencies.IsDefaultOrEmpty) return null;
+        visited ??= [];
+        var pending = new Queue<string>(dependencies);
+        var waiting = new List<string>();
+        while (pending.TryDequeue(out var id))
+        {
+            if (!visited.Add(id)) continue;
+            if (!board.TryGetValue(id, out var card))
+            {
+                waiting.Add($"{id} (удалена)");
+                continue;
+            }
+            if (card.Status != TaskStatus.Done) waiting.Add(id);
+            foreach (var predecessor in card.DependsOn) pending.Enqueue(predecessor);
+        }
+        return waiting.Count == 0 ? null : "Зависит от " + string.Join(", ", waiting);
     }
 }

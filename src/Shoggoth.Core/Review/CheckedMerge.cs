@@ -43,6 +43,8 @@ public sealed partial class ReviewService
             if (pending.Entry.CheckId != checkId || !await CanResumeAsync(card, repo, pending.Entry, token))
                 return StaleReview(card.Id);
         }
+        else if (_kanban.Builds is not null)
+            return new(false, "Сборка общей папки не подтверждает изменения в git worktree.");
         else if (card.Status != TaskStatus.Review) return StaleReview(card.Id);
 
         using var approval = _kanban.TryReserveMerge(card, recovery: pending != null);

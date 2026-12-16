@@ -36,7 +36,9 @@ public static class ToolPolicy
     /// Разрешена ли терминальная тулза профилю. Stance НЕ применяется: терминальные
     /// тулзы — примитивы коммуникации, доступны по умолчанию (только DeniedTools).
     /// </summary>
-    public static bool IsTerminalAllowed(AgentProfile profile, string toolName) =>
+    public static bool IsTerminalAllowed(AgentProfile profile, string toolName, bool managedTeams = false) =>
+        (!managedTeams || !toolName.Equals(ToolNames.SendMessage, StringComparison.OrdinalIgnoreCase))
+        &&
         (toolName != ToolNames.AskHuman || profile.EffectiveRole == AgentRole.Director)
         && !profile.DeniedTools.Contains(toolName, StringComparer.OrdinalIgnoreCase);
 

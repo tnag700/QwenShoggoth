@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Shoggoth.Core.Agents;
 using Shoggoth.Core.Board;
 using Shoggoth.Core.Chat;
+using Shoggoth.Core.Events;
 using Shoggoth.Core.Llm;
 using Shoggoth.Core.Runtime;
 using Shoggoth.Core.Specifications;
@@ -286,6 +287,57 @@ public sealed class TaskHistoryTool : ITool
     }
 }
 
+/// <summary>Ограничение инструментов агента. Ручное управление через UI остаётся у владельца.</summary>
+internal static class TeamAccess
+{
+    private static bool IsChild(AgentSession parent, AgentSession child) =>
+        child.Agent.SpawnedBy == parent.Agent.Id &&
+        AgentSupervisor.IsManagedPair(parent.Profile.EffectiveRole, child.Profile.EffectiveRole);
+
+    public static IReadOnlyCollection<AgentSession> Visible(AgentSupervisor supervisor, ToolContext context,
+        bool includeParent = false)
+    {
+        if (!supervisor.ManagedTeams) return supervisor.Sessions;
+        if (supervisor.FindSession(context.AgentId) is not { } caller) return [];
+        return supervisor.Sessions.Where(other =>
+            IsChild(caller, other) || includeParent && IsChild(other, caller)).ToArray();
+    }
+
+    public static AgentSession? Find(AgentSupervisor supervisor, ToolContext context, string reference,
+        bool includeParent = false)
+    {
+        if (!supervisor.ManagedTeams) return supervisor.FindAgent(reference);
+        // Имена могут совпадать у воркеров разных команд. Сначала ограничиваем область поиска.
+        var team = Visible(supervisor, context, includeParent);
+        var actorId = Actors.ParseAgentId(reference);
+        var id = actorId ?? reference;
+        var exact = team.FirstOrDefault(x => x.Agent.Id.Value.Equals(id, StringComparison.OrdinalIgnoreCase));
+        if (exact is not null) return exact;
+        if (actorId is null)
+        {
+            var named = team.Where(x => x.Agent.Name.Equals(id, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (named.Length > 0) return named.Length == 1 ? named[0] : null;
+        }
+        var prefix = team.Where(x => x.Agent.Id.Value.StartsWith(id, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return prefix.Length == 1 ? prefix[0] : null;
+    }
+
+    public static string Unavailable(AgentSupervisor supervisor, ToolContext context, string reference) =>
+        supervisor.ManagedTeams
+            ? context.Fail("Error: агент недоступен. Укажите точный ID в своей команде.")
+            : $"Error: агент '{reference}' не найден";
+
+    // Внутренний чат менеджера содержит сырые отчёты его воркеров, даже когда
+    // вышестоящему директору в inbox отправлена только короткая сводка.
+    public static bool BriefOnly(AgentSupervisor supervisor, AgentSession target) =>
+        supervisor.ManagedTeams && target.Profile.EffectiveRole == AgentRole.Manager;
+
+    public static string? LastReport(AgentSupervisor supervisor, AgentSession target) =>
+        BriefOnly(supervisor, target) && target.LastReport is { } report
+            ? ManagerBrief.ForDirector(report, hasActiveChildren: true)
+            : target.LastReport;
+}
+
 public sealed class AssignTaskTool : ITool
 {
     private readonly KanbanService _kanban;
@@ -320,10 +372,10 @@ public sealed class AssignTaskTool : ITool
             return $"Error: задача {taskId} не найдена";
         }
 
-        var session = _supervisor.FindAgent(agentRef);
+        var session = TeamAccess.Find(_supervisor, context, agentRef);
         if (session is null)
         {
-            return $"Error: агент '{agentRef}' не найден";
+            return TeamAccess.Unavailable(_supervisor, context, agentRef);
         }
 
         try
@@ -335,6 +387,8 @@ public sealed class AssignTaskTool : ITool
         {
             return $"Error: {ex.Message}";
         }
+        if (_supervisor.ManagedTeams && session.Profile.EffectiveRole == AgentRole.Manager)
+            return $"Карточка {taskId} передана менеджеру {session.Agent.Name} для организации работы. Он сам назначит исполнителя.";
         return $"Задача {taskId} назначена агенту {session.Agent.Name} ({session.Agent.Id.Value})";
     }
 }
@@ -408,7 +462,9 @@ public sealed class SpawnAgentTool : ITool
         }
 
         return $"Агент '{name}' заспавнен: id={id.Value}" +
-               (taskId is null ? "" : $", задача {taskId} назначена") +
+               (taskId is null ? "" :
+                   _supervisor.ManagedTeams && _supervisor.GetSession(id).Profile.EffectiveRole == AgentRole.Manager
+                       ? $", менеджеру передана карточка {taskId} для назначения исполнителя" : $", задача {taskId} назначена") +
                (slotPriority != 0 ? $", приоритет слотов {slotPriority}" : "");
     }
 }
@@ -436,10 +492,10 @@ public sealed class KillAgentTool : ITool
             return "Error: обязателен agent";
         }
 
-        var session = _supervisor.FindAgent(agentRef);
+        var session = TeamAccess.Find(_supervisor, context, agentRef);
         if (session is null)
         {
-            return $"Error: агент '{agentRef}' не найден";
+            return TeamAccess.Unavailable(_supervisor, context, agentRef);
         }
 
         // TEAM_SETUP: залоченные ноды директор не трогает — защита «хороших»
@@ -483,16 +539,25 @@ public sealed class SendToAgentTool : ITool
             return Task.FromResult("Error: обязательны agent и text");
         }
 
-        var session = _supervisor.FindAgent(agentRef);
+        var session = TeamAccess.Find(_supervisor, context, agentRef, includeParent: true);
         if (session is null)
         {
-            return Task.FromResult($"Error: агент '{agentRef}' не найден");
+            return Task.FromResult(TeamAccess.Unavailable(_supervisor, context, agentRef));
         }
 
         // MULTIMODAL (волна 3): вложения — только свои картинки (песочница
         // agents/<отправителя>/). Любитый невалидный путь → ошибка, сообщение
         // НЕ уходит (агент поправит; частичной отправки без двусмысленности).
         var paths = ToolArguments.GetStringArray(document, "attachments");
+        if (_supervisor.ManagedTeams && session.Profile.EffectiveRole == AgentRole.Director)
+        {
+            if (paths is { Count: > 0 })
+                return Task.FromResult(context.Fail("Error: директор принимает только текстовую сводку без вложений."));
+            var summary = ManagerBrief.ForDirector(text, hasActiveChildren: true);
+            if (summary is null)
+                return Task.FromResult(context.Fail("Error: передайте директору итог [RESULT], блокировку [BLOCKED] или вопрос [DECISION]."));
+            text = summary;
+        }
         List<ChatAttachment>? attachments = null;
         if (paths is { Count: > 0 })
         {
@@ -583,7 +648,7 @@ public sealed class ListAgentsTool : ITool
 
     public Task<string> ExecuteAsync(string argumentsJson, ToolContext context, CancellationToken cancellationToken = default)
     {
-        var sessions = _supervisor.Sessions;
+        var sessions = TeamAccess.Visible(_supervisor, context);
         if (sessions.Count == 0)
         {
             return Task.FromResult("Агентов нет.");
@@ -605,7 +670,7 @@ public sealed class ListAgentsTool : ITool
                 line += $" задача={task}";
             }
 
-            if (session.LastReport is { } report)
+            if (TeamAccess.LastReport(_supervisor, session) is { } report)
             {
                 line += $" отчёт: {Truncate(report, 80)}";
             }
@@ -647,10 +712,10 @@ public sealed class SetSlotPriorityTool : ITool
             return Task.FromResult("Error: обязателен agent");
         }
 
-        var session = _supervisor.FindAgent(agentRef);
+        var session = TeamAccess.Find(_supervisor, context, agentRef);
         if (session is null)
         {
-            return Task.FromResult($"Error: агент '{agentRef}' не найден");
+            return Task.FromResult(TeamAccess.Unavailable(_supervisor, context, agentRef));
         }
 
         var priority = ToolArguments.GetInt(document, "priority");
@@ -691,10 +756,10 @@ public sealed class SetWorkDirTool : ITool
             return Task.FromResult("Error: обязателен agent");
         }
 
-        var session = _supervisor.FindAgent(agentRef);
+        var session = TeamAccess.Find(_supervisor, context, agentRef);
         if (session is null)
         {
-            return Task.FromResult($"Error: агент '{agentRef}' не найден");
+            return Task.FromResult(TeamAccess.Unavailable(_supervisor, context, agentRef));
         }
 
         var workDir = ToolArguments.GetString(document, "work_dir");
@@ -741,10 +806,10 @@ public sealed class AgentStatusTool : ITool
             return Task.FromResult("Error: обязателен agent");
         }
 
-        var session = _supervisor.FindAgent(agentRef);
+        var session = TeamAccess.Find(_supervisor, context, agentRef);
         if (session is null)
         {
-            return Task.FromResult($"Error: агент '{agentRef}' не найден");
+            return Task.FromResult(TeamAccess.Unavailable(_supervisor, context, agentRef));
         }
 
         var agent = session.Agent;
@@ -761,13 +826,16 @@ public sealed class AgentStatusTool : ITool
         if (_supervisor.QueueFor(agent.Id) is { } wait)
             lines.Add($"- {wait.Label} ({wait.ServerId})");
 
-        lines.Add(session.LastReport is { } report
+        lines.Add(TeamAccess.LastReport(_supervisor, session) is { } report
             ? $"- Последний отчёт: {Truncate(report, 300)}"
             : "- Последний отчёт: (нет)");
 
-        lines.Add(session.LastError is not null
-            ? $"- ОШИБКА: {Truncate(session.LastError, 300)}"
-            : "- Ошибок нет");
+        lines.Add(session.LastError switch
+        {
+            null => "- Ошибок нет",
+            _ when TeamAccess.BriefOnly(_supervisor, session) => "- Ошибка выполнения у менеджера",
+            var error => $"- ОШИБКА: {Truncate(error, 300)}"
+        });
 
         return Task.FromResult(string.Join("\n", lines));
     }
@@ -804,10 +872,16 @@ public sealed class ReadAgentTool : ITool
             return Task.FromResult("Error: обязателен agent");
         }
 
-        var session = _supervisor.FindAgent(agentRef);
+        var session = TeamAccess.Find(_supervisor, context, agentRef);
         if (session is null)
         {
-            return Task.FromResult($"Error: агент '{agentRef}' не найден");
+            return Task.FromResult(TeamAccess.Unavailable(_supervisor, context, agentRef));
+        }
+
+        if (TeamAccess.BriefOnly(_supervisor, session))
+        {
+            var summary = TeamAccess.LastReport(_supervisor, session) ?? "Нет итоговой сводки.";
+            return Task.FromResult($"Менеджер {session.Agent.Name} — {summary}");
         }
 
         var last = ToolArguments.GetInt(document, "last");
@@ -881,6 +955,9 @@ public sealed class DelegateTaskTool : ITool
 
     public async Task<string> ExecuteAsync(string argumentsJson, ToolContext context, CancellationToken cancellationToken = default)
     {
+        if (_supervisor.ManagedTeams)
+            return context.Fail("Error: используйте spawn_agent, чтобы сохранить связь с исполнителем и получать отчёты.");
+
         using var document = ToolArguments.Parse(argumentsJson);
         var task = ToolArguments.GetString(document, "task");
         if (string.IsNullOrWhiteSpace(task))
@@ -987,10 +1064,10 @@ public sealed class PinFileTool : ITool
             return Task.FromResult("Error: обязательны agent и path");
         }
 
-        var session = _supervisor.FindAgent(agentRef);
+        var session = TeamAccess.Find(_supervisor, context, agentRef);
         if (session is null)
         {
-            return Task.FromResult($"Error: агент '{agentRef}' не найден");
+            return Task.FromResult(TeamAccess.Unavailable(_supervisor, context, agentRef));
         }
 
         var added = _pinned.Pin(session.Agent.Id.Value, path, context.Actor);
@@ -1030,10 +1107,10 @@ public sealed class UnpinFileTool : ITool
             return Task.FromResult("Error: обязательны agent и path");
         }
 
-        var session = _supervisor.FindAgent(agentRef);
+        var session = TeamAccess.Find(_supervisor, context, agentRef);
         if (session is null)
         {
-            return Task.FromResult($"Error: агент '{agentRef}' не найден");
+            return Task.FromResult(TeamAccess.Unavailable(_supervisor, context, agentRef));
         }
 
         var removed = _pinned.Unpin(session.Agent.Id.Value, path);

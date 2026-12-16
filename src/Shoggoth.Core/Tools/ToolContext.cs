@@ -26,6 +26,8 @@ public sealed class ToolContext
 
     public string? TaskId { get; init; }
 
+    internal Func<IDisposable>? BeforeFileWrite { get; init; }
+
     // Как и ReportOutput, состояние относится к одному последовательному вызову.
     internal ToolFailure Failure { get; set; }
     internal bool AllowEditHint { get; set; }

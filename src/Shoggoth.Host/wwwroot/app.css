@@ -1,3 +1,5 @@
+@import url("Shoggoth.Host.styles.css");
+
 .patch-lines { overflow: auto; max-height: 36rem; font: 13px/1.6 monospace; }
 .patch-row { display: flex; min-width: max-content; white-space: pre; }
 .patch-row code { font: inherit; background: transparent; padding: 0 8px; }
@@ -2591,9 +2593,34 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
     opacity: 0.9;
 }
 
-/* Перенос на новую строку, а не выход за границы ноды: маркер внимания и
-   прочие кнопки никогда не наезжают друг на друга при узкой ноде. */
-.ws-header-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+/* Только у агентов: имя, колокольчик и состояние в первом ряду,
+   необязательный слот и действия во втором. */
+.ws-node-header:has(> .ws-header-actions) {
+    display: grid;
+    grid-template-columns: fit-content(30%) minmax(0, 1fr) auto auto;
+    gap: 4px 6px;
+}
+
+.ws-node-header:has(> .ws-header-actions) > .ws-node-title {
+    grid-column: span 2;
+    display: flex;
+    align-items: baseline;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-height: 2lh;
+}
+
+.ws-node-header:has(> .ws-header-actions) > .ws-node-title small { white-space: nowrap; }
+.ws-node-header:has(> .ws-header-actions) > .ws-slot-chip { overflow: hidden; }
+
+.ws-header-actions {
+    grid-column: 2 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    flex-wrap: wrap;
+}
 
 .ws-node-body {
     padding: 8px 10px;
