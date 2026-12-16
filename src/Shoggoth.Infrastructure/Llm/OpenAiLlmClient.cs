@@ -74,7 +74,11 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
         LlmRequest request,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "chat/completions")
+        var assignment = request.Assignment;
+        if (assignment is not null && !_gateway)
+            throw new InvalidOperationException("Адрес слота разрешён только на шлюзе.");
+        var path = assignment is null ? "chat/completions" : $"slots/{assignment.Id}/chat/completions";
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, path)
         {
             Content = new StringContent(
                 JsonSerializer.Serialize(BuildPayload(request)),
@@ -82,13 +86,27 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
                 "application/json"),
         };
 
-        using var response = await SendForStreamAsync(httpRequest, request.ReportGatewayPosition, cancellationToken);
+        if (assignment is not null)
+        {
+            httpRequest.Headers.Add("X-Shoggoth-Slot-Generation", assignment.Generation);
+            assignment.Begin(cancellationToken);
+        }
+        using var response = assignment is null
+            ? await SendForStreamAsync(httpRequest, request.ReportGatewayPosition, cancellationToken)
+            : await _http.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             // Тело ошибки сервера — ценная диагностика (400 с описанием проблемы
             // запроса); без него остаётся только «StatusCode: 400».
             var body = await response.Content.ReadAsStringAsync(cancellationToken);
             var snippet = body.Length > 500 ? body[..500] : body;
+            if (assignment is not null && response.StatusCode == System.Net.HttpStatusCode.Conflict
+                && RejectedBeforeDispatch(body))
+            {
+                var retry = response.Headers.RetryAfter;
+                var delay = retry?.Delta ?? retry?.Date - DateTimeOffset.UtcNow ?? TimeSpan.Zero;
+                throw new SlotRejectedException(delay > TimeSpan.Zero ? delay : TimeSpan.Zero);
+            }
             throw new LlmHttpStatusException(
                 (int)response.StatusCode,
                 $"LLM-сервер вернул HTTP {(int)response.StatusCode}: {snippet}");
@@ -145,9 +163,10 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
                 break;
             }
 
-            foreach (var chunk in ParseChunks(data, requestId))
+            foreach (var chunk in ParseChunks(data, requestId, assignment is not null))
             {
-                if (chunk.Kind == LlmChunkKind.Final && chunk.FinishReason is not null)
+                if (chunk.Kind == LlmChunkKind.Final && chunk.FinishReason is not null
+                    && (assignment is null || !string.IsNullOrWhiteSpace(chunk.FinishReason)))
                 {
                     sawFinishReason = true;
                 }
@@ -236,6 +255,21 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
         return new Uri(root + "/tokenize");
     }
 
+    private static bool RejectedBeforeDispatch(string body)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(body);
+            var root = json.RootElement;
+            return root.ValueKind == JsonValueKind.Object && root.EnumerateObject().Count() == 2
+                && root.TryGetProperty("accepted", out var accepted) && accepted.ValueKind == JsonValueKind.False
+                && root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                && error.EnumerateObject().Count() == 1 && error.TryGetProperty("message", out var message)
+                && message.ValueKind == JsonValueKind.String && message.GetString() is "slot_busy" or "slot_changed";
+        }
+        catch (JsonException) { return false; }
+    }
+
     private JsonObject BuildPayload(LlmRequest request)
     {
         var payload = new JsonObject
@@ -280,7 +314,7 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
         var messages = new JsonArray();
         foreach (var message in request.Messages)
         {
-            messages.Add(BuildMessage(message, request.AllowImages));
+            messages.Add(BuildMessage(message, request.AllowImages, request.Assignment is not null));
         }
 
         payload["messages"] = messages;
@@ -326,7 +360,7 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
     public static int ToolArrayBytes(IReadOnlyList<ToolDefinition> tools) =>
         tools.Count == 0 ? 0 : tools.Sum(ToolBytes) + tools.Count + 1;
 
-    private JsonObject BuildMessage(ChatMessage message, bool allowImages)
+    private JsonObject BuildMessage(ChatMessage message, bool allowImages, bool requireImages)
     {
         var obj = new JsonObject { ["role"] = RoleName(message.Role) };
 
@@ -343,7 +377,7 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
         // user-сообщениях; tool-роль выше вернулась строкой.
         if (message.Attachments is { Count: > 0 })
         {
-            obj["content"] = BuildContentParts(message, allowImages);
+            obj["content"] = BuildContentParts(message, allowImages, requireImages);
         }
         else
         {
@@ -378,7 +412,7 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
     /// каждое вложение. Деградация (endpoint без зрения / нет resolver'а / файл
     /// пропал) — текстовая заглушка вместо image-части; запрос НЕ падает.
     /// </summary>
-    private JsonArray BuildContentParts(ChatMessage message, bool allowImages)
+    private JsonArray BuildContentParts(ChatMessage message, bool allowImages, bool requireImages)
     {
         var parts = new JsonArray();
 
@@ -391,6 +425,8 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
         {
             // Без зрения файл даже не открываем — сразу заглушка.
             var dataUrl = allowImages ? TryBuildDataUrl(attachment) : null;
+            if (requireImages && dataUrl is null)
+                throw new InvalidOperationException("Не удалось передать вложение модели шлюза.");
             if (dataUrl is not null)
             {
                 parts.Add(new JsonObject
@@ -466,14 +502,14 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
         return new LlmStreamErrorException(message);
     }
 
-    private static IEnumerable<LlmChunk> ParseChunks(string json, Guid? requestId)
+    private static IEnumerable<LlmChunk> ParseChunks(string json, Guid? requestId, bool addressed)
     {
         JsonNode? node;
         try
         {
             node = JsonNode.Parse(json);
         }
-        catch (JsonException)
+        catch (JsonException) when (!addressed)
         {
             yield break; // не-JSON в стриме — пропускаем
         }
@@ -501,7 +537,7 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IDispos
                 {
                     Kind = LlmChunkKind.Final,
                     Usage = ParseUsage(usageNode),
-                    FinishReason = "stop",
+                    FinishReason = addressed ? null : "stop",
                 };
             }
 

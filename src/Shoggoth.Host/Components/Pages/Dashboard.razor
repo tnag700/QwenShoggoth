@@ -117,6 +117,8 @@
     </table>
 }
 
+<ModelComparisonPanel @key="Proj.Project.Id" Supervisor="Supervisor" />
+
 <h2>Серверные слоты</h2>
 <p class="muted">Ресурсы для агентов: слоты endpoint'ов (ёмкость = -np), занятые и в очереди.
 Занято: какие чаты сейчас держат аренду слота и с какого момента (§16.2).</p>
@@ -159,7 +161,7 @@
                         }
                     }
                 </td>
-                <td>@(gate?.WaitCount ?? 0)</td>
+                <td>@Slots.WaitingFor(endpoint.Id)</td>
                 <td>
                     @if (!endpoint.Enabled)
                     {

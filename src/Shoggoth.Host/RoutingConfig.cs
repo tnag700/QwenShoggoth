@@ -13,7 +13,7 @@ namespace Shoggoth.Host;
 /// </summary>
 public sealed class RoutingConfig
 {
-    private sealed record Settings(bool Direct, bool Gateway);
+    private sealed record Settings(bool Direct, bool Gateway, bool Compatibility = false);
 
     // Старый формат gateway.json: Route — число (0 Direct, 1 Gateway, 2 Both).
     private sealed record LegacySource(string Url, string ApiKey, int Route);
@@ -21,8 +21,15 @@ public sealed class RoutingConfig
     private readonly SlotManager _slots;
     private readonly string _file;
 
+    // Проверка версии и публикация снимка шлюза проходят под этим же замком.
+    internal object SyncRoot { get; } = new();
+    internal long Version { get; private set; }
+
     public bool DirectEnabled { get; private set; }
     public bool GatewayEnabled { get; private set; }
+    public bool Compatibility { get; private set; }
+
+    public void SetCompatibility(bool enabled) => Change(null, null, enabled);
     public event Action? Changed;
 
     public RoutingConfig(SlotManager slots, string file, string? legacyGatewayFile = null)
@@ -32,6 +39,8 @@ public sealed class RoutingConfig
         var settings = Load(file, legacyGatewayFile);
         DirectEnabled = settings.Direct;
         GatewayEnabled = settings.Gateway;
+        Compatibility = settings.Compatibility;
+        _slots.SwitchGatewayMode(Compatibility);
         _slots.SetRouting(DirectEnabled, GatewayEnabled);
     }
 
@@ -40,20 +49,32 @@ public sealed class RoutingConfig
     {
         if (!direct && !gateway)
             throw new ArgumentException("Хотя бы один способ подключения должен быть включён.");
-        if (direct == DirectEnabled && gateway == GatewayEnabled) return;
-        DirectEnabled = direct;
-        GatewayEnabled = gateway;
-        _slots.SetRouting(direct, gateway);
+        Change(direct, gateway, null);
+    }
+
+    private void Change(bool? direct, bool? gateway, bool? compatibility)
+    {
+        var changed = false;
         try
         {
-            Save(new Settings(direct, gateway));
+            lock (SyncRoot)
+            {
+                var next = new Settings(direct ?? DirectEnabled, gateway ?? GatewayEnabled, compatibility ?? Compatibility);
+                if (next.Compatibility != Compatibility) _slots.SwitchGatewayMode(next.Compatibility);
+                else if (next.Direct == DirectEnabled && next.Gateway == GatewayEnabled) return;
+                _slots.SetRouting(next.Direct, next.Gateway);
+                (DirectEnabled, GatewayEnabled, Compatibility) = (next.Direct, next.Gateway, next.Compatibility);
+                Version++;
+                changed = true;
+                Save(next);
+            }
         }
         finally
         {
             // Событие — даже при сбое записи файла: состояние в памяти уже
             // переключено (SlotManager/GatewayDiscovery должны синхронизироваться),
             // а вызывающий (UI) сам решит, что сообщить юзеру про файл.
-            Changed?.Invoke();
+            if (changed) Changed?.Invoke();
         }
     }
 

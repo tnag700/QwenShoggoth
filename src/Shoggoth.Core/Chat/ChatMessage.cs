@@ -39,6 +39,7 @@ public sealed class ChatMessage
     public string? ToolCallId { get; set; }
 
     /// <summary>
+    /// Для assistant — длительность запроса в мс с локальным ожиданием.
     /// Tool-сообщение: длительность исполнения тулза в мс (TOOL_VISIBILITY
     /// волна 3). Вывод тулза — неизменяемый факт, поэтому длительность
     /// персистится в history.jsonl (старая история → null, UI скрывает).

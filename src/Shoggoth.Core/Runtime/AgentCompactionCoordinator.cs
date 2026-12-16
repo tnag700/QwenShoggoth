@@ -31,6 +31,9 @@ namespace Shoggoth.Core.Runtime;
 /// </summary>
 public sealed class AgentCompactionCoordinator
 {
+    internal const string UnknownSummary =
+        "Исход отправки сводки на шлюз неизвестен. История сохранена, автоматический повтор отключён.";
+
     private readonly IAgentStore? _store;
     private readonly ModelProfiles? _modelProfiles;
     private readonly CompactionOptions? _compaction;
@@ -89,14 +92,18 @@ public sealed class AgentCompactionCoordinator
     /// суммаризируемой сессии. Null — компакция вне хода (ручная), слот
     /// арендуется отдельно.
     /// </param>
-    public async Task MaybeCompactAsync(
+    public Task MaybeCompactAsync(
         AgentSession session,
         CancellationToken cancellationToken,
-        ILlmClient? turnClient = null)
+        ILlmClient? turnClient = null) =>
+        MaybeCompactWithOutcomeAsync(session, cancellationToken, turnClient);
+
+    internal async Task<CompactionOutcome> MaybeCompactWithOutcomeAsync(
+        AgentSession session, CancellationToken cancellationToken, ILlmClient? turnClient)
     {
         if (_store is null || _compaction is null)
         {
-            return;
+            return CompactionOutcome.NotConfigured;
         }
 
         var snapshot = session.ConversationSnapshot();
@@ -108,7 +115,7 @@ public sealed class AgentCompactionCoordinator
         ILlmClient? client = null;
         try
         {
-            (endpoint, client) = _resolveLlm(session);
+            (endpoint, client) = ResolveForCompaction(session, turnClient);
         }
         catch (InvalidOperationException)
         {
@@ -117,10 +124,10 @@ public sealed class AgentCompactionCoordinator
 
         if (!await NeedsCompactionAsync(session, snapshot, endpoint, client, cancellationToken))
         {
-            return;
+            return CompactionOutcome.NothingToCompact;
         }
 
-        await CompactCoreAsync(session, cancellationToken, turnClient: turnClient);
+        return await CompactCoreAsync(session, cancellationToken, turnClient: turnClient);
     }
 
     /// <summary>
@@ -240,7 +247,11 @@ public sealed class AgentCompactionCoordinator
             // переиспользует его клиент (QP-паттерн: сервисные вызовы идут
             // на слоте суммаризируемой сессии). Иначе на MaxParallel=1 она
             // встала бы в очередь за слотом, освободимым только после хода.
-            var warmClient = warm is { IsHeld: true } && warm.CanReuse() ? warm.Client : null;
+            var pin = session.Agent.ServerId ?? session.Profile.ServerId;
+            var warmClient = warm is { IsHeld: true } && (pin is null || pin == warm.ServerId)
+                && warm.CanReuse(pin: pin) ? warm.Client : null;
+            if (warmClient is null) warm?.Release();
+            else warm!.SetRetryBudget(new TurnRetryBudget());
             var outcome = await CompactCoreAsync(
                 session, CancellationToken.None, turnClient: warmClient, full: full);
             return outcome switch
@@ -252,6 +263,7 @@ public sealed class AgentCompactionCoordinator
                     ? "Сжимать нечего: в разговоре нет сообщений после system"
                     : "Сжимать нечего: разговор короче порога"),
                 CompactionOutcome.Failed => (false, "Компакция не удалась: история цела, см. журнал"),
+                CompactionOutcome.Unknown => (false, UnknownSummary),
                 _ => (false, "Компакция не настроена"),
             };
         }
@@ -366,6 +378,7 @@ public sealed class AgentCompactionCoordinator
         {
             throw;
         }
+        catch (UnknownGenerationException) { return CompactionOutcome.Unknown; }
         catch (Exception)
         {
             // Ошибка компакции — не ломаем ход (бэкап/история целы, §16.5).
@@ -380,15 +393,17 @@ public sealed class AgentCompactionCoordinator
         }
     }
 
-    /// <summary>
-    /// Одиночный LLM-вызов для сервисных нужд (суммаризация компакции).
-    /// <paramref name="onDelta"/> — стриминг текста наружу (живое превью UI);
-    /// вызывается на каждый контент-чанк, исключения глотать не нужно.
-    /// <paramref name="turnClient"/> — клиент хода с уже занятым слотом:
-    /// компакция после хода идёт НА СЛОТЕ ХОДА (QP-паттерн: сервисные вызовы
-    /// своего слота не имеют). Null — слот арендуется отдельно (ручная
-    /// компакция в простое). Модель берётся из резолва пиннинга сессии.
-    /// </summary>
+    // Во время хода и при тёплой аренде окно, счётчик и генерация берутся из одной аренды.
+    private (ServerEndpoint Endpoint, ILlmClient Client) ResolveForCompaction(
+        AgentSession session, ILlmClient? turnClient)
+    {
+        if (turnClient is MigratingTurnClient active)
+            return (active.CurrentLease.Endpoint, active.CurrentLease.Client);
+        if (turnClient is SlotManager.SlotLeaseLlmClient warm) return (warm.Endpoint, warm);
+        var resolved = _resolveLlm(session);
+        return (resolved.Endpoint, turnClient ?? resolved.Client);
+    }
+
     private async Task<string> SummarizeAsync(
         AgentSession session,
         string prompt,
@@ -396,22 +411,20 @@ public sealed class AgentCompactionCoordinator
         Action<string?>? onDelta = null,
         ILlmClient? turnClient = null)
     {
-        // Служебный вызов (суммаризация компакции): id слота не нужен —
-        // сообщение не пришивается к истории агента. Vision не нужен — промпт
-        // суммаризации текстовый (вложений нет). Резолв делаем всегда (нужны
-        // модель и endpoint); клиент при turnClient не используется — аренды
-        // слота Wrap не потребляет до первого StreamAsync.
-        var (endpoint, resolved) = _resolveLlm(session);
-        var client = turnClient ?? resolved;
+        var (endpoint, client) = ResolveForCompaction(session, turnClient);
         var model = string.IsNullOrWhiteSpace(endpoint.Model) ? null : endpoint.Model;
         var request = new LlmRequest
         {
+            IsCompaction = true,
             Messages = [new ChatMessage { Role = ChatRole.User, Content = prompt }],
             Model = model,
+            ReasoningEffort = session.ReasoningEffortOverride,
             Temperature = session.Profile.Limits.Temperature,
             MaxTokens = 2048,
         };
 
+        if (_modelProfiles?.Find(endpoint) is { } profile)
+            request = profile.Apply(request, endpoint, session.ReasoningEffortOverride);
         var text = new StringBuilder();
         await foreach (var chunk in client.StreamAsync(request, cancellationToken))
         {

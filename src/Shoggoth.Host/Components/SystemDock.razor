@@ -15,6 +15,7 @@
 
 @{
     var snapshot = BuildSnapshot();
+    var devices = Slots.GatewayAvailability();
 }
 
 <div class="sysdock-body">
@@ -25,6 +26,14 @@
                title="Полная статистика — на дашборде">дашборд ↗</a>
         </div>
 
+        @if (snapshot.Any(v => v.Endpoint.ExactRouting))
+        {
+            <div class="muted">
+                @(devices is { } current
+                    ? $"Свободно исполнителей шлюза {current.Free} из {current.Total}"
+                    : "Нет свежих данных о свободных исполнителях шлюза")
+            </div>
+        }
         @if (snapshot.Count == 0)
         {
             <p class="muted sysdock-empty">
@@ -33,12 +42,13 @@
         }
         @foreach (var view in snapshot)
         {
+            var stale = view.Endpoint.ExactRouting && devices is null;
             var model = view.Endpoint.GatewayManaged
                 ? Gateway.Status.Models.FirstOrDefault(m => m.Id == view.Endpoint.Id) : null;
             <div class="slot-row">
                 <div class="slot-row-head">
-                    <span class="sysdock-dot @(view.Endpoint.Enabled ? (view.State == EndpointState.Up ? "ok" : "down") : "off")"
-                          title="@(view.Endpoint.Enabled
+                    <span class="sysdock-dot @(view.Endpoint.Enabled && !stale ? (view.State == EndpointState.Up ? "ok" : "down") : "off")"
+                          title="@(stale ? "Нет свежего снимка шлюза" : view.Endpoint.Enabled
                               ? (view.State == EndpointState.Up
                                   ? "Endpoint доступен"
                                   : "Endpoint лежит (пассивное здоровье, DESIGN.md §5.2)")
@@ -60,8 +70,8 @@
                         @ServerDisplay.Label(view.Endpoint, Slots.ModelProfiles.Find(view.Endpoint))
                     </a>
                     <span class="slot-row-count @(view.IsFull ? "full" : "")"
-                          title="Занятые слоты / ёмкость endpoint'а">
-                        @view.Active/@view.Capacity
+                          title="@(view.Endpoint.ExactRouting ? "Локальные аренды модели / лимит аренд" : "Занятые слоты / ёмкость endpoint'а")">
+                        @(view.Endpoint.ExactRouting ? "аренд " : "")@view.Active/@view.Capacity
                     </span>
                     <button class="slot-row-toggle"
                             title="@(view.Endpoint.Enabled
@@ -77,7 +87,7 @@
                         @owners
                     </div>
                 }
-                <div class="slot-bar" title="Занятость endpoint'а">
+                <div class="slot-bar" title="@(view.Endpoint.ExactRouting ? "Локальные аренды модели" : "Занятость endpoint'а")">
                     <div class="slot-bar-fill @(view.IsFull ? "full" : "")"
                          style="width:@(view.FillPercent)%"></div>
                 </div>
@@ -135,7 +145,7 @@
     private List<SlotView> BuildSnapshot()
     {
         var leases = Slots.Usage.List();
-        return Slots.RoutedEndpoints
+        return Slots.MonitoredEndpoints
             .Select(endpoint =>
             {
                 var gate = Slots.GetGate(endpoint.Id);
@@ -144,7 +154,7 @@
                     Slots.GetState(endpoint.Id),
                     gate?.Active ?? 0,
                     gate?.Capacity ?? endpoint.MaxParallel,
-                    gate?.WaitCount ?? 0,
+                    Slots.WaitingFor(endpoint.Id),
                     leases
                         .Where(l => l.ServerId == endpoint.Id)
                         .Select(l => new HolderView(l.AgentId, AgentName(l.AgentId), l.AcquiredAt))

@@ -18,6 +18,10 @@
         }
     </div>
 
+    <label class="checkbox-row">
+        <input type="checkbox" checked="@Routing.Compatibility" disabled="@busy" @onchange="SetCompatibility" />
+        Режим совместимости со старым шлюзом (общая очередь без выбора устройства)
+    </label>
     <strong>Шлюз GPU</strong>
     <span class="muted">@Gateway.Status.Message</span>
     @if (Gateway.Status.Url.Length > 0)
@@ -84,6 +88,14 @@
     {
         Gateway.Changed -= OnChange;
         Routing.Changed -= OnChange;
+    }
+
+    private void SetCompatibility(ChangeEventArgs args)
+    {
+        error = "";
+        try { Routing.SetCompatibility(args.Value is true); }
+        catch (InvalidOperationException ex) { error = ex.Message; }
+        catch (Exception) { error = "Не удалось записать режим шлюза."; }
     }
 
     private async Task ShowServers()

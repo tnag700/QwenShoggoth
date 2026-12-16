@@ -11,6 +11,7 @@ using Shoggoth.Core.Concurrency;
 using Shoggoth.Core.Events;
 using Shoggoth.Core.Git;
 using Shoggoth.Core.Llm;
+using Shoggoth.Core.Mcp;
 using Shoggoth.Core.Roslyn;
 using Shoggoth.Core.Serialization;
 using Shoggoth.Core.Slots;
@@ -18,6 +19,7 @@ using Shoggoth.Core.Storage;
 using Shoggoth.Core.Tools;
 using Shoggoth.Core.Tools.Images;
 using Shoggoth.Core.Tools.Management;
+using static Shoggoth.Core.Runtime.TurnRetryBudget;
 using TaskStatus = Shoggoth.Core.Board.TaskStatus;
 
 namespace Shoggoth.Core.Runtime;
@@ -303,6 +305,9 @@ public enum CompactionOutcome
 
     /// <summary>Компакция не настроена (нет стора/опций — тесты, прямой запуск).</summary>
     NotConfigured,
+
+    /// <summary>Сводка могла быть принята шлюзом, автоматика не должна повторять её.</summary>
+    Unknown,
 }
 
 /// <summary>
@@ -1510,6 +1515,7 @@ public sealed class AgentSupervisor
         // хода: finally освобождает/удерживает migrator.CurrentLease.
         MigratingTurnClient? migrator = null;
         var holdLease = false;
+        string? compactionWarning = null;
 
         // Отмена хода (P1): внешний токен + внутренний CTS для CancelTurn.
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1571,7 +1577,17 @@ public sealed class AgentSupervisor
             // SLOT_LIFETIME: аренда слота на весь ход (не на стрим). Переиспользуем
             // удерживаемую с прошлого хода (ответ человеку — слот тёплый), иначе берём
             // новую. Ход владеет арендой до finally; HeldSlotLease очищен под неё.
-            turnLease = AcquireOrReuseTurnLease(session);
+            var tools = BuildToolDefinitions(session, out var gatewayCatalog);
+            if (session.Profile.EffectiveRole == AgentRole.Director && _slots.ModelProfiles.DirectorNote(_slots) is { } note)
+                gatewayCatalog = gatewayCatalog is null ? note : gatewayCatalog + "\n" + note;
+            var limits = session.Profile.Limits;
+            var advertised = McpToolSearch.ForTurn(session.Profile, _tools, tools)?.Tools ?? tools;
+            var requirements = TurnRequirements.From(session.ConversationSnapshot(), advertised, limits.MaxTokens,
+                limits.ReasoningEffort, limits.EnableThinking == true || limits.PreserveThinking == true,
+                _compaction?.ReserveTokens ?? 0, gatewayCatalog,
+                _multimodal?.ImageTokenEstimate ?? MultimodalOptions.DefaultImageTokenEstimate)
+                with { SessionEffort = session.ReasoningEffortOverride };
+            turnLease = AcquireOrReuseTurnLease(session, requirements);
 
             // Горячая смена сервера (CHAT_SLOTS волна 4): перед каждым шагом
             // генерации клиент хода перечитывает пиннинг чата — переключение
@@ -1593,7 +1609,7 @@ public sealed class AgentSupervisor
                 migrator,
                 string.IsNullOrWhiteSpace(turnLease.Endpoint.Model) ? null : turnLease.Endpoint.Model,
                 turnLease.ServerId,
-                turnLease.Endpoint.Vision);
+                turnLease.Endpoint.Vision, tools, gatewayCatalog);
 
             // После миграции — обновить атрибуцию хода (модель/слот подписей
             // сообщений) и записать фолбэк/LastServerId (та же анти-спам-логика,
@@ -1617,8 +1633,7 @@ public sealed class AgentSupervisor
             // Снапшот на старте хода (issue #51, DESIGN §16.1): смена настроек
             // в UI действует со следующего хода, текущий идёт в стабильном наборе.
             var retryPolicy = _hostOptions?.SnapshotRetryPolicy() ?? RetryPolicySnapshot.Default;
-            var serverRetries = 0;
-            DateTimeOffset? retryStartedAt = null;
+            migrator.RetryPolicy = retryPolicy;
             while (true)
             {
                 try
@@ -1666,7 +1681,17 @@ public sealed class AgentSupervisor
 
                     break;
                 }
-                catch (LlmHttpStatusException ex) when (ex.IsContextOverflow && !overflowRetried)
+                catch (GatewayContextException) when (!overflowRetried && outcome.Iterations == 0)
+                {
+                    // Диспетчер отклонил запрос локально. Ещё ни одного POST с историей не было.
+                    overflowRetried = true;
+                    var compacted = await _compactionCoordinator.ForceCompactAsync(session, linkedCts.Token, migrator);
+                    if (compacted == CompactionOutcome.Unknown)
+                        throw new InvalidOperationException(AgentCompactionCoordinator.UnknownSummary);
+                    if (compacted != CompactionOutcome.Compacted) throw;
+                }
+                catch (LlmHttpStatusException ex) when (!migrator.CurrentLease.Endpoint.ExactRouting
+                    && ex.IsContextOverflow && !overflowRetried)
                 {
                     overflowRetried = true;
                     // Компакция идёт на слоте хода (клиент хода держит слот —
@@ -1675,8 +1700,8 @@ public sealed class AgentSupervisor
                         session, linkedCts.Token, migrator);
                     trace.OverflowRetried();
                 }
-                catch (Exception ex) when (IsRetryableTurnError(ex)
-                    && CanRetryTurn(serverRetries, retryStartedAt, retryPolicy)
+                catch (Exception ex) when (!migrator.CurrentLease.Endpoint.ExactRouting && IsRetryableTurnError(ex)
+                    && migrator.Retries.CanRetry
                     && !linkedCts.IsCancellationRequested)
                 {
                     // Серверная ошибка (5xx) или насыщенный endpoint (слот-таймаут) —
@@ -1685,8 +1710,7 @@ public sealed class AgentSupervisor
                     // воркера растягивает ожидание директора — приемлемо. По исчерпании
                     // бюджета фильтр не сматчится — исключение уйдёт во внешний catch
                     // (outcome.Error).
-                    serverRetries++;
-                    retryStartedAt ??= DateTimeOffset.UtcNow;
+                    var serverRetries = migrator.Retries.NextAttempt();
                     session.SetWaitingForSlot(true);
                     SafeEvents.Invoke(SessionsChanged, OnEventError);
                     var pauseStarted = Stopwatch.GetTimestamp();
@@ -1715,8 +1739,9 @@ public sealed class AgentSupervisor
             // ещё не освобождена (finally ниже), и на сервере с MaxParallel=1
             // отдельный клиент компакции встал бы в очередь за этим же слотом
             // (дедлок до SlotWaitTimeout).
-            await _compactionCoordinator.MaybeCompactAsync(
-                session, linkedCts.Token, migrator);
+            if (await _compactionCoordinator.MaybeCompactWithOutcomeAsync(session, linkedCts.Token, migrator)
+                == CompactionOutcome.Unknown)
+                compactionWarning = AgentCompactionCoordinator.UnknownSummary;
 
             // Чистовой текст = отчёт начальству (DIRECTOR_PROTOCOL, волна 1):
             // маршрутизируем финальный текст спавнеру. Пустой текст не rout-ится
@@ -1806,9 +1831,9 @@ public sealed class AgentSupervisor
                 // показывает бейдж. Пара Error+At пишется под тем же локом, что
                 // и переход состояния, чтобы читатель под локом видел согласованную
                 // четвёрку (аудит: иначе рассинхрон Error/At между потоками).
-                if (outcome.Error is not null)
+                if ((outcome.Error ?? compactionWarning) is { } diagnostic)
                 {
-                    session.LastError = outcome.Error;
+                    session.LastError = diagnostic;
                     session.LastErrorAt = DateTimeOffset.UtcNow;
                 }
                 else
@@ -1878,41 +1903,6 @@ public sealed class AgentSupervisor
     private static bool IsRetryableTurnError(Exception ex) =>
         ex is SlotWaitTimeoutException
             or LlmHttpStatusException { IsClientError: false };
-
-    /// <summary>
-    /// Разрешён ли повтор хода снапшотом политики, снятым на старте хода
-    /// (issue #51): failfast — никогда; bounded — до MaxAttempts; persistent —
-    /// пока суммарное ожидание не выйдет за PersistentMaxMinutes (кап от
-    /// бесконечных циклов — критерий приёмки issue #48).
-    /// </summary>
-    private static bool CanRetryTurn(int attempts, DateTimeOffset? startedAt, RetryPolicySnapshot policy)
-    {
-        switch (policy.Mode)
-        {
-            case RetryModes.FailFast:
-                return false;
-            case RetryModes.Persistent:
-                // Кап от бесконечных циклов (issue #48). 0 допустим только из
-                // тестов: Sanitize конфига и валидация UI не пропускают < 1.
-                return startedAt is null
-                    || DateTimeOffset.UtcNow - startedAt.Value
-                        < TimeSpan.FromMinutes(Math.Max(0, policy.PersistentMaxMinutes));
-            default:
-                return attempts < Math.Max(0, policy.MaxAttempts);
-        }
-    }
-
-    /// <summary>
-    /// Экспоненциальный бэкофф ретрая хода (волна 4): base·2^(n-1) с кэпом
-    /// снапшота — даёт серверу/слоту передышку перед повтором.
-    /// </summary>
-    private static TimeSpan TurnRetryBackoff(int attempt, RetryPolicySnapshot policy)
-    {
-        var baseMs = Math.Max(1, policy.BackoffBaseMs);
-        var maxMs = Math.Max(baseMs, policy.BackoffMaxMs);
-        var ms = Math.Min(maxMs, baseMs * Math.Pow(2, attempt - 1));
-        return TimeSpan.FromMilliseconds(ms);
-    }
 
     /// <summary>
     /// Персистентность разговора на конце хода (аудит: append-only история).
@@ -2816,13 +2806,14 @@ public sealed class AgentSupervisor
     /// аренда на fallback-endpoint'е валидна, следующий ход всё равно разрешился
     /// бы в тот же endpoint.
     /// </summary>
-    private SlotManager.TurnSlotLease AcquireOrReuseTurnLease(AgentSession session)
+    private SlotManager.TurnSlotLease AcquireOrReuseTurnLease(AgentSession session, TurnRequirements requirements)
     {
         var held = session.TakeHeldSlot();
         if (held is { IsHeld: true })
         {
             var effectivePin = session.Agent.ServerId ?? session.Profile.ServerId;
-            if (held.CanReuse() && (effectivePin is null || IsOnPinnedOrFallback(held, effectivePin)))
+            if ((effectivePin is null || IsOnPinnedOrFallback(held, effectivePin))
+                && held.CanReuse(requirements, effectivePin))
             {
                 return held;
             }
@@ -2830,7 +2821,7 @@ public sealed class AgentSupervisor
             held.Release();
         }
 
-        return AcquireTurnLeaseForSession(session);
+        return AcquireTurnLeaseForSession(session, requirements);
     }
 
     /// <summary>
@@ -2848,7 +2839,7 @@ public sealed class AgentSupervisor
         try
         {
             return string.Equals(
-                _slots.ResolveEndpoint(pinned).Id,
+                _slots.PreviewPinnedOrFallback(pinned, held).Id,
                 held.Endpoint.Id,
                 StringComparison.Ordinal);
         }
@@ -2865,14 +2856,21 @@ public sealed class AgentSupervisor
     /// и сервисных вызовов) возвращает <see cref="SlotManager.TurnSlotLease"/>: слот
     /// держится между итерациями хода и освобождается явно по интенту финального ответа.
     /// </summary>
-    private SlotManager.TurnSlotLease AcquireTurnLeaseForSession(AgentSession session)
+    private SlotManager.TurnSlotLease AcquireTurnLeaseForSession(AgentSession session, TurnRequirements requirements)
     {
         var pinned = session.Agent.ServerId ?? session.Profile.ServerId;
         var lease = _slots.AcquireTurnLease(
-            pinned, session.Agent.SlotPriority, session.Agent.Id.Value);
-
-        RecordServerFallback(session, pinned, lease.ServerId);
-        return lease;
+            pinned, session.Agent.SlotPriority, session.Agent.Id.Value, requirements);
+        try
+        {
+            RecordServerFallback(session, pinned, lease.ServerId);
+            return lease;
+        }
+        catch
+        {
+            lease.Release();
+            throw;
+        }
     }
 
     /// <summary>
@@ -3177,12 +3175,11 @@ public sealed class AgentSupervisor
         ILlmClient llm,
         string? llmModel,
         string llmServerId,
-        bool llmVision)
+        bool llmVision,
+        IReadOnlyList<ToolDefinition> tools,
+        string? gatewayCatalog)
     {
         var agentId = session.Agent.Id;
-        var tools = BuildToolDefinitions(session, out var gatewayCatalog);
-        if (session.Profile.EffectiveRole == AgentRole.Director && _slots.ModelProfiles.DirectorNote(_slots) is { } note)
-            gatewayCatalog = gatewayCatalog is null ? note : gatewayCatalog + "\n" + note;
         return new AgentLoopRequest
         {
             Conversation = session.Conversation,

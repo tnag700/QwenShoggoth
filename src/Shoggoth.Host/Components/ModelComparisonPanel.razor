@@ -1,0 +1,83 @@
+@implements IDisposable
+@inject GatewayDiscovery Gateway
+@inject RoutingConfig Routing
+@inject SlotManager Slots
+
+@{
+    var status = Gateway.Status;
+    var rows = ModelComparison.Build(Supervisor.Sessions.SelectMany(s => s.ConversationSnapshot()));
+}
+<h2>Сравнение моделей</h2>
+<p>@(Routing.Compatibility ? "Общая очередь шлюза" : "Адресный режим v1") · @status.Message</p>
+@if (status.Received is { } time)
+{
+    <p class="muted">Последний успешный опрос @time.LocalDateTime.ToString("dd.MM.yyyy HH:mm:ss")
+        @if (status.Failed || !Routing.Compatibility && !Slots.HasFreshCapacity)
+        {
+            <strong> · показания устарели</strong>
+        }
+        else if (status.Addressable is { } count)
+        {
+            <span> · адресуемых устройств @count</span>
+        }
+    </p>
+}
+@if (Routing.GatewayEnabled && !Routing.Compatibility && Slots.LastDecision is { } decision)
+{
+    <p>Последнее решение · @decision</p>
+}
+@if (status.Models.Count > 0)
+{
+    <table class="data-table">
+        <thead><tr><th>Модель шлюза</th><th>Свободно устройств в пуле</th><th>Ожидают</th><th>Свободно мест в очереди</th></tr></thead>
+        <tbody>
+        @foreach (var model in status.Models)
+        {
+            <tr><td>@model.Model</td><td>@model.Free / @model.Physical</td><td>@model.Queued</td><td>@model.QueueFree</td></tr>
+        }
+        </tbody>
+    </table>
+    <p class="muted">Одно устройство может обслуживать несколько моделей. В пул входят и старые коннекторы.</p>
+}
+<p class="muted">История чатов проекта. Средние показаны от трёх измерений для каждой метрики.
+    Время и скорость учитывают ожидание. Прочерк означает, что измерений недостаточно.</p>
+@if (rows.Count == 0)
+{
+    <p>В истории пока нет ответов моделей.</p>
+}
+else
+{
+    <div style="overflow-x:auto">
+        <table class="data-table">
+            <thead><tr><th>Сервер</th><th>Модель</th><th>Ответов</th><th>Время, мс</th><th>Вход, ток.</th>
+                <th>Выход, ток.</th><th>Из кеша, ток.</th><th>Выход, ток./с</th></tr></thead>
+            <tbody>
+            @foreach (var row in rows)
+            {
+                <tr><td><code>@(row.Server ?? "неизвестен")</code></td><td>@(row.Model ?? "неизвестна")</td><td>@row.Total</td>
+                    <td>@row.Duration</td><td>@row.Input</td><td>@row.Output</td><td>@row.Cached</td><td>@row.Speed</td></tr>
+            }
+            </tbody>
+        </table>
+    </div>
+}
+
+@code {
+    [Parameter, EditorRequired] public AgentSupervisor Supervisor { get; set; } = null!;
+
+    protected override void OnInitialized()
+    {
+        Gateway.Changed += Refresh;
+        Slots.QueueChanged += Refresh;
+        Supervisor.SessionsChanged += Refresh;
+    }
+
+    private void Refresh() => _ = InvokeAsync(StateHasChanged);
+
+    public void Dispose()
+    {
+        Gateway.Changed -= Refresh;
+        Slots.QueueChanged -= Refresh;
+        Supervisor.SessionsChanged -= Refresh;
+    }
+}

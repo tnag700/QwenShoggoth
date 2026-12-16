@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Shoggoth.Core.Board;
@@ -103,6 +104,7 @@ public sealed class AgentLoop
             // TokenInfo, MessageViewModel.ApplyParsed). Null — сервер не слал.
             LlmUsage? usage = null;
 
+            var started = Stopwatch.GetTimestamp();
             await foreach (var chunk in request.Llm.StreamAsync(llmRequest, cancellationToken))
             {
                 switch (chunk.Kind)
@@ -196,6 +198,7 @@ public sealed class AgentLoop
                 Content = content.ToString(),
                 Reasoning = reasoning.Length > 0 ? reasoning.ToString() : null,
                 Usage = usage,
+                DurationMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds,
                 Timestamp = DateTimeOffset.UtcNow,
                 PromptSnapshot = promptSnapshot,
                 // CHAT_STYLE_EDGES (волна 2): кто реально сгенерировал — слот

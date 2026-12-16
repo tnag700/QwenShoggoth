@@ -8,6 +8,9 @@ public sealed class ServerEndpoint
     [System.Text.Json.Serialization.JsonIgnore]
     public bool GatewayManaged { get; init; }
 
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool ExactRouting { get; init; }
+
     /// <summary>Публичные подсказки владельцев для выбора модели. Только текущий снимок шлюза.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyList<string> GatewayHints { get; set; } = [];

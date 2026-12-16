@@ -12,6 +12,7 @@ namespace Shoggoth.Core.Slots;
 /// <summary>Локальные настройки для шагов агента. Пустое поле оставляет значение роли.</summary>
 public sealed record ModelProfile
 {
+    public string? SubstitutionGroup { get; set; }
     public string? Name { get; set; }
     public string? Description { get; set; }
 
@@ -45,6 +46,8 @@ public sealed record ModelProfile
                 throw new ArgumentException($"{field} — от {min} до {max}.");
         }
 
+        if (SubstitutionGroup?.Length > 80 || SubstitutionGroup?.Any(char.IsControl) == true)
+            throw new ArgumentException("Группа замен до 80 символов в одну строку.");
         if (Name?.Length > 80 || Name?.Any(char.IsControl) == true || Description?.Length > 600)
             throw new ArgumentException("Название до 80 символов в одну строку, описание до 600 символов.");
         Check(Temperature, 0, 2, "Температура");
@@ -151,6 +154,8 @@ public sealed class ModelProfiles
         var key = Key(endpoint);
         var profile = draft is null ? null : draft with
         {
+            SubstitutionGroup = endpoint.GatewayManaged && !string.IsNullOrWhiteSpace(draft.SubstitutionGroup)
+                ? draft.SubstitutionGroup.Trim() : null,
             Name = string.IsNullOrWhiteSpace(draft.Name) ? null : draft.Name.Trim(),
             Description = string.IsNullOrWhiteSpace(draft.Description) ? null : draft.Description.Trim(),
             ReasoningEffort = string.IsNullOrWhiteSpace(draft.ReasoningEffort) ? null : draft.ReasoningEffort

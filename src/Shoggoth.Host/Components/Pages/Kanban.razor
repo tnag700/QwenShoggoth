@@ -687,12 +687,13 @@
         BackgroundJobStatus.Running => "выполняется",
         BackgroundJobStatus.Done => "готово",
         BackgroundJobStatus.Failed => "ошибка",
+        BackgroundJobStatus.Unknown => "исход неизвестен",
         _ => job.Status.ToString(),
     };
 
     private static string JobBadgeClass(BackgroundJob job) => job.Status switch
     {
-        BackgroundJobStatus.Failed => "badge-down",
+        BackgroundJobStatus.Failed or BackgroundJobStatus.Unknown => "badge-down",
         BackgroundJobStatus.Done => "badge-ok",
         BackgroundJobStatus.Running => "badge-run",
         _ => "",

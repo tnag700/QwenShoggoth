@@ -15,6 +15,15 @@ public sealed record LlmRequest
 
     public required IReadOnlyList<ChatMessage> Messages { get; init; }
 
+    [System.Text.Json.Serialization.JsonIgnore]
+    public ExactSlot? Assignment { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Action<bool>? MarkDispatch { get; init; }
+
+    // Суммаризация использует служебный резерв текущего хода.
+    internal bool IsCompaction { get; init; }
+
     /// <summary>
     /// Имя модели с выбранного endpoint'а (D-10, волна 4). Пусто/null — не
     /// отправлять: сервер берёт дефолтную модель (одномодельный llama.cpp).

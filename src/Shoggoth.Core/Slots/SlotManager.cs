@@ -106,6 +106,8 @@ public sealed partial class SlotManager
             }
 
             endpoint.Enabled = enabled;
+            if (!enabled && endpoint.ExactRouting) _gates[id].RejectWaiters();
+            Dispatch();
             return true;
         }
     }
@@ -309,29 +311,63 @@ public sealed partial class SlotManager
     /// </summary>
     public ServerEndpoint ResolveEndpoint(string? pinnedServerId)
     {
+        lock (_gate) return SelectRoute(pinnedServerId, null).Route;
+    }
+
+    internal ServerEndpoint PreviewPinnedOrFallback(string pin, TurnSlotLease held)
+    {
         lock (_gate)
         {
-            if (pinnedServerId is not null)
-            {
-                var pinned = _endpoints.Find(endpoint => endpoint.Id == pinnedServerId);
-                if (pinned is not null && IsAvailable(pinned))
-                {
-                    return pinned;
-                }
-            }
-
-            var available = _endpoints.Where(IsAvailable).ToList();
-            var withFreeSlot = available.Where(HasFreeSlot).ToList();
-
-            // Сначала endpoint'ы со свободным слотом (по приоритету);
-            // если нет ни одного — любой доступный (ждём в очереди).
-            return (withFreeSlot.Count > 0 ? withFreeSlot : available)
-                .OrderByDescending(endpoint => endpoint.Priority)
-                .ThenBy(endpoint => endpoint.Id, StringComparer.Ordinal)
-                .FirstOrDefault()
-                ?? throw new InvalidOperationException(
-                    "Нет доступных LLM endpoint'ов (все Down/выключены или список пуст)");
+            var preferred = Baseline(pin, out _);
+            // Пока пин недоступен, сохраняем выбранную замену до конца хода.
+            if (preferred.Id != pin && held.RequestedPin == pin && held.Endpoint.ExactRouting
+                && Current(held.Endpoint)) return held.Endpoint;
+            return preferred;
         }
+    }
+
+    private ServerEndpoint Baseline(string? pin, out ServerEndpoint[] ordered, TurnRequirements? requirements = null)
+    {
+        ordered = _endpoints.Where(IsAvailable)
+            .OrderByDescending(e => e.Priority)
+            .ThenBy(e => e.Id, StringComparer.Ordinal).ToArray();
+        var primary = ordered.FirstOrDefault(e => e.Id == pin)
+            ?? ordered.FirstOrDefault()
+            ?? throw new InvalidOperationException("Нет доступных LLM endpoint'ов (все Down/выключены или список пуст)");
+        if (primary.ExactRouting || primary.Id == pin) return primary;
+        // Если приоритетный прямой сервер занят, у шлюза проверяем и физическое место.
+        // Первая модель шлюза остаётся исходной для проверки группы замен.
+        ServerEndpoint? gateway = null;
+        foreach (var route in ordered)
+        {
+            if (!route.ExactRouting)
+            {
+                if (HasFreeSlot(route)) return route;
+                continue;
+            }
+            gateway ??= route;
+            if (HasAdmission(route) && Candidate(gateway, route, pin, requirements ?? new(0, 0, false, false))
+                is { } needs && FindDevice(route, needs, route != gateway, preview: true) is not null)
+                return gateway;
+        }
+        return primary;
+    }
+
+    private (ServerEndpoint Route, Grant? Preview, bool Substitute) SelectRoute(
+        string? pin, TurnRequirements? needs)
+    {
+        var primary = Baseline(pin, out var ordered, needs);
+        if (!primary.ExactRouting) return (ClaimProbe(primary), null, false);
+        var selected = SelectExact(primary, pin, needs ?? new TurnRequirements(0, 0, false, false), ordered);
+        ClaimProbe(selected.Route);
+        return selected;
+    }
+
+    private ServerEndpoint ClaimProbe(ServerEndpoint selected)
+    {
+        var health = _health[selected.Id];
+        if (health.State == EndpointState.Down) health.ProbeAt = DateTimeOffset.UtcNow;
+        return selected;
     }
 
     /// <summary>
@@ -352,7 +388,7 @@ public sealed partial class SlotManager
     /// <see cref="Usage"/> («кто какой слот занимает», §16.2).
     /// </summary>
     public ILlmClient Resolve(string? pinnedServerId, int slotPriority, string? agentId = null) =>
-        Wrap(ResolveEndpoint(pinnedServerId), slotPriority, agentId);
+        ResolveWithEndpoint(pinnedServerId, slotPriority, agentId).Client;
 
     /// <summary>
     /// Endpoint + клиент для агента (D-10, волна 4): вызывающему нужно имя модели
@@ -361,8 +397,12 @@ public sealed partial class SlotManager
     public (ServerEndpoint Endpoint, ILlmClient Client) ResolveWithEndpoint(
         string? pinnedServerId, int slotPriority, string? agentId = null)
     {
-        var endpoint = ResolveEndpoint(pinnedServerId);
-        return (endpoint, Wrap(endpoint, slotPriority, agentId));
+        lock (_gate)
+        {
+            // Служебный клиент ещё не получил промпт. Без требований нельзя разрешить замену.
+            var endpoint = ClaimProbe(Baseline(pinnedServerId, out _));
+            return (endpoint, Wrap(endpoint, slotPriority, agentId));
+        }
     }
 
     /// <summary>
@@ -374,11 +414,11 @@ public sealed partial class SlotManager
     /// вызовы — те остаются на старом поведении).
     /// </summary>
     public TurnSlotLease AcquireTurnLease(
-        string? pinnedServerId, int slotPriority, string? agentId = null)
+        string? pinnedServerId, int slotPriority, string? agentId = null, TurnRequirements? requirements = null)
     {
-        var endpoint = ResolveEndpoint(pinnedServerId);
         lock (_gate)
         {
+            var (endpoint, preview, substitute) = SelectRoute(pinnedServerId, requirements);
             if (!_gates.TryGetValue(endpoint.Id, out var gate))
             {
                 throw new InvalidOperationException(
@@ -387,14 +427,14 @@ public sealed partial class SlotManager
 
             var client = new SlotLeaseLlmClient(
                 _clientFactory(endpoint),
-                endpoint.Id,
-                endpoint.GatewayManaged,
+                endpoint,
                 gate,
                 slotPriority,
                 agentId,
                 this,
-                holdSlot: true);
-            return new TurnSlotLease(this, endpoint, client);
+                holdSlot: true) { Substitute = substitute, Requirements = requirements };
+            if (endpoint.ExactRouting) _starting.Add(client, preview?.Key);
+            return new TurnSlotLease(this, endpoint, client) { RequestedPin = pinnedServerId };
         }
     }
 
@@ -438,6 +478,7 @@ public sealed partial class SlotManager
                     .ThenBy(e => e.Id, StringComparer.Ordinal)
                     .FirstOrDefault();
             }
+            if (endpoint is not null) ClaimProbe(endpoint);
         }
 
         if (endpoint is null)
@@ -539,7 +580,6 @@ public sealed partial class SlotManager
             return false;
         }
 
-        health.ProbeAt = DateTimeOffset.UtcNow;
         return true;
     }
 
@@ -557,8 +597,7 @@ public sealed partial class SlotManager
 
             return new SlotLeaseLlmClient(
                 _clientFactory(endpoint),
-                endpoint.Id,
-                endpoint.GatewayManaged,
+                endpoint,
                 gate,
                 slotPriority,
                 agentId,
@@ -598,15 +637,33 @@ public sealed partial class SlotManager
         /// <summary>Слот сейчас удерживается этим lease'ом?</summary>
         public bool IsHeld => _client.IsSlotHeld;
 
-        // Проверка между ходами, без резервирования half-open пробы.
-        // Замена конфигурации с тем же id тоже инвалидирует старый клиент.
-        internal bool CanReuse()
+        internal void SetRetryBudget(Runtime.TurnRetryBudget budget) => _client.Retries = budget;
+
+        internal TurnRequirements? Requirements => _client.Requirements;
+        internal string? RequestedPin { get; init; }
+
+        // На границе ходов проверяем новые условия и учитываем намерение до первой
+        // генерации. Проверка не расходует half-open пробу и не удерживает устройство.
+        internal bool CanReuse(TurnRequirements? requirements = null, string? pin = null)
         {
             lock (_owner._gate)
             {
-                return Endpoint.Enabled && _owner.Allows(Endpoint)
-                    && _owner._endpoints.Exists(e => ReferenceEquals(e, Endpoint))
-                    && _owner._health[Endpoint.Id].State == EndpointState.Up;
+                if (!_owner.Current(Endpoint) || _owner._health[Endpoint.Id].State != EndpointState.Up)
+                    return false;
+                if (Endpoint.ExactRouting)
+                {
+                    var baseline = _owner.Baseline(pin, out _, requirements);
+                    var substitute = baseline != Endpoint;
+                    if (requirements is null && substitute) return false;
+                    var candidate = _owner.Candidate(baseline, Endpoint, pin,
+                        requirements ?? new(0, 0, false, false));
+                    if (candidate is null || !_owner.Ready ||
+                        !_owner._capacity!.Devices.Any(d => candidate.Fits(d, Endpoint, substitute))) return false;
+                    _client.Substitute = substitute;
+                    _owner._starting[_client] = _owner.FindDevice(Endpoint, candidate, substitute, preview: true)?.Key;
+                }
+                _client.Requirements = requirements;
+                return true;
             }
         }
 
@@ -641,7 +698,7 @@ public sealed partial class SlotManager
     /// дефолт) сохраняет старое поведение: аренда на время одного стрима.
     /// </para>
     /// </summary>
-    internal sealed class SlotLeaseLlmClient : ILlmClient, ITokenCounter
+    internal sealed partial class SlotLeaseLlmClient : ILlmClient, ITokenCounter
     {
         private readonly ILlmClient _inner;
         private readonly string _serverId;
@@ -669,8 +726,7 @@ public sealed partial class SlotManager
 
         public SlotLeaseLlmClient(
             ILlmClient inner,
-            string serverId,
-            bool gateway,
+            ServerEndpoint endpoint,
             PriorityGate gate,
             int slotPriority,
             string? agentId,
@@ -678,13 +734,14 @@ public sealed partial class SlotManager
             bool holdSlot = false)
         {
             _inner = inner;
-            _serverId = serverId;
+            Endpoint = endpoint;
+            _serverId = endpoint.Id;
             _gate = gate;
             _slotPriority = slotPriority;
             _agentId = agentId;
             _manager = manager;
             _holdSlot = holdSlot;
-            _gateway = gateway;
+            _gateway = endpoint.GatewayManaged;
         }
 
         /// <summary>Счёт токенов — прозрачно внутреннему клиенту (если умеет).</summary>
@@ -697,6 +754,11 @@ public sealed partial class SlotManager
             LlmRequest request,
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
+            if (Endpoint.ExactRouting)
+            {
+                await foreach (var chunk in AddressedAsync(request, cancellationToken)) yield return chunk;
+                yield break;
+            }
             // Ждём серверный слот (приоритетная очередь, DESIGN.md §5.2).
             // До получения аренды — стрима нет, репортинга здоровья нет.
             //
@@ -757,7 +819,7 @@ public sealed partial class SlotManager
             {
                 // Между выбором сервера и получением слота пользователь мог
                 // переключить маршрут. Уже начатый поток не прерываем.
-                if (!_manager.RouteAllows(_serverId))
+                if (!_manager.RouteAllows(_serverId) || _gateway && !_manager.IsCurrentGateway(Endpoint))
                     throw new InvalidOperationException("Маршрут изменён. Выберите сервер заново.");
                 request.Observation?.Dispatch(_serverId, request.Model, _gateway);
                 try
@@ -899,6 +961,7 @@ public sealed partial class SlotManager
         /// </summary>
         public void ReleaseHeldSlot()
         {
+            lock (_manager._gate) _manager._starting.Remove(this);
             // CompareExchange(0, 1): если слот удерживался (1) — ставим 0 и освобожаем.
             // Если не удерживался (0) — no-op (защита от двойного Release и от
             // Release без единого стрима).

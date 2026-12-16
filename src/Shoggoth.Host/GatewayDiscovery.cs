@@ -21,7 +21,9 @@ public sealed record GatewayModel(string Id, string Model, int Context, int Phys
     public string Owners => string.Join(", ", (Providers ?? []).Select(p => p.Owner).OfType<string>().Distinct());
 }
 
-public sealed record GatewayStatus(string Url, string Message, IReadOnlyList<GatewayModel> Models);
+public sealed record GatewayStatus(string Url, string Message, IReadOnlyList<GatewayModel> Models,
+    DateTimeOffset? Started = null, DateTimeOffset? Received = null, bool Failed = false,
+    int? Addressable = null);
 
 /// <summary>Один источник динамических моделей на хост. Снимки не попадают в servers.json.</summary>
 public sealed class GatewayDiscovery : BackgroundService
@@ -34,6 +36,10 @@ public sealed class GatewayDiscovery : BackgroundService
     private readonly SemaphoreSlim _sync = new(1, 1);
     private Source? _source;
     private int _failures;
+    private readonly object _state;
+    private readonly SemaphoreSlim _refresh = new(0, 1);
+    private sealed record Poll(List<GatewayModel> Models, DateTimeOffset Started,
+        bool Compatibility, GatewayDevice[]? Devices, string? Error = null);
 
     /// <summary>
     /// Интервал опроса шлюза capacity. Тот же интервал декларируется в статусе
@@ -64,6 +70,7 @@ public sealed class GatewayDiscovery : BackgroundService
     {
         _slots = slots;
         _routing = routing;
+        _state = routing.SyncRoot;
         _file = file;
         _http = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         {
@@ -71,6 +78,7 @@ public sealed class GatewayDiscovery : BackgroundService
             MaxResponseContentBufferSize = MaxResponseBufferBytes,
         };
         routing.Changed += OnRoutingChanged;
+        _slots.RefreshRequested += RequestRefresh;
         if (!File.Exists(file)) return;
         try
         {
@@ -101,45 +109,47 @@ public sealed class GatewayDiscovery : BackgroundService
     public async Task ConfigureAsync(string url, string key, CancellationToken ct = default)
     {
         await _sync.WaitAsync(ct);
-        _routingSelfChange = true;
         try
         {
             var source = Validate(url, key.Trim());
+            long version;
+            lock (_state) version = _routing.Version;
             var models = await FetchAsync(source, ct);
-            AtomicFile.WriteAllText(_file, JsonSerializer.Serialize(source));
-            _source = source;
-            // Подключение — явное намерение пользоваться шлюзом: включаем способ.
-            if (!_routing.GatewayEnabled) _routing.Set(_routing.DirectEnabled, true);
-            if (_routing.GatewayEnabled) Apply(source, models);
-            else Status = new(source.Url, "Проверено. Опрос приостановлен", []);
+            lock (_state)
+            {
+                if (version != _routing.Version || models.Compatibility != _routing.Compatibility) return;
+                AtomicFile.WriteAllText(_file, JsonSerializer.Serialize(source));
+                _source = source;
+                if (!_routing.GatewayEnabled) SetRouting(_routing.DirectEnabled, true);
+                if (!Apply(source, models)) return;
+            }
         }
-        finally
-        {
-            _routingSelfChange = false;
-            _sync.Release();
-        }
+        finally { _sync.Release(); }
         Changed?.Invoke();
+    }
+
+    private void SetRouting(bool direct, bool gateway)
+    {
+        _routingSelfChange = true;
+        try { _routing.Set(direct, gateway); }
+        finally { _routingSelfChange = false; }
     }
 
     public async Task DisconnectAsync()
     {
         await _sync.WaitAsync();
-        _routingSelfChange = true;
         try
         {
-            File.Delete(_file);
-            _source = null;
-            // Отключение шлюза не должно оставлять хоста без источников:
-            // прямые остаются включёнными.
-            _routing.Set(true, false);
-            _slots.SyncGateway([]);
-            Status = new("", "Не подключён", []);
+            lock (_state)
+            {
+                File.Delete(_file);
+                _source = null;
+                SetRouting(true, false);
+                _slots.SyncGateway([]);
+                Status = new("", "Не подключён", []);
+            }
         }
-        finally
-        {
-            _routingSelfChange = false;
-            _sync.Release();
-        }
+        finally { _sync.Release(); }
         Changed?.Invoke();
     }
 
@@ -148,23 +158,35 @@ public sealed class GatewayDiscovery : BackgroundService
     {
         // Собственные переключения Configure/Disconnect уже обслуживаются там
         // (см. _routingSelfChange) — лишний опрос не нужен.
-        if (_routingSelfChange) return;
-        if (_routing.GatewayEnabled) _ = RefreshAsync(default);
-        else
+        lock (_state)
         {
-            _slots.SyncGateway([]);
-            Status = _source is { } source
-                ? new(source.Url, "Опрос приостановлен (способ выключен)", [])
-                : Status;
+            if (_routingSelfChange) return;
+            _slots.InvalidateGateway();
+            if (!_routing.GatewayEnabled)
+            {
+                _slots.SyncGateway([]);
+                Status = _source is { } source
+                    ? new(source.Url, "Опрос приостановлен (способ выключен)", [])
+                    : Status;
+            }
         }
+        if (_routing.GatewayEnabled) _ = RefreshAsync(default);
         Changed?.Invoke();
+    }
+
+    private void RequestRefresh()
+    {
+        lock (_state)
+            if (_refresh.CurrentCount == 0) _refresh.Release();
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(RefreshInterval);
-        do { await RefreshAsync(stoppingToken); }
-        while (await timer.WaitForNextTickAsync(stoppingToken));
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            await RefreshAsync(stoppingToken);
+            await _refresh.WaitAsync(RefreshInterval, stoppingToken);
+        }
     }
 
     public async Task RefreshAsync(CancellationToken ct)
@@ -172,18 +194,41 @@ public sealed class GatewayDiscovery : BackgroundService
         await _sync.WaitAsync(ct);
         try
         {
-            if (_source is not { } source || !_routing.GatewayEnabled) return;
-            try { Apply(source, await FetchAsync(source, ct)); }
+            if (_source is not { } source) return;
+            long version;
+            lock (_state)
+            {
+                if (!_routing.GatewayEnabled) return;
+                version = _routing.Version;
+            }
+            try
+            {
+                var poll = await FetchAsync(source, ct);
+                lock (_state)
+                {
+                    if (version != _routing.Version || !_routing.GatewayEnabled || poll.Compatibility != _routing.Compatibility)
+                        return;
+                    if (!Apply(source, poll)) return;
+                }
+            }
             catch (Exception ex) when (!ct.IsCancellationRequested && ex is
                 HttpRequestException or TaskCanceledException or JsonException or InvalidDataException)
             {
-                bool denied = ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden };
-                if (denied || ++_failures >= MaxPollFailures)
+                lock (_state)
                 {
-                    _slots.SyncGateway([]);
-                    Status = new(source.Url, denied ? "Проверьте ключ шлюза" : "Шлюз недоступен. Повторяем подключение", []);
+                    if (version != _routing.Version || !_routing.GatewayEnabled) return;
+                    _slots.InvalidateGateway();
+                    bool denied = ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden };
+                    if (denied || ++_failures >= MaxPollFailures)
+                    {
+                        _slots.SyncGateway([]);
+                        Status = new(source.Url, denied ? "Проверьте ключ шлюза" : "Шлюз недоступен. Повторяем подключение",
+                            [], Received: Status.Received, Failed: true);
+                    }
+                    else Status = Status with { Failed = true, Message = _routing.Compatibility
+                        ? "Нет связи. Показаны последние данные"
+                        : "Адресная отправка недоступна. Показаны последние данные." };
                 }
-                else Status = Status with { Message = "Нет связи. Показаны последние данные" };
             }
         }
         finally { _sync.Release(); }
@@ -218,13 +263,16 @@ public sealed class GatewayDiscovery : BackgroundService
         });
     }
 
-    private async Task<List<GatewayModel>> FetchAsync(Source source, CancellationToken ct)
+    private async Task<Poll> FetchAsync(Source source, CancellationToken ct)
     {
+        var started = DateTimeOffset.UtcNow;
+        var compatibility = _routing.Compatibility;
         using var req = new HttpRequestMessage(HttpMethod.Get, source.Url + "/capacity");
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", source.ApiKey);
         using var res = await _http.SendAsync(req, ct);
         res.EnsureSuccessStatusCode();
-        using var json = JsonDocument.Parse(await res.Content.ReadAsByteArrayAsync(ct));
+        using var json = JsonDocument.Parse(await res.Content.ReadAsByteArrayAsync(ct),
+            new JsonDocumentOptions { AllowDuplicateProperties = false });
         if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("models", out var rows)
             || rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() > 256)
             throw new InvalidDataException("Не получен список моделей");
@@ -246,10 +294,16 @@ public sealed class GatewayDiscovery : BackgroundService
                 Count(row, "free_slots", 0, physical), waiting, Count(row, "free_phantom_slots", 0, waiting),
                 Count(row, "queued"), summaries.GetValueOrDefault(model)?.ToArray()));
         }
-        return models;
+        if (compatibility) return new(models, started, true, null);
+        if (!json.RootElement.TryGetProperty("slotRouting", out var protocol) ||
+            protocol.ValueKind != JsonValueKind.Number || !protocol.TryGetInt32(out int version) || version != 1)
+            return new(models, started, false, null,
+                "Адресная отправка недоступна. Обновите шлюз или включите режим совместимости.");
+        try { return new(models, started, false, GatewayDevices.Read(json.RootElement, models)); }
+        catch (InvalidDataException ex) { return new(models, started, false, null, ex.Message); }
     }
 
-    // Ignore unsupported slot metadata from older gateways. Routing depends only on the model rows.
+    // Подсказки для интерфейса не участвуют в проверке возможностей.
     private static Dictionary<string, List<GatewayProvider>> ServerSummaries(JsonElement capacity)
     {
         var result = new Dictionary<string, List<GatewayProvider>>(StringComparer.Ordinal);
@@ -289,33 +343,55 @@ public sealed class GatewayDiscovery : BackgroundService
         return result;
     }
 
-    private void Apply(Source source, List<GatewayModel> models)
+    private bool Apply(Source source, Poll poll)
     {
+        if (poll.Error is { } reason)
+        {
+            if (!_slots.TrySyncGateway([], null, poll.Started)) return false;
+            Status = new(source.Url, reason, [], poll.Started, Status.Received, true);
+            return true;
+        }
+
         // Ответ удалённого сервера не может перенаправить Bearer на произвольный URL.
         var root = source.Url[..^3];
-        _slots.SyncGateway(models.Select(m =>
+        var received = DateTimeOffset.UtcNow;
+        var capacity = poll.Devices is null ? null :
+            new GatewayCapacity(source.Url, poll.Started, received, RefreshInterval * 2, poll.Devices);
+        var routes = new List<(ServerEndpoint, int)>();
+        foreach (var m in poll.Models)
         {
+            var devices = poll.Devices?.Where(d => d.Models.ContainsKey(m.Model)).ToArray();
+            if (devices?.Length == 0) continue;
             string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(m.Model))
                 .TrimEnd('=').Replace('+', '-').Replace('/', '_');
-            return (new ServerEndpoint
+            routes.Add((new ServerEndpoint
             {
                 GatewayManaged = true,
+                ExactRouting = !poll.Compatibility,
                 GatewayHints = m.Servers ?? [],
                 Id = m.Id,
                 BaseUrl = $"{root}/p/{encoded}/v1",
                 Model = m.Model,
-                MaxParallel = m.Physical + m.QueueLimit,
+                MaxParallel = devices?.Length ?? m.Physical + m.QueueLimit,
+                Vision = devices?.Any(d => d.ImageTransport && d.Models[m.Model].Vision == true) == true,
                 ContextLimit = m.Context,
                 ApiKey = source.ApiKey
-            }, m.Free + m.QueueFree);
-        }).ToArray());
+            }, devices?.Count(d => d.Available) ?? m.Free + m.QueueFree));
+        }
+        if (!_slots.TrySyncGateway(routes, capacity, poll.Started)) return false;
         _failures = 0;
-        Status = new(source.Url, $"Обновлено в {DateTime.Now:HH:mm:ss} · каждые {RefreshInterval.TotalSeconds:F0} с", models);
+        var mode = poll.Compatibility ? "Режим совместимости" : "Адресная отправка v1";
+        var message = !poll.Compatibility && routes.Count == 0 && poll.Models.Count > 0
+            ? "Адресная отправка недоступна. Обновите коннекторы или включите режим совместимости."
+            : $"{mode} · обновлено в {received.LocalDateTime:HH:mm:ss} · каждые {RefreshInterval.TotalSeconds:F0} с";
+        Status = new(source.Url, message, poll.Models, poll.Started, received, false, poll.Devices?.Length);
+        return true;
     }
 
     public override void Dispose()
     {
         _routing.Changed -= OnRoutingChanged;
+        _slots.RefreshRequested -= RequestRefresh;
         _http.Dispose();
         base.Dispose();
     }

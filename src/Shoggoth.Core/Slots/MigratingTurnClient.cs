@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Shoggoth.Core.Llm;
+using Shoggoth.Core.Runtime;
 
 namespace Shoggoth.Core.Slots;
 
@@ -42,7 +43,11 @@ public sealed class MigratingTurnClient : ILlmClient
         _pinProvider = pinProvider;
         _slotPriority = slotPriority;
         _agentId = agentId;
+        initialLease.SetRetryBudget(Retries);
     }
+
+    internal TurnRetryBudget Retries { get; } = new();
+    internal RetryPolicySnapshot RetryPolicy { get => Retries.Policy; set => Retries.Policy = value; }
 
     /// <summary>
     /// Колбэк супервайзера после миграции: обновить подписи сообщений хода
@@ -102,7 +107,7 @@ public sealed class MigratingTurnClient : ILlmClient
         // выключен — не мигрируем.
         if (pin is null
             || (string.Equals(pin, _lease.Endpoint.Id, StringComparison.Ordinal)
-                && !_slots.IsEndpointDisabled(pin)))
+                && (!_slots.IsEndpointDisabled(pin) || _lease.Endpoint.ExactRouting && !_slots.HasFreshCapacity)))
         {
             return _lease;
         }
@@ -110,7 +115,7 @@ public sealed class MigratingTurnClient : ILlmClient
         ServerEndpoint desired;
         try
         {
-            desired = _slots.ResolveEndpoint(pin);
+            desired = _slots.PreviewPinnedOrFallback(pin, _lease);
         }
         catch (InvalidOperationException)
         {
@@ -127,7 +132,8 @@ public sealed class MigratingTurnClient : ILlmClient
         var old = _lease;
         try
         {
-            _lease = _slots.AcquireTurnLease(pin, _slotPriority, _agentId);
+            _lease = _slots.AcquireTurnLease(pin, _slotPriority, _agentId, old.Requirements);
+            _lease.SetRetryBudget(Retries);
         }
         catch (InvalidOperationException)
         {

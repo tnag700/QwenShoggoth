@@ -170,13 +170,25 @@ public sealed class BackgroundJobRunner
             for (var i = 0; i < job.Steps.Count; i++)
             {
                 var prompt = type.BuildPrompt(job, i, job.Steps[i], previous, options);
-                previous = await CompleteAsync(client, endpoint.Model, options.SystemPrompt, prompt, cancellationToken);
+                var step = i;
+                previous = await CompleteAsync(client, endpoint.Model, options.SystemPrompt, prompt,
+                    started => _queue.MarkDispatch(job.Id, step, started), cancellationToken);
                 Emit(DomainEventTypes.JobStepDone, job, $"шаг {i + 1}/{job.Steps.Count} на {endpoint.Id}");
             }
 
             await type.ApplyAsync(job, previous, endpoint.Id, cancellationToken);
             _queue.Complete(job.Id);
             Emit(DomainEventTypes.JobDone, job, null);
+        }
+        catch (Exception ex) when (ex is UnknownGenerationException || job.DispatchingStep is not null)
+        {
+            _queue.MarkUnknown(job.Id);
+            Emit(DomainEventTypes.JobFailed, job, job.LastError);
+        }
+        catch (SlotRejectedException ex)
+        {
+            _queue.Fail(job.Id, ex.Message, job.Attempts + 1);
+            Emit(DomainEventTypes.JobFailed, job, ex.Message);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -207,6 +219,7 @@ public sealed class BackgroundJobRunner
         string? model,
         string systemPrompt,
         string prompt,
+        Action<bool> markDispatch,
         CancellationToken cancellationToken)
     {
         var messages = new List<ChatMessage>();
@@ -220,6 +233,7 @@ public sealed class BackgroundJobRunner
         var request = new LlmRequest
         {
             Messages = messages,
+            MarkDispatch = markDispatch,
             Model = string.IsNullOrWhiteSpace(model) ? null : model,
             Temperature = 0.4,
             MaxTokens = 4096,

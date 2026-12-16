@@ -11,6 +11,7 @@ public enum BackgroundJobStatus
     Running,
     Done,
     Failed,
+    Unknown,
 }
 
 /// <summary>
@@ -47,6 +48,9 @@ public sealed class BackgroundJob
     public List<BackgroundJobStep> Steps { get; set; } = [];
 
     public BackgroundJobStatus Status { get; set; } = BackgroundJobStatus.Queued;
+
+    /// <summary>Индекс адресной генерации, отправка которой началась без известного результата.</summary>
+    public int? DispatchingStep { get; set; }
 
     /// <summary>Число попыток исполнения (кап — <see cref="BackgroundJobOptions.MaxAttempts"/>).</summary>
     public int Attempts { get; set; }

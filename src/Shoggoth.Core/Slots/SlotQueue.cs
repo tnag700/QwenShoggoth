@@ -17,12 +17,29 @@ public sealed partial class SlotManager
 
     public event Action? QueueChanged;
 
+    public int WaitingFor(string serverId)
+    {
+        lock (_gate)
+            return (_gates.GetValueOrDefault(serverId)?.WaitCount ?? 0)
+                + _pending.Count(wait => wait.Endpoint.Id == serverId);
+    }
+
     public SlotWait? QueueFor(string agentId)
     {
         lock (_gate)
         {
             foreach (var (stream, wait) in _gatewayWaits)
                 if (stream.AgentId == agentId) return wait;
+            var ordered = PriorityGate.ByPriority(_pending, w => w.Priority);
+            if (ordered.FirstOrDefault(w => w.Agent == agentId) is { } own)
+            {
+                if (!Ready) return null;
+                var compatible = _capacity!.Devices.Where(d =>
+                    own.Needs.Fits(d, own.Endpoint, own.Substitute)).ToArray();
+                var ahead = ordered.TakeWhile(w => w != own)
+                    .Count(w => compatible.Any(d => w.Needs.Fits(d, w.Endpoint, w.Substitute)));
+                return new(own.Endpoint.Id, false, ahead + 1);
+            }
             foreach (var (serverId, gate) in _gates)
                 if (gate.PositionOf(agentId) is int position) return new(serverId, false, position);
             return null;

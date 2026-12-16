@@ -17,6 +17,24 @@ public sealed class PriorityGate
 
     public PriorityGate(int capacity) => _capacity = Math.Max(1, capacity);
 
+    internal Action? OnRelease { get; set; }
+
+    // Диспетчер получает аренду одновременно с физическим устройством.
+    // Нельзя обойти очередь или ждать под блокировкой диспетчера.
+    internal bool TryAcquire()
+    {
+        lock (_sync)
+        {
+            if (_active >= _capacity || _waiters.Count != 0) return false;
+            _active++;
+            return true;
+        }
+    }
+
+    // Устойчивая сортировка сохраняет порядок регистрации при равных приоритетах.
+    internal static IEnumerable<T> ByPriority<T>(IEnumerable<T> queue, Func<T, int> priority) =>
+        queue.OrderByDescending(priority);
+
     /// <summary>
     /// Максимум одновременных аренд (меняется на горячую). Рост ёмкости
     /// немедленно будит ожидающих — иначе агенты висят в очереди, пока
@@ -142,6 +160,7 @@ public sealed class PriorityGate
             _active--;
             CompleteNext();
         }
+        OnRelease?.Invoke();
     }
 
     /// <summary>

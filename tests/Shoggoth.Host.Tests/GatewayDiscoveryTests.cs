@@ -15,7 +15,12 @@ public sealed class GatewayDiscoveryTests : IDisposable
     private RoutingConfig? _routing;
     private RoutingConfig Routing =>
         _routing ??= new(_slots, Path.Combine(_dir, "routing.json"), Path.Combine(_dir, "gateway.json"));
-    private GatewayDiscovery Create() => new(_slots, Routing, Path.Combine(_dir, "gateway.json"), _stub);
+    // Этот стенд имитирует старый шлюз без slotRouting.
+    private GatewayDiscovery Create()
+    {
+        Routing.SetCompatibility(true);
+        return new(_slots, Routing, Path.Combine(_dir, "gateway.json"), _stub);
+    }
     public void Dispose() => Directory.Delete(_dir, true);
 
     private sealed class Stub : HttpMessageHandler

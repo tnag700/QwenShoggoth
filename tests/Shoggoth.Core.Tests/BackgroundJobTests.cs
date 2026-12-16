@@ -4,6 +4,7 @@ using Shoggoth.Core.Llm;
 using Shoggoth.Core.Slots;
 using Shoggoth.Core.Testing;
 using Shoggoth.Infrastructure.Storage;
+using Shoggoth.Infrastructure.Llm;
 using Xunit;
 
 namespace Shoggoth.Core.Tests;
@@ -83,6 +84,33 @@ public class BackgroundJobTests : IDisposable
     }
 
     [Fact]
+    public void InFlightExactStepRequiresManualDecisionOnReload()
+    {
+        var store = new JsonBackgroundJobStore(Store());
+        var queue = new BackgroundJobQueue(store);
+        var job = queue.Enqueue("test", "{}");
+        queue.TryDequeue();
+        queue.MarkDispatch(job.Id, 0, true);
+        var recovered = new BackgroundJobQueue(store);
+        Assert.Null(recovered.TryDequeue());
+        Assert.Equal(BackgroundJobStatus.Unknown, recovered.Get(job.Id)!.Status);
+        Assert.Contains("вручную", recovered.Get(job.Id)!.LastError);
+        Assert.Null(new BackgroundJobQueue(store).TryDequeue());
+    }
+
+    [Fact]
+    public void ConfirmedRejectionClearsMarkerBeforeReload()
+    {
+        var store = new JsonBackgroundJobStore(Store());
+        var queue = new BackgroundJobQueue(store);
+        var job = queue.Enqueue("test", "{}");
+        queue.TryDequeue();
+        queue.MarkDispatch(job.Id, 0, true);
+        queue.MarkDispatch(job.Id, 0, false);
+        Assert.Equal(job.Id, new BackgroundJobQueue(store).TryDequeue()!.Id);
+    }
+
+    [Fact]
     public void Queue_CounterRestored_NoIdCollisionAfterReload()
     {
         var store = new JsonBackgroundJobStore(Store());
@@ -110,6 +138,66 @@ public class BackgroundJobTests : IDisposable
     }
 
     // ── Раннер ─────────────────────────────────────────────────────────────
+
+    private sealed class InterruptAfterPost(Action onPost, bool rejected = false) : HttpMessageHandler
+    {
+        public int Posts { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Posts++;
+            onPost();
+            if (rejected)
+            {
+                var response = new HttpResponseMessage(System.Net.HttpStatusCode.Conflict)
+                {
+                    Content = new StringContent("""{"accepted":false,"error":{"message":"slot_busy"}}""")
+                };
+                response.Headers.RetryAfter = new(TimeSpan.FromSeconds(60));
+                return Task.FromResult(response);
+            }
+            throw new HttpRequestException("lost");
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AddressedBackgroundStepPersistsBeforePostAndDoesNotRunTwice(bool rejected)
+    {
+        var store = new JsonBackgroundJobStore(Store());
+        var queue = new BackgroundJobQueue(store);
+        var type = new RecordingJobType();
+        var job = queue.Enqueue("test", "{}", [new BackgroundJobStep()]);
+        int? persisted = null;
+        var handler = new InterruptAfterPost(() => persisted = store.Load().Single().DispatchingStep, rejected);
+        var slots = new SlotManager([], e => new RetryingLlmClient(
+            new OpenAiLlmClient(e.BaseUrl, handler, gateway: true)));
+        var endpoint = new ServerEndpoint { Id = "x", BaseUrl = "https://gateway.invalid/p/eA/v1",
+            Model = "x", GatewayManaged = true, ExactRouting = true, MaxParallel = 1 };
+        var device = new GatewayDevice("abcd12345678", new string('e', 32), true, false,
+            new Dictionary<string, DeviceModel> { ["x"] = new(16384) });
+        if (rejected)
+        {
+            slots.SlotWaitTimeout = TimeSpan.FromMilliseconds(200);
+            slots.RefreshRequested += () => slots.SyncGateway([(endpoint, 1)],
+                new GatewayCapacity("https://gateway.invalid/v1", DateTimeOffset.UtcNow.AddMilliseconds(1),
+                    DateTimeOffset.UtcNow, TimeSpan.FromMinutes(1), [device]));
+        }
+        slots.SyncGateway([(endpoint, 1)], new GatewayCapacity("https://gateway.invalid/v1", DateTimeOffset.UtcNow,
+            DateTimeOffset.UtcNow, TimeSpan.FromMinutes(1), [device]));
+        var types = new BackgroundJobTypeRegistry();
+        types.Register(type);
+        var runner = new BackgroundJobRunner(queue, types,
+            new BackgroundJobOptions { Concurrency = 1, RetryCooldownSeconds = 0, MaxAttempts = 3 },
+            slots, new FileEventLog(Store()));
+        await RunUntilTerminalAsync(runner, job.Id, CancellationToken.None);
+        Assert.Equal(0, persisted);
+        Assert.Equal(1, handler.Posts);
+        Assert.Equal(rejected ? BackgroundJobStatus.Failed : BackgroundJobStatus.Unknown, job.Status);
+        if (rejected) Assert.Null(job.DispatchingStep);
+        Assert.Null(type.AppliedOutput);
+        Assert.Null(new BackgroundJobQueue(store).TryDequeue());
+    }
 
     [Fact]
     public async Task Runner_SingleStep_CompletesAndApplies()
@@ -337,7 +425,7 @@ public class BackgroundJobTests : IDisposable
             while (DateTime.UtcNow < deadline)
             {
                 var job = runner.Queue.Get(jobId);
-                if (job is { Status: BackgroundJobStatus.Done or BackgroundJobStatus.Failed })
+                if (job is { Status: BackgroundJobStatus.Done or BackgroundJobStatus.Failed or BackgroundJobStatus.Unknown })
                 {
                     return;
                 }

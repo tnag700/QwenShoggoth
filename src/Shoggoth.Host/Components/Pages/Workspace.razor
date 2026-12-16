@@ -2321,7 +2321,7 @@
     /// </summary>
     private string RailSlotSummary()
     {
-        var endpoints = Slots.RoutedEndpoints.ToList();
+        var endpoints = Slots.MonitoredEndpoints;
         if (endpoints.Count == 0)
         {
             return "нет серверов";
@@ -2329,14 +2329,19 @@
 
         var active = 0;
         var capacity = 0;
+        var leases = 0;
         var waiting = 0;
         var down = 0;
         foreach (var endpoint in endpoints)
         {
             var gate = Slots.GetGate(endpoint.Id);
-            active += gate?.Active ?? 0;
-            capacity += gate?.Capacity ?? endpoint.MaxParallel;
-            waiting += gate?.WaitCount ?? 0;
+            if (endpoint.ExactRouting) leases += gate?.Active ?? 0;
+            else
+            {
+                active += gate?.Active ?? 0;
+                capacity += gate?.Capacity ?? endpoint.MaxParallel;
+            }
+            waiting += Slots.WaitingFor(endpoint.Id);
             if (Slots.GetState(endpoint.Id) != EndpointState.Up)
             {
                 down++;
@@ -2344,6 +2349,11 @@
         }
 
         var text = $"{active}/{capacity}";
+        if (endpoints.Any(e => e.ExactRouting))
+        {
+            var free = Slots.GatewayAvailability() is { } devices ? $"{devices.Free}/{devices.Total}" : "—";
+            text = (capacity > 0 ? $"{text} · " : "") + $"своб. {free} · аренд {leases}";
+        }
         if (waiting > 0)
         {
             text += $" +{waiting}";

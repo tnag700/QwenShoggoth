@@ -72,6 +72,22 @@ public sealed class BackgroundJobQueue
     }
 
     /// <summary>Джоба успешно завершена → done.</summary>
+    public void MarkDispatch(string jobId, int step, bool started) => Mutate(jobId, job =>
+    {
+        job.DispatchingStep = started ? step : null;
+        job.UpdatedAt = DateTimeOffset.UtcNow;
+    });
+
+    public void MarkUnknown(string jobId) => Mutate(jobId, Unknown);
+
+    private static void Unknown(BackgroundJob job)
+    {
+        job.Status = BackgroundJobStatus.Unknown;
+        job.LastError = $"Исход отправки шага {job.DispatchingStep + 1} неизвестен. Проверьте результат вручную.";
+        job.CooldownUntil = null;
+        job.UpdatedAt = DateTimeOffset.UtcNow;
+    }
+
     public void Complete(string jobId) => Mutate(jobId, job =>
     {
         job.Status = BackgroundJobStatus.Done;
@@ -162,10 +178,10 @@ public sealed class BackgroundJobQueue
                     _counter = number;
                 }
 
-                // Упавший процесс оставил running — исполнять его некому, в queued.
                 if (job.Status == BackgroundJobStatus.Running)
                 {
-                    job.Status = BackgroundJobStatus.Queued;
+                    if (job.DispatchingStep is not null) Unknown(job);
+                    else job.Status = BackgroundJobStatus.Queued;
                     job.UpdatedAt = DateTimeOffset.UtcNow;
                     _store.Save(job);
                 }

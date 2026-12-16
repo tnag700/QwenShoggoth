@@ -109,7 +109,7 @@
             checks.Add(CheckEventLog());
             checks.Add(CheckKanban());
             checks.Add(await CheckGitAsync());
-            foreach (var endpoint in Slots.RoutedEndpoints)
+            foreach (var endpoint in Slots.MonitoredEndpoints)
             {
                 checks.Add(await CheckEndpointAsync(endpoint));
             }
@@ -181,8 +181,16 @@
         }
     }
 
-    private static async Task<CheckResult> CheckEndpointAsync(ServerEndpoint endpoint)
+    private async Task<CheckResult> CheckEndpointAsync(ServerEndpoint endpoint)
     {
+        if (endpoint.ExactRouting)
+        {
+            var name = $"Шлюз · {endpoint.Model} · /capacity";
+            return Slots.GatewayAvailability(endpoint.Model) is { } devices
+                ? new CheckResult(name, true,
+                    $"Свободно исполнителей {devices.Free} из {devices.Total}. Проверка без генерации.")
+                : new CheckResult(name, false, "Нет свежего снимка. Доступность исполнителей неизвестна.");
+        }
         var ping = await LlmPing.PingAsync(
             endpoint.BaseUrl, endpoint.Model, endpoint.ApiKey);
         return ping.Success
