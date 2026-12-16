@@ -156,6 +156,8 @@ public sealed class TaskHistoryService
         DomainEventTypes.TaskStatusChanged => StatusChangeSummary(payloadJson),
         DomainEventTypes.TaskAssigned => AssignSummary(payloadJson),
         DomainEventTypes.TaskUpdated => "Карточка обновлена",
+        DomainEventTypes.TaskDecisionLinked => "Решение привязано",
+        DomainEventTypes.TaskDecisionRevoked => "Решение отозвано",
         DomainEventTypes.TaskDeleted => "Карточка удалена",
         DomainEventTypes.TaskDescriptionVersioned => "Описание: новая версия",
         DomainEventTypes.TaskDescriptionVersionHidden => "Описание: версия скрыта",

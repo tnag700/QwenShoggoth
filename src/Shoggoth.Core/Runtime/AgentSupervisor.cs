@@ -611,10 +611,13 @@ public sealed class AgentSupervisor
     }
 
     /// <summary>Создаёт агента и назначает задачу только после подготовки каталога.</summary>
+    /// <param name="notify">По умолчанию (API) отправляем карточку только при наличии
+    /// действующих решений. Явное false отключает уведомление о назначении.</param>
     public async Task<AgentId> SpawnAndAssignAsync(
         string profileId, string name, bool persistent, string? taskId, string actor,
-        int slotPriority = 0, AgentId? spawnedBy = null, bool notify = false,
-        string? taskNote = null, CancellationToken cancellationToken = default, string? gatewayModel = null)
+        int slotPriority = 0, AgentId? spawnedBy = null, bool? notify = null,
+        string? taskNote = null, CancellationToken cancellationToken = default, string? gatewayModel = null,
+        string? firstMessage = null)
     {
         if (!string.IsNullOrWhiteSpace(taskId) && _kanban.Find(taskId) is null)
             throw new InvalidOperationException($"Задача {taskId} не найдена на доске");
@@ -631,12 +634,20 @@ public sealed class AgentSupervisor
                 throw new InvalidOperationException("В профиле уже закреплён другой сервер.");
         }
         var id = Spawn(profileId, name, persistent, slotPriority: slotPriority, spawnedBy: spawnedBy, serverId: serverId);
-        if (string.IsNullOrWhiteSpace(taskId)) return id;
-
         try
         {
-            await AssignTask(id, taskId, actor, notify, taskNote, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(taskId))
+                await AssignTaskCore(id, taskId, actor, notify, taskNote, cancellationToken, firstMessage);
+            else if (!string.IsNullOrWhiteSpace(firstMessage))
+                Send(id, firstMessage, from: actor);
             return id;
+        }
+        catch (Exception ex) when (taskId is not null && _kanban.Find(taskId)?.Assignee == id)
+        {
+            // Доска уже записана. Оставляем доступ к исполнителю даже при отказе inbox.
+            throw new InvalidOperationException(
+                $"Задача {taskId} уже назначена агенту {id.Value}. Проверьте его чат и входящие. " +
+                "Если задания нет, отправьте его этому агенту вручную.", ex);
         }
         catch
         {
@@ -2418,20 +2429,28 @@ public sealed class AgentSupervisor
     /// git-воркспейс) + уведомление (со wake).
     /// </summary>
     /// <param name="notify">
-    /// Отправлять ли уведомление «Назначена задача…». false — когда задание агент
-    /// уже получил отдельным сообщением (например, first_message при спавне):
-    /// иначе он получает две копии одного и того же.
+    /// Отправлять ли уведомление «Назначена задача…».
     /// </param>
+    /// <param name="firstMessage">Заменяет текст карточки, сохраняя блок решений человека.</param>
     /// <param name="taskNote">Уточнение в конце уведомления о назначении.</param>
-    public async Task AssignTask(
+    public Task AssignTask(
         AgentId id,
         string taskId,
         string actor = Actors.Human,
         bool notify = true,
         string? taskNote = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? firstMessage = null) =>
+        AssignTaskCore(id, taskId, actor, notify, taskNote, cancellationToken, firstMessage);
+
+    private async Task AssignTaskCore(
+        AgentId id, string taskId, string actor, bool? notify, string? taskNote,
+        CancellationToken cancellationToken, string? firstMessage)
     {
         var session = GetSession(id);
+        string[] decisions;
+        var assigned = false;
+        var wake = false;
         var card = _kanban.Find(taskId)
             ?? throw new InvalidOperationException($"Задача {taskId} не найдена");
 
@@ -2474,31 +2493,38 @@ public sealed class AgentSupervisor
             lock (session)
             {
                 if (session.Killed) throw new InvalidOperationException("Агент уже остановлен");
-                card = _kanban.Assign(taskId, id, actor)
+                card = _kanban.Assign(taskId, id, actor, out decisions)
                     ?? throw new InvalidOperationException($"Задача {taskId} удалена во время назначения");
+                assigned = true;
                 session.WorkDir = workDir;
                 session.UsesTaskWorktree = repo is not null;
                 session.CheckRestoredWorktree = false;
                 session.Agent.CurrentTaskId = taskId;
                 _store?.SaveState(ToRecord(session));
             }
+
+            // Сохраняем задание до EndTurn. Другой AssignTask, в том числе из
+            // SessionsChanged, не сможет обогнать это сообщение. Не держим
+            // lock(session) при захвате InboxGate.
+            if ((notify ?? decisions.Length > 0) || !string.IsNullOrWhiteSpace(firstMessage))
+            {
+                var message = string.IsNullOrWhiteSpace(firstMessage) ? BuildAssignmentMessage(taskId, card) : firstMessage;
+                if (decisions.Length > 0)
+                    message += $"\n\nРешения человека для {taskId}:\n- {string.Join("\n- ", decisions)}";
+                if (!string.IsNullOrWhiteSpace(taskNote))
+                    message += $"\n\nУточнение к заданию:\n{taskNote}";
+
+                var entry = _inbox.EnqueueMessage(id, message, actor);
+                SafeEvents.AppendAfterCommit(_events, entry, $"задача {taskId}, исполнитель {id.Value}");
+                wake = true;
+            }
         }
         finally
         {
             session.EndTurn();
+            if (assigned) SafeEvents.Invoke(SessionsChanged, OnEventError);
         }
-        SafeEvents.Invoke(SessionsChanged, OnEventError);
-
-        if (notify)
-        {
-            var message = BuildAssignmentMessage(taskId, card);
-            if (!string.IsNullOrWhiteSpace(taskNote))
-            {
-                message += $"\n\nУточнение к заданию:\n{taskNote}";
-            }
-
-            Send(id, message, from: actor);
-        }
+        if (wake) Wake(id);
     }
 
     /// <summary>

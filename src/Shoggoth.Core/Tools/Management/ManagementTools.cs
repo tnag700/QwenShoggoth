@@ -343,19 +343,12 @@ public sealed class SpawnAgentTool : ITool
         {
             id = await _supervisor.SpawnAndAssignAsync(
                 profileId, name, persistent, taskId, context.Actor, slotPriority, context.AgentId,
-                notify: string.IsNullOrWhiteSpace(firstMessage), taskNote: taskNote,
-                cancellationToken: cancellationToken, gatewayModel: gatewayModel);
+                notify: true, taskNote: taskNote, cancellationToken: cancellationToken,
+                gatewayModel: gatewayModel, firstMessage: firstMessage);
         }
         catch (InvalidOperationException ex)
         {
             return $"Error: {ex.Message}";
-        }
-
-        if (!string.IsNullOrWhiteSpace(firstMessage))
-        {
-            // Первое сообщение = задание. Агент просыпается на нём и начинает
-            // работать сразу, не угадывая, что от него хотят.
-            _supervisor.Send(id, firstMessage, from: context.Actor);
         }
 
         return $"Агент '{name}' заспавнен: id={id.Value}" +

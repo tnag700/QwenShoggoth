@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Shoggoth.Core.Board;
 using Shoggoth.Core.Storage;
 
@@ -19,7 +20,7 @@ public sealed class JsonTaskBoard : ITaskBoard
 
     private readonly JsonFileStore _store;
     private readonly object _gate = new();
-    private List<TaskCard>? _snapshot;
+    private BoardFile? _snapshot;
 
     public JsonTaskBoard(JsonFileStore store) => _store = store;
 
@@ -31,7 +32,7 @@ public sealed class JsonTaskBoard : ITaskBoard
             // (KanbanService.Find/List, сериализация API), а конкурентный
             // Save/Delete мутирует тот же List под _gate — без копии перечисление
             // падало бы «Collection was modified». Доска мала, копия дешёвая.
-            return Snapshot.ToList();
+            return Snapshot.Tasks.ToList();
         }
     }
 
@@ -39,9 +40,7 @@ public sealed class JsonTaskBoard : ITaskBoard
     {
         lock (_gate)
         {
-            // При отказе записи в памяти должна остаться последняя сохранённая
-            // ревизия. В частности, можно повторить переход Review → Done.
-            var tasks = Snapshot.ToList();
+            var tasks = Snapshot.Tasks.ToList();
             var index = tasks.FindIndex(t => t.Id == card.Id);
             if (index >= 0)
             {
@@ -52,8 +51,7 @@ public sealed class JsonTaskBoard : ITaskBoard
                 tasks.Add(card);
             }
 
-            _store.Write(FileName, new BoardFile { Tasks = tasks });
-            _snapshot = tasks;
+            Publish(Snapshot with { Tasks = tasks });
         }
     }
 
@@ -61,32 +59,45 @@ public sealed class JsonTaskBoard : ITaskBoard
     {
         lock (_gate)
         {
-            var tasks = Snapshot;
+            var tasks = Snapshot.Tasks.ToList();
             if (tasks.RemoveAll(task => task.Id == taskId) > 0)
             {
-                _store.Write(FileName, new BoardFile { Tasks = tasks });
+                Publish(Snapshot with { Tasks = tasks });
             }
         }
     }
 
-    /// <summary>Снимок (под _gate): ленивое чтение файла при первом обращении.</summary>
-    private List<TaskCard> Snapshot
+    public ImmutableArray<ProjectDecision> Decisions
     {
-        get
+        get { lock (_gate) return Snapshot.Decisions; }
+    }
+
+    public void SaveDecisions(ImmutableArray<ProjectDecision> decisions, IReadOnlyList<TaskCard> changes)
+    {
+        lock (_gate)
         {
-            _snapshot ??= _store.Read<BoardFile>(FileName)?.Tasks ?? [];
-            return _snapshot;
+            if (_store.IsClosed) throw new InvalidOperationException("Проект закрыт.");
+            var changed = changes.ToDictionary(c => c.Id);
+            var tasks = Snapshot.Tasks.ConvertAll(c => changed.GetValueOrDefault(c.Id, c));
+            Publish(Snapshot with { Version = 2, Tasks = tasks, Decisions = decisions });
         }
     }
 
-    private sealed class BoardFile
+    // Публикуем в памяти только после успешной атомарной записи всего снимка.
+    private void Publish(BoardFile next)
     {
-        /// <summary>
-        /// Версия формата tasks.json (миграции при эволюции схемы).
-        /// Текущий формат — 1; файлы без поля считаются первыми.
-        /// </summary>
-        public int Version { get; set; } = 1;
+        _store.Write(FileName, next, requireAtomicReplace: next.Version >= 2);
+        _snapshot = next;
+    }
 
-        public List<TaskCard> Tasks { get; set; } = [];
+    private BoardFile Snapshot => _snapshot ??= _store.Read<BoardFile>(FileName) ?? new();
+
+    private sealed record BoardFile
+    {
+        // Файлы v1 (в том числе без Version) получают пустой каталог до первой записи решений.
+        public int Version { get; init; } = 1;
+        // В v1 явное Tasks:null также означало пустую доску.
+        public List<TaskCard> Tasks { get; init => field = value ?? []; } = [];
+        public ImmutableArray<ProjectDecision> Decisions { get; init; } = [];
     }
 }

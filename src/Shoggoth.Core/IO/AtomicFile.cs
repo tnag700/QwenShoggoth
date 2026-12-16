@@ -24,6 +24,10 @@ public static class AtomicFile
     /// всё в UTF-8 без BOM. null — дефолт File.WriteAllText (UTF-8 без BOM).
     /// </summary>
     public static void WriteAllText(string path, string contents, Encoding? encoding)
+        => WriteAllText(path, contents, encoding, requireAtomicReplace: false);
+
+    /// <summary>Строгий режим при блокировке Replace оставляет прежний файл и сообщает об ошибке.</summary>
+    public static void WriteAllText(string path, string contents, Encoding? encoding, bool requireAtomicReplace)
     {
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory))
@@ -50,7 +54,7 @@ public static class AtomicFile
                 {
                     if (File.Exists(path))
                     {
-                        if (attempt < delays.Length)
+                        if (requireAtomicReplace || attempt < delays.Length)
                         {
                             File.Replace(temp, path, destinationBackupFileName: null);
                             return;

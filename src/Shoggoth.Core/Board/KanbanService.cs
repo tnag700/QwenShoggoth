@@ -57,9 +57,14 @@ public sealed partial class KanbanService
 
     private TaskCard? FindForWrite(string id, MergeReservation? owner = null)
     {
+        EnsureWritable(id, owner);
+        return Find(id);
+    }
+
+    private void EnsureWritable(string id, MergeReservation? owner = null)
+    {
         if (_merging.GetValueOrDefault(id) != owner)
             throw new InvalidOperationException($"Задача {id} сейчас сливается в base. Повторите после завершения.");
-        return Find(id);
     }
 
     /// <summary>Доска изменилась (создание/перемещение/назначение) — для live-UI.</summary>
@@ -276,8 +281,13 @@ public sealed partial class KanbanService
         return reason.Length <= MaxReasonLength ? reason : reason[..MaxReasonLength] + "…";
     }
 
-    public TaskCard? Assign(string taskId, AgentId? agentId, string actor)
+    public TaskCard? Assign(string taskId, AgentId? agentId, string actor) =>
+        Assign(taskId, agentId, actor, out _);
+
+    // Решения фиксируем вместе с назначением, до уведомления подписчиков.
+    internal TaskCard? Assign(string taskId, AgentId? agentId, string actor, out string[] decisions)
     {
+        decisions = [];
         TaskCard? card;
         lock (_gate)
         {
@@ -287,17 +297,18 @@ public sealed partial class KanbanService
                 return null;
             }
 
+            decisions = ActiveDecisions(found).Select(d => d.Text).ToArray();
             found.Assignee = agentId;
             found.Revision++;
             found.UpdatedAt = DateTimeOffset.UtcNow;
             _board.Save(found);
-            _events.Append(new DomainEvent
+            SafeEvents.AppendAfterCommit(_events, new DomainEvent
             {
                 Type = DomainEventTypes.TaskAssigned,
                 PayloadJson = JsonSerializer.Serialize(
                     new { task = taskId, assignee = agentId?.Value }, DomainJson.Options),
                 Actor = actor,
-            });
+            }, $"задача {taskId}, исполнитель {agentId?.Value ?? "снят"}");
             card = found;
         }
 

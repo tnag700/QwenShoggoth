@@ -99,6 +99,8 @@ else
         <p class="description">@card.AcceptanceCriteria</p>
     }
 
+    <ProjectDecisionPanel @key="(Proj, card.Id, nameof(ProjectDecisionPanel))" Project="Proj" Card="card" />
+
     <h2>Действия</h2>
     <div class="toolbar">
         <select @bind="statusChoice" @bind:event="onchange">

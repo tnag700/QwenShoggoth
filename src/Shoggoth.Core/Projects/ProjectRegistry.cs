@@ -1,4 +1,5 @@
 using Shoggoth.Core.Agents;
+using Shoggoth.Core.Board;
 
 namespace Shoggoth.Core.Projects;
 
@@ -40,6 +41,25 @@ public sealed class ProjectRegistry
     public ProjectContainer? Active
     {
         get { lock (_gate) return _active; }
+    }
+
+    /// <summary>Смена активного проекта и запись из открытой карточки не могут пересечься.</summary>
+    public void ChangeDecision(DecisionForm form, DecisionEdit edit) =>
+        ChangeDecision(form, edit, out _);
+
+    public void ChangeDecision(DecisionForm form, DecisionEdit edit, out string? journalWarning)
+    {
+        lock (_gate)
+        {
+            if (_active is null || _active.IsDeleted)
+                throw new InvalidOperationException("Проект закрыт.");
+            var change = _active.Kanban.ChangeDecision(form, edit);
+            journalWarning = change.JournalWarning;
+            if (!change.Changed) return;
+        }
+        // Обработчики интерфейса вызываем вне обеих блокировок.
+        form.Owner.NotifyDecisionChanged();
+        if (journalWarning is not null) System.Diagnostics.Trace.TraceWarning(journalWarning);
     }
 
     public IReadOnlyList<ProjectContainer> Containers

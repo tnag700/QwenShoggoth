@@ -13,6 +13,18 @@ namespace Shoggoth.Core.Events;
 /// </summary>
 public static class SafeEvents
 {
+    // Задача или сообщение уже записаны. Отказ аудита не отменяет доставку.
+    internal static void AppendAfterCommit(IEventLog events, DomainEvent entry, string context)
+    {
+        try { events.Append(entry); }
+        catch (Exception ex)
+        {
+            var warning = $"Не удалось записать событие {entry.Type} ({context}): {ex.Message}";
+            System.Diagnostics.Trace.TraceWarning(warning);
+            ReportSubscriberError(events, new InvalidOperationException(warning, ex));
+        }
+    }
+
     /// <summary>
     /// Стандартный репортёр исключения подписчика (D-8): пишет в журнал событий
     /// (SystemEventError) и не бросает повторно — сбой репортёра гасится.

@@ -100,6 +100,7 @@ public sealed class ProjectContainer
     public Action? OnPaused { get; set; }
 
     private volatile bool _deleted;
+    internal bool IsDeleted => _deleted;
 
     /// <summary>
     /// Проект удаляется (<see cref="ProjectRegistry.DeleteAsync"/>): Resume

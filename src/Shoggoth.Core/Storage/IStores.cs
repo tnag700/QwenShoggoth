@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Shoggoth.Core.Board;
 using Shoggoth.Core.Events;
 
@@ -14,6 +15,11 @@ public interface ITaskBoard
     void Save(TaskCard card);
 
     void Delete(string taskId);
+
+    ImmutableArray<ProjectDecision> Decisions { get; }
+
+    /// <summary>Атомарная замена каталога и всех затронутых карточек.</summary>
+    void SaveDecisions(ImmutableArray<ProjectDecision> decisions, IReadOnlyList<TaskCard> changes);
 }
 
 /// <summary>Журнал событий: append-only JSONL (DESIGN.md §6.2, §8.2).</summary>

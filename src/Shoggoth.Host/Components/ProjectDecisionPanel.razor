@@ -1,0 +1,113 @@
+@inject ProjectRegistry Projects
+
+<h2>Решения проекта</h2>
+<section class="panel">
+    @if (form is { } current)
+    {
+        var linked = current.Decisions.Where(d => current.Linked.Contains(d.Id)).ToList();
+        var available = current.Decisions.Where(d => d.RevokedAt is null && !current.Linked.Contains(d.Id)).ToList();
+        <p class="muted">
+            При назначении исполнитель получит действующие решения этой задачи.
+            Привязано @linked.Count(d => d.RevokedAt is null) из @ProjectDecision.MaxActivePerCard.
+        </p>
+        @foreach (var decision in linked.Where(d => d.RevokedAt is null))
+        {
+            <div @key="decision.Id">
+                <p class="description" style="white-space:pre-wrap;overflow-wrap:anywhere">@decision.Text</p>
+                <button class="btn btn-danger" @onclick="() => Apply(current, new DecisionEdit.Revoke(decision.Id))">
+                    Отозвать в проекте
+                </button>
+            </div>
+        }
+        @if (available.Count > 0)
+        {
+            <details>
+                <summary>Другие решения проекта · @available.Count</summary>
+                @foreach (var decision in available)
+                {
+                    <div @key="decision.Id">
+                        <p class="description" style="white-space:pre-wrap;overflow-wrap:anywhere">@decision.Text</p>
+                        <button class="btn" @onclick="() => Apply(current, new DecisionEdit.Link(decision.Id))">Привязать</button>
+                    </div>
+                }
+            </details>
+        }
+        @if (linked.Any(d => d.RevokedAt is not null))
+        {
+            <details>
+                <summary>Отозванные решения задачи</summary>
+                @foreach (var decision in linked.Where(d => d.RevokedAt is not null))
+                {
+                    <p class="muted">Отозвано @decision.RevokedAt?.ToLocalTime().ToString("g")</p>
+                    <p class="description" style="white-space:pre-wrap;overflow-wrap:anywhere">@decision.Text</p>
+                }
+            </details>
+        }
+        <label class="field">Новое решение
+            <textarea rows="2" @bind="draft" @bind:event="oninput"></textarea>
+        </label>
+        <p class="muted">Если текст уже есть, к задаче привяжется действующее решение. Отзыв действует во всём проекте.</p>
+        <div class="toolbar">
+            <button class="btn btn-primary" @onclick="() => Apply(current, new DecisionEdit.Save(draft))">Сохранить и привязать</button>
+            <span class="muted">@draft.Length / @ProjectDecision.MaxLength символов</span>
+            <button class="btn" @onclick="Refresh">Обновить решения</button>
+        </div>
+    }
+    @if (message is not null)
+    {
+        <p role="status">@message</p>
+    }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public ProjectContainer Project { get; set; } = default!;
+    [Parameter, EditorRequired] public TaskCard Card { get; set; } = default!;
+
+    private DecisionForm? form;
+    private string draft = "";
+    private string? message;
+
+    protected override void OnParametersSet()
+    {
+        // Пока человек вводит текст, не подменяем исходную ревизию живым обновлением.
+        if (form is null || (draft.Length == 0 &&
+            (form.Revision != Card.Revision || form.Decisions != Project.Board.Decisions)))
+            LoadForm();
+    }
+
+    private void Refresh()
+    {
+        message = null;
+        LoadForm();
+    }
+
+    private void LoadForm()
+    {
+        try { form = Project.Kanban.DecisionsFor(Card.Id); }
+        catch (InvalidOperationException ex) { form = null; message = ex.Message; }
+    }
+
+    private void Apply(DecisionForm current, DecisionEdit edit)
+    {
+        if (!ReferenceEquals(current, form) || current.TaskId != Card.Id)
+        {
+            message = "Форма устарела. Обновите решения.";
+            return;
+        }
+        try
+        {
+            Projects.ChangeDecision(current, edit, out var journalWarning);
+            if (edit is DecisionEdit.Save) draft = "";
+            message = edit is DecisionEdit.Revoke
+                ? "Решение отозвано во всём проекте. Прежние сообщения сохранены."
+                : "Решение привязано к задаче.";
+            if (journalWarning is not null) message += " " + journalWarning;
+            LoadForm();
+        }
+        catch (InvalidOperationException ex) { message = ex.Message; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            message = "Ошибка записи. Обновите решения и проверьте состояние задачи.";
+        }
+    }
+}

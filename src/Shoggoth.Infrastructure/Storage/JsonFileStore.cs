@@ -130,13 +130,17 @@ public sealed class JsonFileStore
     }
 
     public void Write<T>(string relativePath, T value) where T : class
+        => Write(relativePath, value, requireAtomicReplace: false);
+
+    internal void Write<T>(string relativePath, T value, bool requireAtomicReplace) where T : class
     {
         if (_closed)
         {
             return; // хранилище закрыто (проект удалён) — запись no-op
         }
 
-        AtomicFile.WriteAllText(Resolve(relativePath), JsonSerializer.Serialize(value, Options));
+        AtomicFile.WriteAllText(Resolve(relativePath), JsonSerializer.Serialize(value, Options),
+            encoding: null, requireAtomicReplace: requireAtomicReplace);
     }
 
     public string? ReadText(string relativePath)

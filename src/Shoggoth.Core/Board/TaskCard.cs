@@ -37,7 +37,10 @@ public sealed class TaskCard
     /// <summary>Версия карточки. Даже возврат к прежнему тексту — новая редакция.</summary>
     public long Revision { get; set; }
 
-    // Все поля карточки — значения либо неизменяемые строки. Отделяем
+    // У отозванных решений сохраняем привязки для истории.
+    public System.Collections.Immutable.ImmutableArray<Guid> DecisionIds { get; set; } = [];
+
+    // Все поля карточки — значения либо неизменяемые объекты. Отделяем
     // прочитанную версию от изменяемого кэша доски перед асинхронной работой.
     internal TaskCard Snapshot() => (TaskCard)MemberwiseClone();
 

@@ -77,6 +77,17 @@ public sealed class AgentInbox
         bool wake = true,
         IReadOnlyList<ChatAttachment>? attachments = null)
     {
+        var entry = EnqueueMessage(id, text, from, attachments);
+        _raiseSessionsChanged();
+        _events.Append(entry);
+        if (wake) _wake(id);
+    }
+
+    // При назначении задачи супервайзер сам уведомляет слушателей и будит
+    // агента, когда сообщение уже сохранено и агент снова доступен.
+    internal DomainEvent EnqueueMessage(
+        AgentId id, string text, string from, IReadOnlyList<ChatAttachment>? attachments = null)
+    {
         var session = GetSession(id);
 
         // CHAT_STYLE_EDGES (волна 4): ребро-поток в графе, если отправитель —
@@ -106,8 +117,9 @@ public sealed class AgentInbox
                 Attachments = attachments is { Count: > 0 } ? [.. attachments] : null,
             };
 
+            // Ошибка записи допускает ручную повторную отправку без скрытой копии в памяти.
+            _store?.SaveInbox(id.Value, [.. session.Inbox, message]);
             session.Inbox.Enqueue(message);
-            PersistInbox(session);
         }
 
         // Waiting (DESIGN §4.4): сообщение в inbox, ход ещё не стартовал — UI
@@ -122,8 +134,7 @@ public sealed class AgentInbox
             }
         }
 
-        _raiseSessionsChanged();
-        _events.Append(new DomainEvent
+        return new DomainEvent
         {
             Type = DomainEventTypes.MessageEnqueued,
             PayloadJson = JsonSerializer.Serialize(
@@ -140,12 +151,7 @@ public sealed class AgentInbox
                 },
                 DomainJson.Options),
             Actor = from,
-        });
-
-        if (wake)
-        {
-            _wake(id);
-        }
+        };
     }
 
     /// <summary>
