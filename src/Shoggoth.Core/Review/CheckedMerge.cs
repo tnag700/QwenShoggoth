@@ -45,8 +45,8 @@ public sealed partial class ReviewService
         }
         else if (card.Status != TaskStatus.Review) return StaleReview(card.Id);
 
-        using var approval = card.Status == TaskStatus.Review ? _kanban.TryReserveMerge(card) : null;
-        if (card.Status == TaskStatus.Review && approval is null) return StaleReview(card.Id);
+        using var approval = _kanban.TryReserveMerge(card, recovery: pending != null);
+        if (approval is null) return StaleReview(card.Id);
 
         if (pending == null)
         {
@@ -55,7 +55,9 @@ public sealed partial class ReviewService
                 !ReferenceEquals(_workspace.ResolveRepo(card.Repo), repo) ||
                 await InputsAsync(card, repo, token) != check.Inputs)
                 return StaleReview(card.Id);
+            if (await BasePublicationBlockerAsync(repo, token) is { } blocker) return new(false, blocker);
             pending = await PublishCandidateAsync(card, repo, check, token);
+            approval.KeepForRecovery = true;
         }
         return await CompleteCheckedAsync(card, repo, approval, pending);
     }
@@ -75,7 +77,7 @@ public sealed partial class ReviewService
         if (!dryRun.Success) throw new InvalidOperationException($"Не удалось проверить рабочую копию. {dryRun.Combined}");
         token.ThrowIfCancellationRequested();
         var entry = new CheckedMerge(check.CheckId!, card.Revision, check.Inputs, candidate.Commit,
-            candidate.Tree, check.Executed!.Value);
+            candidate.Tree, check.Executed!.Value, repo.BaseBranch);
         RecordMerge(DomainEventTypes.ReviewMergeStarted, repo, entry);
         var pending = await PreparePublicationAsync(repo, entry, token);
         if (LastMergeCheck(card.Id) != check || await InputsAsync(card, repo, token) != check.Inputs ||
@@ -88,12 +90,12 @@ public sealed partial class ReviewService
     }
 
     private async Task<ReviewResult> CompleteCheckedAsync(TaskCard card, RepoConfig repo,
-        KanbanService.MergeReservation? approval, Publication pending)
+        KanbanService.MergeReservation approval, Publication pending)
     {
         var entry = pending.Entry;
         try
         {
-            if (approval != null)
+            if (card.Status == TaskStatus.Review)
             {
                 await _workspace.FinishCheckoutAsync(repo, entry.Inputs.Base, entry.Commit, entry.Tree);
                 approval.Complete(Actors.Human, "Слит проверенный результат. " + entry.Reason);
@@ -101,8 +103,11 @@ public sealed partial class ReviewService
             if (_kanban.Find(card.Id) is not { Status: TaskStatus.Done } done || done.Revision != entry.Revision + 1 ||
                 !await _workspace.IsBaseAtAsync(repo, entry.Commit, entry.Tree, CancellationToken.None))
                 return StaleReview(card.Id);
-            if (!HasFinalEvent(entry)) RecordMerge(DomainEventTypes.ReviewMergedManually, repo, entry);
+            // В прежней записи Git ветка входила только в хеш проверенной конфигурации.
+            if (!HasFinalEvent(entry with { BaseBranch = entry.BaseBranch ?? repo.BaseBranch }))
+                RecordMerge(DomainEventTypes.ReviewMergedManually, repo, entry);
             await ClearPublicationAsync(repo, pending);
+            approval.KeepForRecovery = false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {

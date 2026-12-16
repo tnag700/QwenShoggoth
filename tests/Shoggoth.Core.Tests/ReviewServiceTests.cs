@@ -68,6 +68,78 @@ public class ReviewServiceTests : IDisposable
         _review = new ReviewService(_kanban, _workspace, _git, _supervisor, _events);
     }
 
+    [Fact, Trait("Priority", "P0")]
+    public async Task MergeChecked_LostDeleteReplyDoesNotLeaveTheCardLocked()
+    {
+        var (card, _) = await PrepareAsync();
+        var check = await PassedAsync(card);
+        bool lost = false;
+        var review = InterceptGit(args =>
+        {
+            if (args is not ["update-ref", "--no-deref", "-d", _, _]) return null;
+            var result = _git.RunAsync(_repo, args).GetAwaiter().GetResult();
+            Assert.True(result.Success, result.Combined);
+            lost = true;
+            return new(false, -1, "", "lost reply");
+        });
+
+        var merged = await review.MergeCheckedAsync(card.Id, check.CheckId!);
+        Assert.True(lost);
+        Assert.True(merged.Success, merged.Message);
+        Assert.NotNull(_kanban.Update(card.Id, "Правка", null, null, null, Actors.Human));
+        Assert.Single(_events.Read(), e => e.Type == DomainEventTypes.ReviewMergedManually);
+    }
+
+    [Fact, Trait("Priority", "P1")]
+    public async Task MergeChecked_LegacyJournalDoesNotRepeatAnExistingFinalEvent()
+    {
+        var (card, _) = await PrepareAsync();
+        var check = await PassedAsync(card);
+        var interrupted = InterceptGit(args => args is ["update-ref", "--no-deref", "-d", _, _]
+            ? new(false, -1, "", "cannot delete") : null);
+        Assert.False((await interrupted.MergeCheckedAsync(card.Id, check.CheckId!)).Success);
+        Assert.Single(_events.Read(), e => e.Type == DomainEventTypes.ReviewMergedManually);
+
+        var marker = (await _git.RunAsync(_repo, ["for-each-ref", "--format=%(refname)", "refs/shoggoth/checked/"])).Output.Trim();
+        var blob = await _git.RunAsync(_repo, ["cat-file", "blob", marker]);
+        var old = System.Text.Json.Nodes.JsonNode.Parse(blob.Output)!.AsObject();
+        var branchField = Assert.Single(old, pair => pair.Key.Equals("BaseBranch", StringComparison.OrdinalIgnoreCase));
+        old.Remove(branchField.Key);
+        var saved = await _git.RunWithInputAsync(_repo, ["hash-object", "-w", "--stdin"], old.ToJsonString());
+        Assert.True((await _git.RunAsync(_repo, ["update-ref", marker, saved.Output.Trim()])).Success);
+
+        var retry = await _review.MergeCheckedAsync(card.Id, check.CheckId!);
+        Assert.True(retry.Success, retry.Message);
+        Assert.Single(_events.Read(), e => e.Type == DomainEventTypes.ReviewMergedManually);
+    }
+
+    [Fact, Trait("Priority", "P0")]
+    public async Task MergeChecked_UnfinishedPublicationPreventsAnotherCardAdvancingTheBase()
+    {
+        var (first, _) = await PrepareAsync();
+        var check = await PassedAsync(first);
+        await FailDoneWriteAsync(first, check);
+        var head = await ResolveAsync("HEAD");
+
+        var (second, agent) = await PrepareAsync(commitFeature: false);
+        var worktree = _supervisor.GetSession(agent).WorkDir!;
+        File.WriteAllText(Path.Combine(worktree, "other.txt"), "more");
+        Assert.True((await _git.CommitAsync(worktree, "other")).Success);
+        var next = await PassedAsync(second);
+        var attempt = await _review.MergeCheckedAsync(second.Id, next.CheckId!);
+        Assert.False(attempt.Success);
+        Assert.Contains("журнал", attempt.Message);
+        var manual = await _review.MergeManuallyAsync(second.Id, Actors.Human);
+        Assert.False(manual.Success);
+        Assert.Contains("журнал", manual.Message);
+        Assert.Equal(head, await ResolveAsync("HEAD"));
+
+        Assert.True((await _review.MergeCheckedAsync(first.Id, check.CheckId!)).Success);
+        var retry = await _review.MergeCheckedAsync(second.Id, next.CheckId!);
+        Assert.True(retry.Success, retry.Message);
+        Assert.Equal(next.Tree, await ResolveAsync("HEAD^{tree}"));
+    }
+
     /// <summary>Задача + агент + worktree + (опционально) закоммиченный файл + статус.</summary>
     private async Task<(TaskCard Card, AgentId Agent)> PrepareAsync(
         bool commitFeature = true,
@@ -99,6 +171,24 @@ public class ReviewServiceTests : IDisposable
     {
         Name = "main", Path = _repo, MergeCheckCommand = command, MergeCheckTimeoutSeconds = timeout,
     });
+
+    [Fact, Trait("Priority", "P0")]
+    public async Task MergeChecked_UnfinishedPublicationProtectsOnlyItsCardUntilRecovery()
+    {
+        var (card, _) = await PrepareAsync();
+        var check = await PassedAsync(card);
+        await FailDoneWriteAsync(card, check);
+
+        TaskCard? Rename(TaskCard target) =>
+            _kanban.Update(target.Id, "Правка", null, null, null, Actors.Human);
+        Assert.Throws<InvalidOperationException>(() => Rename(card));
+        Assert.Equal(card.Revision, _kanban.Find(card.Id)!.Revision);
+        Assert.Equal("Правка", Rename(_kanban.Create("Другая задача"))!.Title);
+        Assert.True(await _review.CanCompleteCheckedAsync(check));
+        var retry = await _review.MergeCheckedAsync(card.Id, check.CheckId!);
+        Assert.True(retry.Success, retry.Message);
+        Assert.Equal("Правка", Rename(card)!.Title);
+    }
 
     [Fact]
     public async Task MergeCheck_TitleEditInvalidatesTheReviewedRevision()
@@ -204,6 +294,23 @@ public class ReviewServiceTests : IDisposable
         await AssertRejectedAsync(card, old);
     }
 
+    [Fact, Trait("Priority", "P0")]
+    public async Task MergeChecked_CorruptLatestReportCannotExposeEarlierSuccess()
+    {
+        var (card, _) = await PrepareAsync();
+        var check = await PassedAsync(card);
+        Assert.True(await _review.IsCurrentAsync(check));
+
+        _events.Append(new DomainEvent
+        {
+            Type = DomainEventTypes.MergeChecked, Actor = Actors.Human, PayloadJson = "{",
+        });
+
+        Assert.Null(_review.LastMergeCheck(card.Id));
+        Assert.False(await _review.IsCurrentAsync(check));
+        await AssertRejectedAsync(card, check);
+    }
+
     [Fact]
     public async Task MergeChecked_FailedRetrySupersedesSuccessButAllowsManualMerge()
     {
@@ -300,10 +407,11 @@ public class ReviewServiceTests : IDisposable
         }
     }
 
-    [Theory]
+    [Theory, Trait("Priority", "P0")]
     [InlineData("check")]
     [InlineData("manual")]
     [InlineData("approve")]
+    [InlineData("reject")]
     [InlineData("base")]
     public async Task MergeChecked_PendingPublicationRequiresRecovery(string action)
     {
@@ -328,9 +436,12 @@ public class ReviewServiceTests : IDisposable
         }
         else
         {
-            var result = action == "approve"
-                ? await _review.ReviewAsync(card.Id, ReviewVerdict.Approve, null, "director")
-                : await _review.MergeManuallyAsync(card.Id, "human");
+            var result = action switch
+            {
+                "approve" => await _review.ReviewAsync(card.Id, ReviewVerdict.Approve, null, "director"),
+                "reject" => await _review.ReviewAsync(card.Id, ReviewVerdict.Reject, null, "director"),
+                _ => await _review.MergeManuallyAsync(card.Id, "human"),
+            };
             Assert.False(result.Success);
             message = result.Message;
         }
@@ -363,6 +474,8 @@ public class ReviewServiceTests : IDisposable
         using var log = new FileEventLog(store);
         var board = new KanbanService(new JsonTaskBoard(store), log);
         var restarted = new ReviewService(board, _workspace, _git, _supervisor, log);
+        await restarted.RestorePublicationGuardsAsync();
+        Assert.Throws<InvalidOperationException>(() => board.Move(card.Id, TaskStatus.Blocked, Actors.Human));
         Assert.True(await restarted.CanCompleteCheckedAsync(check));
         var retry = await restarted.MergeCheckedAsync(card.Id, check.CheckId!);
 
@@ -373,6 +486,30 @@ public class ReviewServiceTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_repo, "late.txt")));
         Assert.Single(log.Read(), e => e.Type == DomainEventTypes.ReviewMergeStarted);
         Assert.Single(log.Read(), e => e.Type == DomainEventTypes.ReviewMergedManually);
+    }
+
+    [Fact, Trait("Priority", "P0")]
+    public async Task MergeChecked_RecoveryRejectsDifferentBaseCommitWithIdenticalTree()
+    {
+        var (card, _) = await PrepareAsync();
+        var check = await PassedAsync(card);
+        await FailDoneWriteAsync(card, check);
+        Assert.True(await _review.CanCompleteCheckedAsync(check));
+        var published = await ResolveAsync("HEAD");
+
+        var commit = await _git.RunAsync(_repo, ["commit", "--allow-empty", "-m", "external"]);
+        Assert.True(commit.Success, commit.Combined);
+        var external = await ResolveAsync("HEAD");
+        Assert.NotEqual(published, external);
+        Assert.Equal(check.Tree, await ResolveAsync("HEAD^{tree}"));
+
+        Assert.Null(await _review.PendingCheckedAsync(card.Id));
+        Assert.False(await _review.CanCompleteCheckedAsync(check));
+        Assert.False((await _review.MergeCheckedAsync(card.Id, check.CheckId!)).Success);
+        Assert.Equal(external, await ResolveAsync("HEAD"));
+        Assert.Equal(TaskStatus.Review, _kanban.Find(card.Id)!.Status);
+        Assert.Single(_events.Read(), e => e.Type == DomainEventTypes.ReviewMergeStarted);
+        Assert.DoesNotContain(_events.Read(), e => e.Type == DomainEventTypes.ReviewMergedManually);
     }
 
     [Theory]
@@ -529,6 +666,7 @@ public class ReviewServiceTests : IDisposable
         Assert.False((await review.MergeCheckedAsync(card.Id, check.CheckId!)).Success);
         var done = _kanban.Find(card.Id)!;
         Assert.Equal(TaskStatus.Done, done.Status);
+        Assert.Throws<InvalidOperationException>(() => _kanban.Move(card.Id, TaskStatus.Blocked, Actors.Human));
         var head = await ResolveAsync("HEAD");
         Assert.True(await _review.CanCompleteCheckedAsync(check));
         Assert.Equal(new ReviewService.CheckedMergeRecovery(check.CheckId!, head, check.Tree!),

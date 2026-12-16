@@ -26,6 +26,11 @@ public sealed partial class KanbanService
     // только изменения конкретной карточки и разрешаем завершение владельцу.
     internal sealed class MergeReservation(KanbanService board, string id) : IDisposable
     {
+        // Если Git уже обновлён, до очистки журнала сохраняем запрет записи
+        // даже после выхода из операции. У маркера нет внешнего владельца.
+        internal bool IsRecoveryMarker { get; init; }
+        internal bool KeepForRecovery { get; set; }
+
         public void Complete(string actor, string reason) =>
             board.MoveCore(id, TaskStatus.Done, actor, reason, this);
 
@@ -33,24 +38,35 @@ public sealed partial class KanbanService
         {
             lock (board._gate)
             {
-                if (board._merging.GetValueOrDefault(id) == this)
-                    board._merging.Remove(id);
+                if (board._merging.GetValueOrDefault(id) != this) return;
+                board._merging.Remove(id);
+                if (KeepForRecovery) board.ProtectPublication(id);
             }
         }
     }
 
-    internal MergeReservation? TryReserveMerge(TaskCard expected)
+    internal void ProtectPublication(string id)
+    {
+        lock (_gate)
+            _merging.TryAdd(id, new MergeReservation(this, id) { IsRecoveryMarker = true });
+    }
+
+    internal MergeReservation? TryReserveMerge(TaskCard expected, bool recovery = false)
     {
         lock (_gate)
         {
             var current = Find(expected.Id);
-            if (current is not { Status: TaskStatus.Review } || current.Revision != expected.Revision
+            if (current is null || current.Status != expected.Status || current.Revision != expected.Revision
                 || current.Assignee != expected.Assignee || current.MergePolicy != expected.MergePolicy
-                || current.Repo != expected.Repo || _merging.ContainsKey(expected.Id))
+                || current.Repo != expected.Repo)
+                return null;
+            if (current.Status != TaskStatus.Review && !(recovery && current.Status == TaskStatus.Done))
+                return null;
+            if (_merging.TryGetValue(expected.Id, out var existing) && !(recovery && existing.IsRecoveryMarker))
                 return null;
 
-            var reservation = new MergeReservation(this, expected.Id);
-            _merging.Add(expected.Id, reservation);
+            var reservation = new MergeReservation(this, expected.Id) { KeepForRecovery = recovery };
+            _merging[expected.Id] = reservation;
             return reservation;
         }
     }

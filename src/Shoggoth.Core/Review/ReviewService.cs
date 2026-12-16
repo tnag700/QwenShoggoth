@@ -127,6 +127,11 @@ public sealed partial class ReviewService
         string actor,
         CancellationToken cancellationToken)
     {
+        // Смена ревизии после публикации в Git лишит карточку восстановления по журналу.
+        if (card.Assignee is not null && _workspace.ResolveRepo(card.Repo) is { } repo &&
+            await PublicationBlockerAsync(repo, card.Id, cancellationToken) is { } blocker)
+            return new(false, blocker);
+
         if (!_kanban.ReturnForChanges(card, actor,
             reason: string.IsNullOrWhiteSpace(comments)
                 ? "Ревью отклонено"
@@ -261,6 +266,10 @@ public sealed partial class ReviewService
         if (await PublicationBlockerAsync(repo, card.Id, cancellationToken) is { } blocker)
             return new(false, blocker);
 
+        if ((manual || card.MergePolicy != MergePolicy.Human) &&
+            await BasePublicationBlockerAsync(repo, cancellationToken) is { } baseBlocker)
+            return new(false, baseBlocker);
+
         // 1. Ветка агента → ветка задачи.
         var toTask = await _workspace.MergeAgentIntoTaskAsync(
             repo, card.Id, assignee.Value, cancellationToken);
@@ -389,14 +398,19 @@ public sealed partial class ReviewService
         CancellationToken cancellationToken = default)
     {
         var card = _kanban.Find(taskId);
-        using var approval = card is null ? null : _kanban.TryReserveMerge(card);
-        if (card is null || approval is null)
-            return new GitResult(false, -1, "", StaleReview(taskId).Message);
+        if (card is null) return new GitResult(false, -1, "", StaleReview(taskId).Message);
 
         return await WithBaseLockAsync(repo, cancellationToken, async () =>
-            await PublicationBlockerAsync(repo, card.Id, cancellationToken) is { } blocker
-                ? new GitResult(false, -1, "", blocker)
-                : await MergeBaseAsync(repo, card, Actors.Human, cancellationToken));
+        {
+            if (await PublicationBlockerAsync(repo, card.Id, cancellationToken) is { } blocker)
+                return new GitResult(false, -1, "", blocker);
+            if (await BasePublicationBlockerAsync(repo, cancellationToken) is { } baseBlocker)
+                return new GitResult(false, -1, "", baseBlocker);
+            using var approval = _kanban.TryReserveMerge(card);
+            return approval is null
+                ? new GitResult(false, -1, "", StaleReview(taskId).Message)
+                : await MergeBaseAsync(repo, card, Actors.Human, cancellationToken);
+        });
     }
 
     private async Task<GitResult> MergeBaseAsync(

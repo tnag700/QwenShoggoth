@@ -201,6 +201,31 @@ public class KanbanServiceTests : IDisposable
         Assert.Equal(TaskStatus.Done, service.Find(card.Id)!.Status);
     }
 
+    [Fact, Trait("Priority", "P0")]
+    public void MergeReservation_ReleasedOwnerCannotCompleteOrReleaseItsReplacement()
+    {
+        var store = new JsonFileStore(_root);
+        using var log = new FileEventLog(store);
+        var service = new KanbanService(new JsonTaskBoard(store), log);
+        var card = service.Create("Проверка");
+        var review = service.Move(card.Id, TaskStatus.Review, Actors.Human)!;
+        var first = service.TryReserveMerge(review);
+        Assert.NotNull(first);
+        first.Dispose();
+
+        using var current = service.TryReserveMerge(review);
+        Assert.NotNull(current);
+        first.Dispose();
+        Assert.Null(service.TryReserveMerge(review));
+        Assert.Throws<InvalidOperationException>(() => first.Complete(Actors.Human, "Поздний ответ"));
+        Assert.Equal(review.Revision, service.Find(card.Id)!.Revision);
+
+        current.Complete(Actors.Human, "Проверено");
+        var saved = Assert.Single(new JsonTaskBoard(store).Load());
+        Assert.Equal(TaskStatus.Done, saved.Status);
+        Assert.Equal(review.Revision + 1, saved.Revision);
+    }
+
     private static TaskCard CreateDone(KanbanService service)
     {
         var card = service.Create("Проверенная задача");
