@@ -1,0 +1,89 @@
+@inject SlotManager Slots
+
+<section>
+    <button class="btn" aria-expanded="@(rows is not null)" @onclick="Toggle">Аналитика команды</button>
+    @if (rows is not null)
+    {
+        <button class="btn" @onclick="Refresh">Обновить</button>
+        <span class="muted">Снимок на @captured.ToString("HH:mm:ss")</span>
+        <p>Расход по доступной истории сессии после сжатия. Задача и аренда указаны на момент снимка.
+            Аренда может сохраняться между генерациями.</p>
+        @if (rows.Length == 0)
+        {
+            <p>В этом проекте пока нет сессий.</p>
+        }
+        else
+        {
+            <div style="overflow-x:auto">
+                <table class="data-table">
+                    <thead><tr>
+                        <th>Агент</th><th>Состояние</th><th>Текущая задача</th><th>Локальные аренды</th><th>Очередь</th>
+                        <th>Токены вход / выход</th><th>Ответы с обоими замерами</th>
+                        <th>Сумма работы инструментов, мс</th><th>Результаты с замером</th>
+                    </tr></thead>
+                    <tbody>
+                        @foreach (var (name, state, row) in rows)
+                        {
+                            <tr>
+                                <td><a href="@($"/agents/{Uri.EscapeDataString(row.AgentId)}/chat")">@name</a></td>
+                                <td>@state</td>
+                                <td>@(row.CurrentTask ?? "—")</td>
+                                <td>@(row.Leases.Length == 0 ? "—" : string.Join(", ", row.Leases))</td>
+                                <td>@(row.Wait is null ? "—" : $"{row.Wait.ServerId} · {row.Wait.Label}")</td>
+                                <td>@Number(row.Input) / @Number(row.Output)</td>
+                                <td><span>@row.Measured из @row.Answers</span>
+                                    @if (row.InputCount != row.Measured || row.OutputCount != row.Measured)
+                                    {
+                                        <small> · вход @row.InputCount, выход @row.OutputCount</small>
+                                    }
+                                </td>
+                                <td>@Number(row.WorkMs)</td>
+                                <td>@row.Timed из @row.Tools</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+            <p class="muted">Прочерк означает отсутствие данных. Время параллельных вызовов складывается и может превышать длительность задачи.</p>
+        }
+    }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public ProjectContainer Project { get; set; } = default!;
+    private (string Name, string State, TeamInsights Row)[]? rows;
+    private DateTimeOffset captured;
+
+    private static string Number(long? value) => value?.ToString("N0") ?? "—";
+
+    private void Toggle()
+    {
+        if (rows is null) Refresh();
+        else rows = null;
+    }
+
+    private void Refresh()
+    {
+        captured = DateTimeOffset.Now;
+        var sessions = Project.Supervisor.Sessions.OrderBy(s => s.Agent.Name).ToArray();
+        var before = Slots.Usage.List();
+        var samples = sessions.Select(s => (Session: s, Wait: Slots.QueueFor(s.Agent.Id.Value),
+            State: s.WaitingForSlot ? "Ожидает слот" : s.Running ? "Работает" : s.Agent.State switch
+            {
+                AgentState.Waiting => "Ожидает",
+                AgentState.Dead => "Остановлен",
+                _ => "Свободен"
+            })).ToArray();
+        var after = Slots.Usage.List();
+        rows = samples.Select(sample =>
+        {
+            var s = sample.Session;
+            var id = s.Agent.Id.Value;
+            var leases = after.Where(l => l.AgentId == id).ToArray();
+            var stable = before.Where(l => l.AgentId == id).SequenceEqual(leases);
+            return (s.Agent.Name, stable ? sample.State : "Маршрут меняется",
+                TeamInsights.Measure(id, s.Agent.CurrentTaskId, s.ConversationSnapshot(),
+                    stable ? leases : [], stable ? sample.Wait : null));
+        }).ToArray();
+    }
+}
