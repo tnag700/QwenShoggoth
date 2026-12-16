@@ -4,6 +4,7 @@ using Shoggoth.Core.Events;
 using Shoggoth.Core.Git;
 using Shoggoth.Core.Review;
 using Shoggoth.Core.Runtime;
+using Shoggoth.Core.Specifications;
 using Shoggoth.Core.Storage;
 using Shoggoth.Core.Todo;
 using Shoggoth.Core.Tools;
@@ -45,6 +46,8 @@ public sealed class ProjectContainer
     public required GitWorkspace Git { get; init; }
 
     public required ReviewService Review { get; init; }
+
+    public SpecificationService? Specifications { get; init; }
 
     public required PinnedFilesService Pinned { get; init; }
 

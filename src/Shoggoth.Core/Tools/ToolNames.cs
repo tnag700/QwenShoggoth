@@ -31,6 +31,7 @@ public static class ToolNames
     // ── Менеджмент (директор) ────────────────────────────────────────────────
     public const string CreateTask = "create_task";
     public const string ListTasks = "list_tasks";
+    public const string ReadSpecifications = "read_specifications";
     public const string MoveTask = "move_task";
     public const string TaskHistory = "task_history";
     public const string AssignTask = "assign_task";

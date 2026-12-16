@@ -19,6 +19,7 @@ using Shoggoth.Core.Security;
 using Shoggoth.Core.SelfBuild;
 using Shoggoth.Core.Serialization;
 using Shoggoth.Core.Slots;
+using Shoggoth.Core.Specifications;
 using Shoggoth.Core.Storage;
 using Shoggoth.Core.Todo;
 using Shoggoth.Core.Tools;
@@ -475,7 +476,11 @@ ProjectContainer Factory(
     var history = new TaskHistoryService(events);
     var files = new AgentFileService(supervisor, agents);
 
-    ManagementTools.RegisterAll(toolRegistry, kanban, supervisor, pinned, history);
+    ProjectContainer? owner = null;
+    var specifications = Environment.GetEnvironmentVariable("SHOGGOTH_SPECIFICATIONS") == "0" ? null
+        : new SpecificationService(project.Id, kanban, new JsonSpecificationStore(projectDir),
+            action => projectsHolder!.WithActiveProject(owner!, action));
+    ManagementTools.RegisterAll(toolRegistry, kanban, supervisor, pinned, history, specifications);
     ShelfTools.RegisterAll(toolRegistry, supervisor);
     GitTools.RegisterAll(toolRegistry, gitService, gitWorkspace, kanban, supervisor);
     ReviewTools.RegisterAll(toolRegistry, review);
@@ -532,6 +537,7 @@ ProjectContainer Factory(
         Attention = attention,
         Git = gitWorkspace,
         Review = review,
+        Specifications = specifications,
         Pinned = pinned,
         Todos = todos,
         Descriptions = descriptions,
@@ -552,6 +558,7 @@ ProjectContainer Factory(
         },
     };
 
+    owner = container;
     // BROWSER.md §4.3: пауза проекта — закрыть вкладки браузеров его агентов
     // (глобальный профиль жив, куки не теряются; при повторном заходе вкладки
     // всплывут лениво). Fire-and-forget: Pause вызывается под локом.

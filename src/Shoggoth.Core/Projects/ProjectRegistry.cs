@@ -67,6 +67,17 @@ public sealed class ProjectRegistry
         get { lock (_gate) return _containers.Values.ToList(); }
     }
 
+    public void WithActiveProject(ProjectContainer owner, Action action)
+    {
+        lock (_gate)
+        {
+            if (!ReferenceEquals(owner, _active) || owner.IsDeleted ||
+                !ReferenceEquals(_containers.GetValueOrDefault(owner.Project.Id), owner))
+                throw new InvalidOperationException("Проект сменился или удалён. Запись отменена.");
+            action();
+        }
+    }
+
     /// <summary>Токен хоста для wake-циклов (shutdown отменяет ходы штатно, D-9).</summary>
     public void SetHostToken(CancellationToken token)
     {

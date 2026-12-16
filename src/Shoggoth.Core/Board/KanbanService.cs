@@ -463,6 +463,13 @@ public sealed partial class KanbanService
     public TaskCard? Find(string taskId) =>
         _board.Load().FirstOrDefault(card => card.Id == taskId)?.Snapshot();
 
+    // Сверка привязок спецификации и короткая атомарная замена её файла.
+    // Без вызовов UI, Git или ожиданий под блокировкой доски.
+    internal void WithCards(Action<IReadOnlyList<TaskCard>> action)
+    {
+        lock (_gate) action(_board.Load());
+    }
+
     /// <summary>
     /// Машина состояний канбана (волна 2, P3-16, DESIGN §15): Done достижим
     /// только из Review (критерий done = review approve + мердж), но не терминален —

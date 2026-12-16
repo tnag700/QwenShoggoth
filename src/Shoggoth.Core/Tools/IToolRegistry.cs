@@ -142,6 +142,7 @@ public sealed class InMemoryToolRegistry : IToolRegistry
 
             var overrides = OrderOverrides;
             return snapshot
+                .Where(tool => tool.IsAdvertised)
                 .Select(tool => tool.Definition)
                 .OrderBy(definition => overrides.TryGetValue(definition.Name, out var overrideOrder)
                     ? overrideOrder

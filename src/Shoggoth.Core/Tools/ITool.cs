@@ -10,6 +10,9 @@ public interface ITool
 {
     ToolDefinition Definition { get; }
 
+    /// <summary>Учитывается при сборке списка инструментов. Права исполнения проверяются отдельно.</summary>
+    bool IsAdvertised => true;
+
     /// <summary>
     /// Результат выполнения — текст, который станет content'ом tool-сообщения.
     /// Ошибки возвращаются как текст ("Error: ..."), агент может восстановиться;

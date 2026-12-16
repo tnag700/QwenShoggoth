@@ -1,0 +1,28 @@
+@typeparam TItem
+
+@if (Items.Count > Size)
+{
+    <label class="toolbar">
+        @Label · @Items.Count
+        <select aria-label="@($"Страница · {Label}")" @bind="page" style="width:auto">
+            @for (int index = 0; index * Size < Items.Count; index++)
+            {
+                <option value="@index">@(index * Size + 1)–@Math.Min((index + 1) * Size, Items.Count)</option>
+            }
+        </select>
+    </label>
+}
+@foreach (var entry in Items.Skip(page * Size).Take(Size))
+{
+    @ChildContent(entry)
+}
+
+@code {
+    [Parameter, EditorRequired] public IReadOnlyList<TItem> Items { get; set; } = [];
+    [Parameter, EditorRequired] public string Label { get; set; } = "";
+    [Parameter, EditorRequired] public RenderFragment<TItem> ChildContent { get; set; } = default!;
+    private const int Size = 100;
+    private int page;
+
+    protected override void OnParametersSet() => page = Math.Min(page, Math.Max(0, Items.Count - 1) / Size);
+}

@@ -90,6 +90,13 @@
                     <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM9 4v16m6-16v16M6.5 8v3M12 8v6m5.5-6v2"/></svg>
                     Канбан
                 </NavLink>
+                @if (Projects.Active?.Specifications != null)
+                {
+                    <NavLink href="/specifications">
+                        <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 3h8v5H8zM3 16h7v5H3zM14 16h7v5h-7zM12 8v4m-6 4v-4h12v4"/></svg>
+                        Спецификации
+                    </NavLink>
+                }
                 <NavLink href="/agents">
                     <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M14 20v-1a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v1m6-9a4 4 0 1 0 0-8 4 4 0 0 0 0 8m7-7a4 4 0 0 1 0 7m2 3a5 5 0 0 1 5 5v1"/></svg>
                     Агенты

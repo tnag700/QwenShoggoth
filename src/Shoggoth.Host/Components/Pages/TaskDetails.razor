@@ -44,6 +44,23 @@ else
         }
     </div>
 
+    @if (Proj.Specifications?.Snapshot is { } spec && spec.Linked(card))
+    {
+        <section class="panel">
+            <h2>Спецификации</h2>
+            @foreach (var node in spec.Document.Nodes.Where(n => n.TaskIds.Contains(card.Id)))
+            {
+                <p><a href="@($"/specifications?id={Uri.EscapeDataString(node.Id)}")">@node.Id · @node.Title</a>
+                    · редакция @spec.Versions[node.Id].Revision
+                    @foreach (var test in node.Tests.Where(t => t.TaskId == card.Id))
+                    {
+                        <br /><span><code>@test.Test</code> · для сравнения выбран @test.File</span>
+                    }
+                </p>
+            }
+        </section>
+    }
+
     <h2>Описание</h2>
     <div class="panel">
         <p class="description" style="white-space: pre-wrap;">@DisplayedDescription</p>
@@ -362,6 +379,7 @@ else
     protected override void OnInitialized()
     {
         Hub.Changed += OnChanged;
+        if (Proj.Specifications != null) Proj.Specifications.Changed += OnChanged;
     }
 
     private string? loadedTaskId;
@@ -581,7 +599,11 @@ else
         StateHasChanged();
     });
 
-    public void Dispose() => Hub.Changed -= OnChanged;
+    public void Dispose()
+    {
+        Hub.Changed -= OnChanged;
+        if (Proj.Specifications != null) Proj.Specifications.Changed -= OnChanged;
+    }
 
     private void MoveStatus()
     {

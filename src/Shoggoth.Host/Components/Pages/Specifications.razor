@@ -1,0 +1,352 @@
+@page "/specifications"
+@using Shoggoth.Core.Specifications
+
+<PageTitle>Спецификации · Shoggoth</PageTitle>
+@if (Project.Specifications == null)
+{
+    <h1>Граф спецификаций отключён</h1>
+}
+else if (Service.Error != null)
+{
+    <h1>Спецификации</h1>
+    <p role="alert">@Service.Error</p>
+    <p>Остановите хост и переместите повреждённый файл в архив. После запуска откройте предпросмотр резервной копии. Инструкция в docs/specifications.md.</p>
+}
+else
+{
+    var criteria = state.Document.Nodes.Where(n => n.ActiveCriterion).ToList();
+    var gaps = state.Document.Nodes.Where(HasGap).ToArray();
+    var filtered = Filtered().ToArray();
+    var currentPage = Math.Min(page, Math.Max(0, (filtered.Length - 1) / 100));
+    <section class="spec">
+        <div class="toolbar">
+            <h1>Спецификации</h1>
+            <span class="badge">редакция @state.Revision</span>
+            <span class="toolbar-spacer"></span>
+            <label><input id="spec-agent-read" type="checkbox" checked="@state.AgentRead" disabled="@saving"
+                @onchange="e => Update(() => Service.SetAgentRead(state.Revision, (bool)e.Value!))" /> Разрешить агентам чтение</label>
+            <button id="spec-reload" class="btn" @onclick="Reload" disabled="@saving">Обновить из проекта</button>
+        </div>
+        @if (Stale)
+        {
+            <p role="alert">Проект изменён в другой вкладке. Черновик остаётся в форме. Скопируйте его перед обновлением.</p>
+        }
+        @if (Service.Size > SpecJson.MaxStorageBytes * 0.75)
+        {
+            <p role="alert">Снимок занимает @(Service.Size / (1024 * 1024)) из 64 МиБ. Сохраните архив истории.</p>
+        }
+        <div class="spec-metrics toolbar">
+            <strong>@tree.Count узлов</strong>
+            @if (criteria.Count == 0) { <span>Нет критериев</span> }
+            else
+            {
+                <span>Тест привязан <b>@criteria.Count(n => !n.Tests.IsEmpty) / @criteria.Count</b></span>
+                <span>Все проверки актуальны <b>@criteria.Count(Confirmed) / @criteria.Count</b></span>
+                <button class="btn" disabled="@(saving || Stale)" @onclick="Verify">Сверить результаты</button>
+            }
+        </div>
+        <details id="spec-gaps">
+            <summary>Пробелы и разрывы связей · @gaps.Length</summary>
+            <SpecificationRows Items="gaps" Label="Пробелы" Context="n">
+                @{ var missing = n.TaskIds.Where(id => !cards.ContainsKey(id)).ToArray(); }
+                <p><button class="btn" @onclick="() => Choose(n)">@n.Id · @n.Title</button>
+                    @if (missing.Length != 0) { <span>Удалена или заменена задача @string.Join(", ", missing)</span> }
+                    @if (!n.TaskIds.Any()) { <span>Нет задачи</span> }
+                    @if (n.ActiveCriterion) { <span> · @(n.Tests.IsEmpty ? "Нет теста" : "Требует проверки")</span> }
+                </p>
+            </SpecificationRows>
+        </details>
+        <details id="spec-transfer">
+            <summary>Импорт и экспорт JSON</summary>
+            <p>Импорт заменяет структуру проекта целиком. В экспорт попадут тексты спецификаций, задачи и имена тестов. Результаты и права доступа остаются в проекте.</p>
+            <div class="toolbar">
+                <InputFile id="spec-file" accept=".json" OnChange="FileSelected" disabled="@saving" />
+                <button class="btn" id="spec-export" @onclick="() => Export(false)" disabled="@saving">Экспорт в поле</button>
+                <button class="btn" @onclick="() => Export(true)" disabled="@saving">Скачать JSON</button>
+            </div>
+            <textarea id="spec-json" aria-label="JSON спецификаций" @ref="jsonInput" rows="6" placeholder='{"format":1,"nodes":[]}'></textarea>
+            <div class="toolbar">
+                <button class="btn" id="spec-import" @onclick='() => Plan("import")' disabled="@saving">Предпросмотр импорта</button>
+                <button class="btn" @onclick='() => Plan("backup")' disabled="@saving">Предпросмотр резервной копии</button>
+            </div>
+        </details>
+        @if (error != null) { <p role="alert">@error</p> }
+        @if (message != null) { <p role="status">@message</p> }
+        @if (preview?.Change is { } change)
+        {
+            var next = preview.Next.Document.Nodes.ToDictionary(n => n.Id);
+            var impact = change.Affected.Order().ToArray();
+            <section class="panel spec-plan" @key="preview.Next.Operation">
+                <h2>Предпросмотр · редакция @change.Revision</h2>
+                <p>Добавлено @change.Added.Length · заменено @change.Previous.Count(n => next.ContainsKey(n.Id)) · удалено @change.Previous.Count(n => !next.ContainsKey(n.Id)) · затронуто @impact.Length</p>
+                <SpecificationRows Items="change.Previous" Label="Правки и удаления" Context="old">
+                    @{ var updated = next.GetValueOrDefault(old.Id); }
+                    <p><b>@old.Id</b> · @old.Title → @(updated?.Title ?? "удалено")
+                        @if (old.Parent != updated?.Parent) { <span> · родитель @(old.Parent ?? "—") → @(updated?.Parent ?? "—")</span> }
+                    </p>
+                    <SpecificationRows Items="@(Edges(old).Except(updated == null ? [] : Edges(updated)).ToArray())" Label="Разрывы" Context="lost">
+                        <div>Удаляется связь @lost</div>
+                    </SpecificationRows>
+                    @if (updated != null)
+                    {
+                        <details><summary>Сравнить содержимое</summary><pre>@SpecJson.Export(new(1, [old]))</pre><pre>@SpecJson.Export(new(1, [updated]))</pre></details>
+                    }
+                </SpecificationRows>
+                <SpecificationRows Items="change.Added" Label="Новые узлы" Context="id">
+                    <div>+ @id · @next[id].Title</div>
+                </SpecificationRows>
+                <h3>Влияние на задачи и тесты</h3>
+                <SpecificationRows Items="impact" Label="Затронутые узлы" Context="id">
+                    @{
+                        var prev = graph.Nodes.GetValueOrDefault(id);
+                        var after = next.GetValueOrDefault(id);
+                        var affectedTasks = (prev?.TaskIds ?? []).Union(after?.TaskIds ?? []);
+                        var affectedTests = (prev?.Tests ?? []).Union(after?.Tests ?? []).ToArray();
+                    }
+                    <div>
+                        <code>@(impact.Length <= 100 || selected?.Id == id ? change.PathTo(id) : id)</code> · @string.Join(", ", affectedTasks)
+                        <SpecificationRows Items="affectedTests" Label="Связанные тесты" Context="test">
+                            <span> · @test.Test — требует проверки</span>
+                        </SpecificationRows>
+                    </div>
+                </SpecificationRows>
+                <div class="toolbar">
+                    <button class="btn btn-primary" id="spec-apply" @onclick="Apply" disabled="@saving">Сохранить</button>
+                    <button class="btn" @onclick="() => preview = null">Отменить</button>
+                </div>
+            </section>
+        }
+        <div class="spec-layout">
+            <aside class="panel">
+                <div class="toolbar">
+                    <strong>Дерево · @filtered.Length</strong>
+                    <button class="btn" id="spec-new" @onclick="() => Choose(null)">+ Новый узел</button>
+                </div>
+                <input id="spec-search" type="search" aria-label="Поиск" placeholder="ID, текст, задача или тег" @bind="query" @bind:event="oninput" @bind:after="ResetPage" />
+                <div class="spec-filter">
+                    <select aria-label="Тип узла" @bind="kindFilter" @bind:after="ResetPage">
+                        <option value="">Все типы</option>
+                        @foreach (var k in Enum.GetValues<SpecKind>()) { <option value="@k">@Label(k)</option> }
+                    </select>
+                    <select aria-label="Фильтр по статусу" @bind="statusFilter" @bind:after="ResetPage">
+                        <option value="">Все статусы</option>
+                        @foreach (var s in Enum.GetValues<SpecStatus>()) { <option value="@s">@Label(s)</option> }
+                    </select>
+                </div>
+                <nav aria-label="Дерево спецификаций">
+                    @foreach (var item in filtered.Skip(currentPage * 100).Take(100))
+                    {
+                        var n = item.Node;
+                        <button class="spec-row" data-spec-id="@n.Id" aria-current="@(selected == n ? "true" : "false")"
+                                style="padding-left:@(8 + 12 * Math.Min(8, item.Depth))px" @onclick="() => Choose(n)">
+                            <small>@Label(n.Kind) · @n.Id</small><br />@n.Title
+                        </button>
+                    }
+                </nav>
+                @if (filtered.Length > 100)
+                {
+                    <div class="toolbar">
+                        <button class="btn" disabled="@(currentPage == 0)" @onclick="() => page--">←</button>
+                        @(currentPage + 1) / @((filtered.Length + 99) / 100)
+                        <button class="btn" disabled="@((currentPage + 1) * 100 >= filtered.Length)" @onclick="() => page++">→</button>
+                    </div>
+                }
+            </aside>
+
+            <div>
+                @if (selected is { } node)
+                {
+                    var version = state.Versions[node.Id];
+                    var edges = Neighbours(node).ToArray();
+                    <section class="panel">
+                        <div class="toolbar">
+                            <span class="badge badge-agent">@node.Id</span>
+                            <span>@Label(node.Status) · редакция @version.Revision · версия проверки @version.CheckRevision</span>
+                            <label><input type="checkbox" checked="@version.Reviewed" disabled="@saving"
+                                @onchange="e => Update(() => Service.SetReviewed(state.Revision, node.Id, (bool)e.Value!))" /> Просмотрено</label>
+                        </div>
+                        <h2>@node.Title</h2>
+                        @if (!string.IsNullOrEmpty(node.Text)) { <div class="spec-md">@((MarkupString)AgentMarkdown.Render(node.Text))</div> }
+                        @foreach (var tag in node.Tags) { <span class="badge">@tag</span> }
+                        <h3>Граф связей</h3>
+                        @if (edges.Length == 0) { <p class="muted">У узла пока нет соседей.</p> }
+                        else
+                        {
+                            <div class="spec-edges">
+                                @foreach (var edge in edges.Skip(99 * neighboursPage).Take(99))
+                                {
+                                    <button class="btn" @onclick="() => Choose(graph.Nodes[edge.Target])">
+                                        <small>@edge.Edge → @edge.Target</small><br />@graph.Nodes[edge.Target].Title
+                                    </button>
+                                }
+                            </div>
+                            @if (edges.Length > 99)
+                            {
+                                <button class="btn" disabled="@(neighboursPage == 0)" @onclick="() => neighboursPage--">←</button>
+                                <button class="btn" disabled="@((neighboursPage + 1) * 99 >= edges.Length)" @onclick="() => neighboursPage++">→</button>
+                            }
+                        }
+                        @foreach (var task in node.TaskIds)
+                        {
+                            @if (cards.TryGetValue(task, out var card))
+                            {
+                                <p><a href="@($"/tasks/{task}")">@task · @card.Title</a> · @card.Status</p>
+                            }
+                            else { <p role="alert">@task · задача удалена или заменена</p> }
+                        }
+                        @foreach (var test in node.Tests)
+                        {
+                            var check = checks.GetValueOrDefault((node.Id, test));
+                            <p><b>@test.Test</b> · @test.TaskId · для сравнения выбран @test.File<br />
+                                @if (check != null && !Stale)
+                                {
+                                    <span class="@(check.Passed ? "badge-ok" : "badge-rate")">@(check.Passed ? "" : "Требует проверки · ")@check.Reason · сверено @check.CheckedAt.ToLocalTime().ToString("G")</span>
+                                }
+                                else { <span>Требует проверки</span> }
+                            </p>
+                        }
+                    </section>
+                }
+
+                <section class="panel" @key="editorKey">
+                    <h2>@(selected == null ? "Новый узел" : "Редактор")</h2>
+                    <div class="spec-form">
+                        <label>ID<input id="spec-id" disabled="@(selected != null)" @bind="nodeId" /></label>
+                        <label>Тип<select id="spec-kind" disabled="@(selected != null)" @bind="kind">
+                            @foreach (var k in Enum.GetValues<SpecKind>()) { <option value="@k">@Label(k)</option> }
+                        </select></label>
+                        <label>Статус<select id="spec-status" @bind="status">
+                            @foreach (var s in Enum.GetValues<SpecStatus>()) { <option value="@s">@Label(s)</option> }
+                        </select></label>
+                        <label class="spec-wide">Название<input id="spec-title" @bind="title" /></label>
+                        <label class="spec-wide">Текст Markdown<textarea id="spec-text" rows="4" @ref="textInput">@selected?.Text</textarea></label>
+                        <label>Родитель<input id="spec-parent" @bind="parent" placeholder="ID" /></label>
+                        <label>Зависит от<input id="spec-depends" @bind="depends" placeholder="ID через запятую" /></label>
+                        <label>Реализует<input id="spec-implements" @bind="implementsText" placeholder="ID требований" /></label>
+                        <label>Ссылки<input id="spec-references" @bind="references" /></label>
+                        <label>Теги<input id="spec-tags" @bind="tags" placeholder="По запятой или массив JSON" /></label>
+                        <label>Задачи<input id="spec-tasks" @bind="tasks" placeholder="T-1, T-2" /></label>
+                        @if (kind == SpecKind.Criterion)
+                        {
+                            <label class="spec-wide">Обязательные тесты · по одному в строке
+                                <textarea id="spec-tests" @bind="tests" placeholder="T-1 | tests/A.cs | B.Wait"></textarea>
+                            </label>
+                        }
+                    </div>
+                    <div class="toolbar">
+                        <button id="spec-preview" class="btn btn-primary" disabled="@saving" @onclick='() => Plan("edit")'>Предпросмотр</button>
+                        @if (selected != null)
+                        {
+                            <button id="spec-delete" class="btn btn-danger" disabled="@saving" @onclick='() => Plan("delete")'>Удалить узел</button>
+                        }
+                    </div>
+                </section>
+            </div>
+        </div>
+
+        <section class="panel">
+            <h2>История проверок</h2>
+            <p class="muted">Выбранный файл переносится для сравнения. Полное имя теста сверяется по TRX независимо от файла.</p>
+            <SpecificationRows Items="state.Attempts" Label="Попытки" Context="attempt">
+                <details @key="attempt.Id">
+                    <summary>@attempt.Started.ToLocalTime().ToString("G") · @attempt.Test.TaskId · @attempt.Test.Test · @Outcome(attempt)</summary>
+                    <p>Для сравнения выбран @attempt.Test.File · версия задачи @attempt.TaskRevision · завершено @attempt.Finished?.ToLocalTime().ToString("G")</p>
+                    <SpecificationRows Items="@(attempt.Criteria.ToArray())" Label="Критерии" Context="entry">
+                        <span class="badge">@entry.Key · версия @entry.Value</span>
+                    </SpecificationRows>
+                    @if (attempt.Inputs is { } inputs)
+                    {
+                        <pre>База @inputs.Base
+Задача @inputs.Task
+Исполнитель @inputs.Agent</pre>
+                    }
+                    @if (!attempt.Regressed.IsEmpty)
+                    {
+                        <p role="alert">Ранее проходили, теперь не прошли или отсутствуют · @string.Join(", ", attempt.Regressed)</p>
+                    }
+                </details>
+            </SpecificationRows>
+        </section>
+
+        <section class="panel">
+            <h2>История изменений</h2>
+            <SpecificationRows Items="state.Changes" Label="Редакции" Context="changeEntry">
+                <details @key="changeEntry.Revision" open="@(openRevision == changeEntry.Revision)">
+                    <summary @onclick:preventDefault @onclick="() => openRevision = openRevision == changeEntry.Revision ? null : changeEntry.Revision">
+                        Редакция @changeEntry.Revision · @changeEntry.At.ToLocalTime().ToString("G") · затронуто @changeEntry.Affected.Count()
+                    </summary>
+                    @if (openRevision == changeEntry.Revision)
+                    {
+                        <SpecificationRows Items="changeEntry.Added" Label="Добавлены" Context="added">
+                            <span class="badge">+ @added</span>
+                        </SpecificationRows>
+                        <SpecificationRows Items="changeEntry.Previous" Label="Предыдущие версии" Context="old">
+                            <details><summary>Было · @old.Id · @old.Title</summary>
+                                <pre>@old.Text</pre><p>@Label(old.Status) · @string.Join(", ", Edges(old))</p>
+                            </details>
+                        </SpecificationRows>
+                        @if (selected != null && changeEntry.Affected.Contains(selected.Id))
+                        {
+                            <p>Путь влияния · @changeEntry.PathTo(selected.Id)</p>
+                        }
+                        <p>Перепроверить</p>
+                        <SpecificationRows Items="@(changeEntry.Affected.Order().ToArray())" Label="Перепроверить" Context="affected">
+                            <span class="badge">@affected</span>
+                        </SpecificationRows>
+                    }
+                </details>
+            </SpecificationRows>
+        </section>
+    </section>
+}
+
+@code {
+    private long? openRevision;
+    private bool HasGap(SpecNode n) => n.ActiveCriterion && !Confirmed(n) || n.TaskIds.Any(id => !cards.ContainsKey(id))
+        || n.Kind == SpecKind.Requirement && !n.TaskIds.Any();
+
+    private void ResetPage() => page = 0;
+    private static IEnumerable<string> Edges(SpecNode node)
+    {
+        if (node.Parent != null) yield return $"родитель {node.Parent}";
+        foreach (var id in node.DependsOn) yield return $"зависит от {id}";
+        foreach (var id in node.Implements) yield return $"реализует {id}";
+        foreach (var id in node.References) yield return $"ссылка {id}";
+        foreach (var id in node.Tasks) yield return $"задача {id}";
+        foreach (var t in node.Tests) yield return $"{t.TaskId} · {t.File} · {t.Test}";
+    }
+
+    private static string Outcome(SpecAttempt a) => a.Finished == null ? "Идёт проверка или запись прервана"
+        : a.After == null ? "Отмена или ошибка" : $"{a.Before} → {a.After}";
+}
+
+<style>
+    .spec { max-width: 1360px; overflow-wrap: anywhere; }
+    .spec .toolbar h1 { margin: 0; }
+    .spec details { margin: 10px 0; padding: 8px 12px; background: var(--panel-2); border-radius: 6px; }
+    .spec summary { cursor: pointer; }
+    .spec pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .spec .spec-md img { max-width: 100%; }
+    .spec [role=alert] { color: var(--warn); }
+    .spec [role=status] { color: var(--ok); }
+    .spec .spec-metrics { gap: 20px; color: var(--muted); }
+    .spec .spec-metrics b { color: var(--text); margin-left: 4px; }
+    .spec-layout { display: grid; grid-template-columns: minmax(230px, 28%) minmax(0, 1fr); align-items: start; gap: 16px; }
+    .spec nav { max-height: 65vh; overflow-y: auto; }
+    .spec-row { border: 0; border-top: 1px solid var(--border); text-align: left; width: 100%; padding: 10px; cursor: pointer; color: inherit; background: transparent; font: inherit; }
+    .spec-row:hover, .spec-row[aria-current=true] { background: var(--panel-2); }
+    .spec-row[aria-current=true] { box-shadow: inset 3px 0 var(--accent); }
+    .spec small { color: var(--accent); }
+    .spec-form, .spec-edges, .spec-filter { margin: 12px 0; display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); }
+    .spec-filter { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .spec-edges .btn { white-space: normal; text-align: left; }
+    .spec label, .spec input:not([type=checkbox]), .spec select, .spec textarea { min-width: 0; max-width: 100%; }
+    .spec input:not([type=checkbox]), .spec select, .spec textarea { display: block; width: 100%; margin-top: 4px; }
+    .spec-wide { grid-column: 1 / -1; }
+    .spec-plan { border-color: var(--accent); }
+    .spec-plan .toolbar { margin: 16px 0 0; }
+    @@media(max-width: 930px) {
+        .spec-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
+        .spec nav { max-height: 28vh; }
+    }
+</style>
