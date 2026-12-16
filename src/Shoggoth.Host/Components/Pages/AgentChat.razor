@@ -42,7 +42,7 @@ else
               title="Состояние агента: Idle — простой; Running — идёт ход; Waiting — ждёт сообщений inbox; Dead — агент уничтожен">
             @session.Agent.State
         </span>
-        @if (Slots.QueueFor(session.Agent.Id.Value) is { } wait)
+        @if (AgentEfficiencyReport.QueueFor(Projects, Slots, session) is { } wait)
         {
             <span class="badge state-Waiting" role="status" title="Сервер @wait.ServerId · занятые слоты в число ожидающих не входят">@wait.Label</span>
         }
@@ -199,6 +199,8 @@ else
                       OnConfirm="ConfirmKillLocked"
                       OnCancel="CancelConfirmKill" />
 
+    <AgentEfficiencyPanel @key="session" Session="session" OnJump="ShowEvidence" />
+
     @* Обёртка лога: замок скролла прибит к правому нижнему углу (под
        скроллбаром) — position:absolute внутри relative-контейнера. *@
     <div class="chat-log-wrap">
@@ -219,6 +221,16 @@ else
            хирургия истории — в одном месте). *@
         @foreach (var message in conversation)
         {
+            @if (_target?.Id == message.Id)
+            {
+                <div class="efficiency-target" id="efficiency-source" role="status">
+                    Источник диагностики · сообщение №@message.Id
+                    @if (_target.Position > 0)
+                    {
+                        <span> · вызов №@_target.Position в ответе №@_target.AssistantId · @(_target.Tool ?? "инструмент")</span>
+                    }
+                </div>
+            }
             <MessageView Message="message"
                          Conversation="conversation"
                          Session="session"
@@ -227,7 +239,7 @@ else
                          EditReasoning="@editReasoning"
                          CanEditHistory="@(session is { } es && !es.Running && !es.Compacting)"
                          ShowSignatures="ShowSignatures"
-                         HideToolMessages="hideToolMessages"
+                         HideToolMessages="@(hideToolMessages && _target?.Id != message.Id && _target?.AssistantId != message.Id)"
                          OnEditReasoningInput="OnEditReasoningInput"
                          OnEditContentInput="OnEditContentInput"
                          OnSaveEdit="SaveEdit"
@@ -418,6 +430,32 @@ else
 @code {
     [Parameter] public string AgentId { get; set; } = "";
 
+    [SupplyParameterFromQuery(Name = "evidence")] private string? EvidenceKey { get; set; }
+    private EfficiencyPoint? _target;
+    private Guid _targetSession;
+    private bool _jumpPending;
+
+    private bool TargetCurrent() => session is not null && _target is not null &&
+        _targetSession == session.EfficiencySession && Projects.Active?.Supervisor.FindSession(session.Agent.Id) == session &&
+        session.EfficiencySnapshot().Contains(_target);
+
+    private void ShowEvidence(EfficiencyPoint target)
+    {
+        _targetSession = session?.EfficiencySession ?? Guid.Empty;
+        _target = target;
+        if (TargetCurrent()) _jumpPending = true;
+        else _target = null;
+    }
+
+    protected override void OnParametersSet()
+    {
+        _target = null;
+        if (session is null || EvidenceKey is not { Length: > 0 and < 90 }) return;
+        var target = session.EfficiencySnapshot().Points.FirstOrDefault(point =>
+            AgentEfficiencyPanel.Key(session, point) == EvidenceKey);
+        if (target is not null) ShowEvidence(target);
+    }
+
     private AgentSession? session;
     private string draft = "";
     private IReadOnlyList<AgentEvent> recentEvents = [];
@@ -546,6 +584,15 @@ else
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
+        if (_jumpPending)
+        {
+            _jumpPending = false;
+            if (TargetCurrent())
+            {
+                try { await JS.InvokeVoidAsync("flashMessage", "efficiency-source"); }
+                catch (JSDisconnectedException) { }
+            }
+        }
         // MULTIMODAL: Ctrl+V — paste-обработчик на поле ввода. Элемент может
         // быть пересоздан (session null↔не null) — вешаем на новый.
         await AttachPasteAsync();
@@ -618,7 +665,7 @@ else
 
         // Открыть историю с конца (QP: полная пересборка → force, независимо
         // от позиции пользователя).
-        await JS.InvokeVoidAsync("scrollToBottom", "chat-log");
+        if (!TargetCurrent()) await JS.InvokeVoidAsync("scrollToBottom", "chat-log");
     }
 
     private async Task OnDraftInput(ChangeEventArgs e)
@@ -1034,6 +1081,7 @@ else
             // Перерешаем сессию: если агента убили — страница покажет «не найден»,
             // а не мёртвый stale-образ.
             session = FindSession();
+            if (!TargetCurrent()) _target = null;
             if (session is not null)
             {
                 recentEvents = Hub.RecentEvents(session.Agent.Id);

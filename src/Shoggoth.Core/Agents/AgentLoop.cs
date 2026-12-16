@@ -103,6 +103,7 @@ public sealed class AgentLoop
             // assistant-сообщению — пер-сообщение видимость токенов (QP-паттерн
             // TokenInfo, MessageViewModel.ApplyParsed). Null — сервер не слал.
             LlmUsage? usage = null;
+            var lengthLimit = false;
 
             var started = Stopwatch.GetTimestamp();
             await foreach (var chunk in request.Llm.StreamAsync(llmRequest, cancellationToken))
@@ -152,6 +153,7 @@ public sealed class AgentLoop
                         break;
 
                     case LlmChunkKind.Final:
+                        lengthLimit |= string.Equals(chunk.FinishReason, "length", StringComparison.OrdinalIgnoreCase);
                         if (string.Equals(chunk.FinishReason, "error", StringComparison.OrdinalIgnoreCase))
                         {
                             throw new LlmStreamTruncatedException("LLM завершила генерацию с ошибкой");
@@ -201,6 +203,8 @@ public sealed class AgentLoop
                 DurationMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds,
                 Timestamp = DateTimeOffset.UtcNow,
                 PromptSnapshot = promptSnapshot,
+                Evidence = new(1, CallOutcome.Generation,
+                    RemovedDuplicates: builders.Count - toolCalls.Count, LengthLimit: lengthLimit),
                 // CHAT_STYLE_EDGES (волна 2): кто реально сгенерировал — слот
                 // и модель хода. Подпись «{модель}@{слот}» в UI; null при
                 // прямом запуске цикла (тесты) — деградация мягкая.
@@ -263,6 +267,7 @@ public sealed class AgentLoop
                             CallId = call.Id,
                             CallName = call.Name,
                             Result = $"Error: tool '{call.Name}' не разрешена профилем '{deniedProfile.Id}'",
+                            Outcome = CallOutcome.Denied,
                         });
                         continue;
                     }
@@ -278,6 +283,7 @@ public sealed class AgentLoop
                             CallId = call.Id,
                             CallName = call.Name,
                             Result = $"Error: {invalid}",
+                            Outcome = CallOutcome.InvalidArguments,
                         });
                         continue;
                     }
@@ -298,12 +304,12 @@ public sealed class AgentLoop
                         yield return e;
                     }
 
-                    AddToolResponse(request, call.Id, $"(call routed: {call.Name})");
+                    AddToolResponse(request, call.Id, $"(call routed: {call.Name})", CallOutcome.Routed);
                     for (var j = i + 1; j < toolCalls.Count; j++)
                     {
                         AddToolResponse(
                             request, toolCalls[j].Id,
-                            "(пропущено: ход завершён терминальной тулзой)");
+                            "(пропущено: ход завершён терминальной тулзой)", CallOutcome.SkippedTerminal);
                     }
 
                     yield return new TerminalToolCalledEvent(call.Name, call.ArgumentsJson);
@@ -326,7 +332,7 @@ public sealed class AgentLoop
                     {
                         AddToolResponse(
                             request, toolCalls[j].Id,
-                            "(пропущено: достигнут лимит вызовов за ход)");
+                            "(пропущено: достигнут лимит вызовов за ход)", CallOutcome.SkippedLimit);
                     }
 
                     yield return new AgentErrorEvent(
@@ -354,6 +360,7 @@ public sealed class AgentLoop
 
                 string result;
                 long? durationMs = null;
+                var deniedBy = CallOutcome.Denied;
                 var gateway = mcpSearch?.Handles(call.Name) == true;
                 if (!gateway && request.Profile is { } profile && !ToolPolicy.IsRegistryAllowed(profile, call.Name))
                 {
@@ -372,6 +379,7 @@ public sealed class AgentLoop
                     // исполняется (инвариант «рекламируется = разрешено»): модель
                     // могла вызвать её по памяти/галлюцинации. Агент подсказан путь.
                     var shelfName = shelf.ToString().ToLowerInvariant();
+                    deniedBy = CallOutcome.InactiveShelf;
                     result = $"Error: tool '{call.Name}' — полка '{shelfName}' не активна. " +
                              $"Активируй: activate_shelf(group='{shelfName}').";
                     request.Context.Failure = ToolFailure.Denied;
@@ -403,14 +411,12 @@ public sealed class AgentLoop
                         // yield, а бросок всё равно завершает ход).
                         foreach (var b in batch)
                         {
-                            AddToolResponse(
-                                request, b.CallId,
-                                ApplyOutputCap(request, b.CallName, b.Result), b.DurationMs);
+                            SaveResult(request, b);
                         }
-                        AddToolResponse(request, call.Id, "(отменено)");
+                        AddToolResponse(request, call.Id, "(отменено)", CallOutcome.Canceled);
                         for (var j = i + 1; j < toolCalls.Count; j++)
                         {
-                            AddToolResponse(request, toolCalls[j].Id, "(отменено)");
+                            AddToolResponse(request, toolCalls[j].Id, "(отменено)", CallOutcome.Canceled);
                         }
 
                         throw;
@@ -447,6 +453,16 @@ public sealed class AgentLoop
                     CallName = call.Name,
                     Result = result,
                     DurationMs = durationMs,
+                    Outcome = request.Context.Failure switch
+                    {
+                        ToolFailure.Denied => deniedBy,
+                        ToolFailure.Timeout => CallOutcome.Timeout,
+                        ToolFailure.ExitCode => CallOutcome.ExitCode,
+                        _ when !gateway && request.ToolRegistry is null => CallOutcome.MissingRegistry,
+                        _ when !gateway && !toolGroups.ContainsKey(call.Name) => CallOutcome.UnknownTool,
+                        ToolFailure.Operation => CallOutcome.Operation,
+                        _ => CallOutcome.None,
+                    },
                 });
                 toolCallsExecuted++;
 
@@ -462,6 +478,7 @@ public sealed class AgentLoop
                             CallId = toolCalls[j].Id,
                             CallName = toolCalls[j].Name,
                             Result = $"(пропущено: ошибка {call.Name}, tool_call_id={call.Id})",
+                            Outcome = CallOutcome.SkippedFailure,
                         });
                     }
 
@@ -494,9 +511,7 @@ public sealed class AgentLoop
                     // завершается броском.
                     foreach (var b in batch)
                     {
-                        AddToolResponse(
-                            request, b.CallId,
-                            ApplyOutputCap(request, b.CallName, b.Result), b.DurationMs);
+                        SaveResult(request, b);
                     }
                     throw;
                 }
@@ -553,8 +568,9 @@ public sealed class AgentLoop
     /// - каппинг никогда не бросает: сбой сохранения не ломает ход (вывод как есть);
     /// - SaveAttachment нет (тесты/прямой запуск) — вывод остаётся полным.
     /// </summary>
-    private static string ApplyOutputCap(AgentLoopRequest request, string toolName, string result)
+    private static string ApplyOutputCap(AgentLoopRequest request, string toolName, string result, out OutputReceipt? output)
     {
+        output = null;
         var caps = request.ToolOutputCaps;
         if (caps is not { Enabled: true } || toolName == ToolNames.ReadFile)
         {
@@ -583,9 +599,11 @@ public sealed class AgentLoop
             }
 
             var lines = result.Split('\n').Length;
-            return result[..cut]
+            var preview = result[..cut]
                 + $"\n\n[Вывод обрезан — полный ({result.Length / 1024} КБ, {lines} строк) сохранён в файл.]"
                 + $"\n<attachment path=\"{path}\">";
+            output = OutputReceipt.FromSave(path, result, preview);
+            return preview;
         }
         catch
         {
@@ -606,8 +624,7 @@ public sealed class AgentLoop
     {
         foreach (var b in batch)
         {
-            var capped = ApplyOutputCap(request, b.CallName, b.Result);
-            AddToolResponse(request, b.CallId, capped, b.DurationMs);
+            var capped = SaveResult(request, b);
             yield return new ToolCallFinishedEvent(b.CallName, capped, b.DurationMs);
         }
     }
@@ -616,20 +633,33 @@ public sealed class AgentLoop
     /// сливается после приклейки диагностики.</summary>
     private sealed class BatchResult
     {
+        public required CallOutcome Outcome { get; init; }
         public required string CallId { get; init; }
         public required string CallName { get; init; }
         public required string Result { get; set; }
         public long? DurationMs { get; init; }
     }
 
+    private static string SaveResult(AgentLoopRequest request, BatchResult result)
+    {
+        var saved = ApplyOutputCap(request, result.CallName, result.Result, out var output);
+        AddToolResponse(request, result.CallId, saved, result.Outcome, result.DurationMs, result.Result.Length, output);
+        return saved;
+    }
+
     private static void AddToolResponse(
         AgentLoopRequest request,
         string toolCallId,
         string content,
-        long? durationMs = null) => AddToConversation(request, new ChatMessage
+        CallOutcome outcome,
+        long? durationMs = null,
+        int? originalChars = null,
+        OutputReceipt? output = null) => AddToConversation(request, new ChatMessage
         {
             Id = request.MessageIds.Next++,
             Role = ChatRole.Tool,
+            Evidence = new(1, outcome, originalChars ?? content.Length, content.Length),
+            OutputReceipt = output,
             ToolCallId = toolCallId,
             Content = content,
             DurationMs = durationMs,

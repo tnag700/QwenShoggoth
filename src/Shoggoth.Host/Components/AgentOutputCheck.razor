@@ -1,0 +1,114 @@
+@implements IDisposable
+@inject ProjectRegistry Projects
+
+<div class="efficiency-output">
+    @if (Outputs.Count > 1)
+    {
+        <select class="efficiency-select" aria-label="Результат для проверки"
+                value="@Selected.Id" @onchange="Select" disabled="@Busy">
+            @foreach (var output in Outputs)
+            {
+                <option value="@output.Id">Сообщение №@output.Id</option>
+            }
+        </select>
+    }
+    else
+    {
+        <span class="muted">Сообщение №@Selected.Id</span>
+    }
+    <input class="efficiency-query" maxlength="256" type="search" autocomplete="off" spellcheck="false"
+           placeholder="Фраза для поиска (необязательно)" aria-label="Фраза без регулярных выражений"
+           @bind="_query" @bind:event="oninput" @bind:after="ClearResult" disabled="@Busy" />
+    @if (Busy)
+    {
+        <button type="button" class="btn btn-xs" @onclick="Cancel">Отменить проверку</button>
+    }
+    else
+    {
+        <button type="button" class="btn btn-xs efficiency-check" @onclick="CheckAsync">Проверить вложение</button>
+    }
+    @if (_result is { } result)
+    {
+        <div class="efficiency-check-result" role="status" data-status="@result.Status">
+            @if (result.Lines is { } lines)
+            {
+                <strong>SHA-256 совпадает · строк @lines.</strong>@(" ")
+                @if (result.Matches is { } matches)
+                {
+                    <span>Строк с совпадениями @matches.</span>@(" ")
+                    @if (result.Numbers.Count > 0)
+                    {
+                        <span>Номера строк @string.Join(", ", result.Numbers).</span>@(" ")
+                    }
+                }
+            }
+            @result.Advice
+        </div>
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public ProjectContainer Project { get; set; } = null!;
+    [Parameter, EditorRequired] public AgentSession Session { get; set; } = null!;
+    [Parameter, EditorRequired] public IReadOnlyList<EfficiencyPoint> Outputs { get; set; } = [];
+    [Parameter] public CancellationToken Lifetime { get; set; }
+
+    private EfficiencyPoint? _selection;
+    private OutputVerification? _result;
+    private string _query = "";
+    private CancellationTokenSource? _operation;
+    private bool Busy => _operation is not null;
+    private EfficiencyPoint Selected => _selection ?? Outputs[0];
+
+    protected override void OnParametersSet()
+    {
+        if (_selection is not null && !Outputs.Contains(_selection)) Reset(null);
+    }
+
+    private void Select(ChangeEventArgs args)
+    {
+        if (int.TryParse(args.Value?.ToString(), out var id))
+            Reset(Outputs.FirstOrDefault(point => point.Id == id));
+    }
+
+    private void Reset(EfficiencyPoint? selection)
+    {
+        Cancel();
+        _operation = null;
+        _selection = selection;
+        _result = null;
+        _query = "";
+    }
+
+    private void ClearResult() => _result = null;
+    private void Cancel() => _operation?.Cancel();
+
+    private bool Current(EfficiencyPoint target) => !Lifetime.IsCancellationRequested &&
+        Projects.Active == Project && Project.Supervisor.FindSession(Session.Agent.Id) == Session &&
+        target == Selected && Session.EfficiencySnapshot().Contains(target);
+
+    private async Task CheckAsync()
+    {
+        var target = Selected;
+        if (Busy || !Current(target)) return;
+        _selection = target;
+        var query = _query;
+        _query = "";
+        _result = null;
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(Lifetime);
+        _operation = operation;
+        try
+        {
+            var result = await new EfficiencyOutputCheck(Project).RunAsync(
+                Session.Agent.Id.Value, target.Output, query, operation.Token);
+            if (_operation == operation && Current(target))
+                _result = operation.IsCancellationRequested ? new("canceled", "Проверка отменена.") : result;
+        }
+        finally
+        {
+            if (_operation == operation) _operation = null;
+        }
+    }
+
+    public void Dispose() => Reset(null);
+}

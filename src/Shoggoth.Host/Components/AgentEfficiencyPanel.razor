@@ -1,0 +1,197 @@
+@implements IDisposable
+@inject LiveHub Hub
+@inject SlotManager Slots
+@inject ProjectRegistry Projects
+@inject NavigationManager Navigation
+@inject IConfiguration Configuration
+
+@if (Current && _report is { } report)
+{
+    <section class="agent-efficiency" aria-label="Диагностика агента">
+        <header>
+            <strong>Диагностика</strong>
+            <span class="muted">@report.Sample</span>
+        </header>
+        @if (_wait is not null)
+        {
+            <div class="efficiency-wait" role="status">Сейчас · @_wait</div>
+        }
+        @if (_expired)
+        {
+            <div role="status">Источник изменился. Переход отменён.</div>
+        }
+        @foreach (var finding in report.Findings.Take(_expanded ? report.Findings.Count : Preview))
+        {
+            <div class="efficiency-finding">
+                <div>
+                    <span class="muted">@(finding.Hypothesis ? "Гипотеза" : "Факт") · </span>
+                    <strong>@finding.Title</strong> · @finding.Detail
+                    <div>@Advice(finding)</div>
+                </div>
+                <button type="button" class="btn btn-xs efficiency-jump"
+                        @onclick="() => JumpAsync(finding.Target)">К сообщению №@finding.Target.Id</button>
+                @if (finding.Outputs is { Count: > 0 } outputs)
+                {
+                    <AgentOutputCheck @key="finding.Target" Project="_owner!" Session="Session" Outputs="outputs"
+                                      Lifetime="_stop.Token" />
+                }
+            </div>
+        }
+        @if (report.Findings.Count > Preview)
+        {
+            <button type="button" class="btn btn-xs" aria-expanded="@_expanded" @onclick="() => _expanded = !_expanded">
+                @(_expanded ? "Свернуть" : $"Показать ещё {report.Findings.Count - Preview}")
+            </button>
+        }
+        @if (report.Findings.Count == 0)
+        {
+            <div class="muted">@(report.Measured ? "В доступных замерах нет срабатываний." : "В этом окне нет замеров.")</div>
+        }
+        <div class="efficiency-turns muted">
+            Сохранённые ходы · @(_turns?.Detail ?? "Чтение…")
+            @if (_turns?.Warning == true)
+            {
+                <span>Противоречивые записи пропущены.</span>
+            }
+            @if (_turns?.Count > 0)
+            {
+                <span>Сверьте время и исход ходов. Запись может отставать.</span>
+            }
+        </div>
+    </section>
+}
+
+@code {
+    [Parameter, EditorRequired] public AgentSession Session { get; set; } = null!;
+    [Parameter] public EventCallback<EfficiencyPoint> OnJump { get; set; }
+
+    private readonly CancellationTokenSource _stop = new();
+    private ProjectContainer? _owner;
+    private AgentEfficiencyReport? _report;
+    private string? _wait;
+    private TurnEvidence? _turns;
+    private int _request;
+    private bool _pending;
+    private bool _expired;
+    private bool _expanded;
+    private int Preview => OnJump.HasDelegate ? 3 : 2;
+    private bool _wasRunning;
+    private bool _hypotheses;
+    private bool Current => !_stop.IsCancellationRequested && _owner is not null &&
+        Projects.Active == _owner && _owner.Supervisor.FindSession(Session.Agent.Id) == Session;
+
+    protected override void OnInitialized()
+    {
+        if (!Configuration.GetValue("AgentEfficiency:Enabled", true)) return;
+        _owner = Projects.Active;
+        if (!Current) return;
+        _hypotheses = Configuration.GetValue("AgentEfficiency:Hypotheses", false);
+        _wasRunning = Session.Running;
+        Hub.Changed += Changed;
+        Projects.ActiveChanged += ProjectChanged;
+        _wait = ReadWait();
+        _report = AgentEfficiencyReport.Build(Session.EfficiencySnapshot(), _hypotheses);
+        _ = WatchAsync(_stop.Token);
+    }
+
+    private string? ReadWait() => AgentEfficiencyReport.Wait(
+        AgentEfficiencyReport.QueueFor(Projects, Slots, Session), Session.WaitingForSlot);
+
+    private string Advice(EfficiencyFinding finding)
+    {
+        if (finding.Target.Evidence.Outcome == CallOutcome.Denied &&
+            _owner!.Supervisor.Profiles.TryGetValue(Session.Agent.ProfileId, out var profile))
+            return AgentEfficiencyReport.CheckPolicy(finding.Target, profile) ?? finding.Advice;
+        return finding.Advice;
+    }
+
+    private void ProjectChanged() => _ = InvokeAsync(() =>
+    {
+        if (Projects.Active != _owner && !_stop.IsCancellationRequested)
+        {
+            _stop.Cancel();
+            StateHasChanged();
+        }
+    });
+
+    private void Changed() => _ = InvokeAsync(() =>
+    {
+        if (!Current) return;
+        var wait = ReadWait();
+        if (wait != _wait)
+        {
+            _wait = wait;
+            StateHasChanged();
+        }
+        _wasRunning |= Session.Running;
+        if (_pending) return;
+        _pending = true;
+        _ = RefreshAsync(_stop.Token);
+    });
+
+    // Один таймер на пачку. Снимаем состояние на правой границе, поэтому
+    // последнее событие попадает в отчёт, даже если новых событий не будет.
+    private async Task RefreshAsync(CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(250, token);
+            _pending = false;
+            if (!Current) return;
+            _report = AgentEfficiencyReport.Build(Session.EfficiencySnapshot(), _hypotheses);
+            StateHasChanged();
+            if (_wasRunning && !Session.Running)
+            {
+                _wasRunning = false;
+                await ReadTurnsAsync(true, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private async Task WatchAsync(CancellationToken token)
+    {
+        try
+        {
+            await ReadTurnsAsync(true, token);
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+            while (await timer.WaitForNextTickAsync(token) && Current)
+                await ReadTurnsAsync(false, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private async Task ReadTurnsAsync(bool refresh, CancellationToken token)
+    {
+        var request = ++_request;
+        var result = await TurnEvidenceReader.For(_owner!).ReadAsync(Session.Agent.Id.Value, token, refresh);
+        if (!Current || _request != request || result == _turns) return;
+        _turns = result;
+        StateHasChanged();
+    }
+
+    private async Task JumpAsync(EfficiencyPoint target)
+    {
+        if (!Current || !Session.EfficiencySnapshot().Contains(target))
+        {
+            _expired = true;
+            return;
+        }
+        _expired = false;
+        if (OnJump.HasDelegate)
+            await OnJump.InvokeAsync(target);
+        else
+            Navigation.NavigateTo($"/agents/{Uri.EscapeDataString(Session.Agent.Id.Value)}/chat?evidence={Key(Session, target)}");
+    }
+
+    public static string Key(AgentSession session, EfficiencyPoint point) =>
+        $"{session.EfficiencySession:N}-{point.AssistantId}-{point.Position}-{point.Id}";
+
+    public void Dispose()
+    {
+        Hub.Changed -= Changed;
+        Projects.ActiveChanged -= ProjectChanged;
+        _stop.Cancel();
+        _stop.Dispose();
+    }
+}

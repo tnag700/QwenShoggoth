@@ -1,0 +1,31 @@
+.agent-efficiency {
+    flex: none;
+    max-height: min(15rem, 26vh);
+    overflow: auto;
+    overflow-wrap: anywhere;
+    margin: .4rem 0;
+    padding: .5rem .75rem;
+    border: 1px solid var(--border);
+    border-radius: .5rem;
+    line-height: 1.45;
+    font-size: .85rem;
+    font-variant-numeric: tabular-nums;
+}
+
+header, .efficiency-finding {
+    display: flex;
+    align-items: baseline;
+    gap: .35rem .7rem;
+    flex-wrap: wrap;
+}
+
+.efficiency-finding {
+    justify-content: space-between;
+    padding: .45rem 0;
+    border-top: 1px solid var(--border);
+}
+
+.efficiency-finding > div { flex: 1 1 17rem; }
+
+.efficiency-wait, .efficiency-finding strong { color: var(--accent); }
+.efficiency-turns { font-size: .8rem; }

@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Shoggoth.Core.Llm;
 
 namespace Shoggoth.Core.Chat;
@@ -46,7 +47,18 @@ public sealed class ChatMessage
     /// Null также у плейсхолдеров (маршрутизация/лимиты/отмена) — тулз
     /// не исполнялся.
     /// </summary>
+    [JsonConverter(typeof(DurationConverter))]
     public long? DurationMs { get; set; }
+
+    /// <summary>Локальные измерения истории. В протокол LLM не входят.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonConverter(typeof(EvidenceConverter))]
+    public MessageEvidence? Evidence { get; set; }
+
+    /// <summary>Только для реально сохранённого AutoCap. Тег из текста не разбираем.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonConverter(typeof(OutputReceiptConverter))]
+    public OutputReceipt? OutputReceipt { get; set; }
 
     /// <summary>
     /// Расход токенов генерации этого сообщения (assistant; из Final-чанка).

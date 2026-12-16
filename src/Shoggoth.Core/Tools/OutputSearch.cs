@@ -36,15 +36,21 @@ public sealed class OutputSearch(IAgentStore store) : ITool
             .OrderDescending(StringComparer.Ordinal).Take(100).ToArray();
     }
 
-    public string? Resolve(string agent, string input)
+    public static bool IsAttachmentName(string? name) => name is not null && Name.IsMatch(name);
+
+    public string? Resolve(string agent, string input) => Resolve(agent, input, MaxBytes, out _);
+
+    public string? Resolve(string agent, string input, int limit, out bool tooLarge)
     {
+        tooLarge = false;
         var name = Path.GetFileName(input);
-        if (!Name.IsMatch(name) || DirectoryFor(agent) is not { } dir) return null;
+        if (!IsAttachmentName(name) || DirectoryFor(agent) is not { } dir) return null;
         var path = Path.Combine(dir, name);
         if (input != name && input != path) return null;
         var info = new FileInfo(path);
-        return info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint) && info.Length <= MaxBytes
-            ? path : null;
+        if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) return null;
+        tooLarge = info.Length > Math.Min(limit, MaxBytes);
+        return tooLarge ? null : path;
     }
 
     public Task<string> ExecuteAsync(string argumentsJson, ToolContext context, CancellationToken cancellationToken = default)

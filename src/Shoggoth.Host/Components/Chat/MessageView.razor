@@ -39,9 +39,10 @@ else if (Message.Role == ChatRole.Tool)
     @* TOOL_VISIBILITY волна 1: читаемый summary (имя тулзы + статус вместо
        слепого ID), подсветка провала с автораскрытием, «развернуть»/ридер/
        копирование, cross-link на вызов. *@
-    var call = FindCallByResult(Message.ToolCallId);
+    var pair = ToolMessagePair.ByResult(Conversation, Message);
+    var call = pair?.Call;
     var status = ToolResult.Classify(Message.Content);
-    var callOwner = FindCallOwner(Message.ToolCallId);
+    var callOwner = pair?.Owner;
     <div class="chat-message role-tool" id="msg-@Message.Id">
         @if (MetaText is { } toolMeta)
         {
@@ -152,20 +153,22 @@ else
            (HiddenInToolMode). *@
         @if (!HideToolMessages)
         {
-            @foreach (var call in Message.ToolCalls)
+            @for (var index = 0; index < Message.ToolCalls.Count; index++)
             {
+                var call = Message.ToolCalls[index];
+                var pair = ToolMessagePair.ByCall(Conversation, Message, index);
                 @* TOOL_VISIBILITY волна 1: читаемый summary (ключевой аргумент
                    вместо голого имени) + ссылка на результат, если он в разговоре. *@
                 <details class="tool-call tool-@call.Name">
                     <summary>@CallSummaryText(call)</summary>
                     <pre>@ToolCallText.UnescapeForDisplay(call.ArgumentsJson)</pre>
                 </details>
-                @if (FindResultForCall(call.Id) is { } result)
+                @if (pair?.Result is { } result)
                 {
                     <button class="tool-link" @onclick="() => FlashAsync(result.Id)"
                             title="Прокрутить к результату этого вызова">↓ результат</button>
                 }
-                @if (FindSpawnedChild(call) is { } spawned)
+                @if (FindSpawnedChild(pair) is { } spawned)
                 {
                     <a class="spawn-link" href="@($"/agents/{spawned.Id.Value}/chat")"
                        title="@($"Открыть чат воркера {spawned.Session.Agent.Name} (состояние: {spawned.Session.Agent.State})")">
@@ -363,16 +366,9 @@ else
     /// Живой воркер из результата spawn_agent: воркер мёртв/не найден —
     /// ссылки нет, тулза сама по себе.
     /// </summary>
-    private (AgentId Id, AgentSession Session)? FindSpawnedChild(ToolCall call)
+    private (AgentId Id, AgentSession Session)? FindSpawnedChild(ToolMessagePair? pair)
     {
-        if (call.Name != "spawn_agent")
-        {
-            return null;
-        }
-
-        var result = Conversation.FirstOrDefault(m =>
-            m.Role == ChatRole.Tool && m.ToolCallId == call.Id);
-        if (result is null || !TryParseSpawnedAgentId(result.Content, out var childId))
+        if (pair?.Call.Name != "spawn_agent" || !TryParseSpawnedAgentId(pair.Result.Content, out var childId))
         {
             return null;
         }
@@ -412,7 +408,7 @@ else
 
     private ReaderOverlay.ReaderView ResultReaderView => new(
         Session?.Agent.Name ?? "чат",
-        FindCallByResult(Message.ToolCallId)?.Name ?? "результат",
+        ToolMessagePair.ByResult(Conversation, Message)?.Call.Name ?? "результат",
         Message.Content);
 
     /// <summary>Summary вызова: «→ shell(git status)»; без аргументов — «→ shell».</summary>
@@ -430,54 +426,6 @@ else
         call is null
             ? $"← результат ({Message.ToolCallId})"
             : $"← {call.Name} · {ToolResult.Label(status)}";
-
-    /// <summary>Вызов, на который этот tool-ответ (для читаемого summary).</summary>
-    private ToolCall? FindCallByResult(string? resultCallId)
-    {
-        if (string.IsNullOrEmpty(resultCallId))
-        {
-            return null;
-        }
-
-        foreach (var message in Conversation)
-        {
-            foreach (var call in message.ToolCalls)
-            {
-                if (call.Id == resultCallId)
-                {
-                    return call;
-                }
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>Сообщение-владелец вызова (для cross-link «↑ вызов»).</summary>
-    private ChatMessage? FindCallOwner(string? resultCallId)
-    {
-        if (string.IsNullOrEmpty(resultCallId))
-        {
-            return null;
-        }
-
-        foreach (var message in Conversation)
-        {
-            foreach (var call in message.ToolCalls)
-            {
-                if (call.Id == resultCallId)
-                {
-                    return message;
-                }
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>Результат tool-вызова в разговоре (для ссылки «↓ результат»).</summary>
-    private ChatMessage? FindResultForCall(string callId) =>
-        Conversation.FirstOrDefault(m => m.Role == ChatRole.Tool && m.ToolCallId == callId);
 
     /// <summary>Скролл к сообщению + короткая подсветка (cross-link вызов↔результат).</summary>
     private async Task FlashAsync(int messageId) =>

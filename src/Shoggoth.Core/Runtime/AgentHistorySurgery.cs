@@ -93,6 +93,9 @@ public sealed class AgentHistorySurgery
 
             message.Content = content;
             message.Reasoning = string.IsNullOrWhiteSpace(reasoning) ? null : reasoning;
+            message.Evidence = null;
+            message.OutputReceipt = null;
+            message.DurationMs = null;
         }
 
         _store?.SaveHistory(agentId.Value, session.ConversationSnapshot());

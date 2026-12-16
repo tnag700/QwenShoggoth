@@ -27,6 +27,9 @@ namespace Shoggoth.Core.Runtime;
 /// <summary>Сессия агента: профиль + разговор + inbox + состояние хода.</summary>
 public sealed class AgentSession
 {
+    // Маркер ссылки живёт ровно столько, сколько этот экземпляр сессии.
+    public Guid EfficiencySession { get; } = Guid.NewGuid();
+
     public required Agent Agent { get; init; }
 
     internal TurnJournal Turns { get; } = new();
@@ -104,6 +107,14 @@ public sealed class AgentSession
         lock (ConversationGate)
         {
             return Conversation.ToList();
+        }
+    }
+
+    public EfficiencyHistory EfficiencySnapshot()
+    {
+        lock (ConversationGate)
+        {
+            return EfficiencyHistory.Capture(Conversation);
         }
     }
 

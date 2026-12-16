@@ -1,0 +1,14 @@
+.efficiency-output {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    flex: 1 1 100%;
+    gap: .4rem;
+}
+.efficiency-query {
+    flex: 1 1 17rem;
+    min-width: 0;
+    max-width: 28rem;
+}
+.efficiency-check-result { flex-basis: 100%; }
+.efficiency-check-result strong { color: var(--accent); }

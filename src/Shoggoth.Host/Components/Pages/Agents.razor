@@ -152,7 +152,7 @@ else
                             процессы: @detachedCount
                         </a>
                     }
-                    @if (Slots.QueueFor(session.Agent.Id.Value) is { } wait)
+                    @if (AgentEfficiencyReport.QueueFor(Projects, Slots, session) is { } wait)
                     {
                         <span class="badge state-Waiting" role="status" title="Сервер @wait.ServerId · занятые слоты в число ожидающих не входят">@wait.Label</span>
                     }
@@ -291,6 +291,7 @@ else
                 @if (!isCollapsed)
                 {
                     <div class="agent-body">
+                        <AgentEfficiencyPanel @key="session" Session="session" />
                         <div class="agent-mini">
                             @foreach (var message in LastMessages(session))
                             {
@@ -926,7 +927,7 @@ else
     private SlotChipView? SlotChip(AgentSession session)
     {
         var lease = Slots.Usage.List().FirstOrDefault(l => l.AgentId == session.Agent.Id.Value);
-        if (lease is not null)
+        if (lease is not null && AgentEfficiencyReport.OwnsSlot(Projects, session))
         {
             var slot = lease.Capacity >= 2 && lease.SlotIndex >= 0
                 ? $"[{lease.SlotIndex}]"
