@@ -1,0 +1,79 @@
+@using System.Text
+@inject IJSRuntime JS
+
+<details class="panel">
+    <summary>Воспроизвести локальную очередь</summary>
+    <p>Меняйте число мест (capacity), добавляйте запросы (acquire, номер и приоритет),
+        отменяйте запрос (cancel) и освобождайте место (release). Отмена уже выданной аренды возвращает место.
+        Ожидаемые выдачи задаются в expected, остаток аренд в active.</p>
+    <p class="muted">Отдельная очередь без подключения к шлюзу. До 256 действий и 64 КиБ.</p>
+    <label>Импорт JSON <InputFile OnChange="Load" accept=".json" /></label>
+    <textarea aria-label="Сценарий очереди" disabled="@busy" rows="10" style="width:100%"
+              @key="revision" @ref="editor" @onkeydown="Reset" @onpaste="Reset" @ondrop="Reset" @oncut="Reset"
+              maxlength="@(QueueReplay.MaxBytes + 1)" value="@source"></textarea>
+    <button class="btn" disabled="@busy" @onclick="Run">Проверить очередь</button>
+    <button class="btn" disabled="@busy" @onclick="Example">Вернуть пример</button>
+    @if (error is not null)
+    {
+        <p role="alert">@error</p>
+    }
+    @if (result is not null)
+    {
+        <p role="status">@(result.Matches ? "Совпадает" : "Расхождение")
+            @if (result.Mismatch is int n) { <span> · выдача №@n</span> }
+            · выданы [@string.Join(", ", result.Grants)] · аренд @result.Active (ожидалось @result.ExpectedActive)
+        </p>
+        <a download="queue-case.json" href="@Download(result.Json)">Скачать сценарий</a>
+    }
+</details>
+
+@code {
+    private string source = QueueReplay.Example;
+    private ElementReference editor;
+    private int revision;
+    private bool busy;
+    private string? error;
+    private QueueReplay? result;
+    private static string Download(string json) =>
+        "data:application/json;base64," + Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
+
+    private void Reset() { error = null; result = null; }
+    private void Example() { source = QueueReplay.Example; revision++; Reset(); }
+    private Task Run() => CheckAsync(null);
+    private Task Load(InputFileChangeEventArgs e) => CheckAsync(e.File);
+
+    private async Task CheckAsync(IBrowserFile? file)
+    {
+        if (busy) return;
+        busy = true;
+        Reset();
+        try
+        {
+            if (file is not null)
+            {
+                await using var stream = file.OpenReadStream(QueueReplay.MaxBytes);
+                using var reader = new StreamReader(stream, new UTF8Encoding(false, true));
+                source = await reader.ReadToEndAsync();
+                revision++;
+            }
+            else
+            {
+                // Большой JSON не должен целиком попадать в событие SignalR.
+                await using var module = await JS.InvokeAsync<IJSObjectReference>("import",
+                    "./Components/QueueReplayPanel.razor.js");
+                await using var text = await module.InvokeAsync<IJSStreamReference>("readScenario", editor);
+                if (text.Length > QueueReplay.MaxBytes) throw new JsonException();
+                await using var stream = await text.OpenReadStreamAsync(QueueReplay.MaxBytes);
+                using var reader = new StreamReader(stream, new UTF8Encoding(false, true));
+                source = await reader.ReadToEndAsync();
+            }
+            result = await QueueReplay.RunAsync(source);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or DecoderFallbackException)
+        {
+            error = "Проверьте размер, версию, операции и номера заявок в JSON.";
+        }
+        catch (OperationCanceledException) { error = "Превышено время проверки."; }
+        finally { busy = false; }
+    }
+}
