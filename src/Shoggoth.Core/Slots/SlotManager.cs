@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Shoggoth.Core.Llm;
 
@@ -710,7 +711,7 @@ public sealed partial class SlotManager
                 {
                     try
                     {
-                        await AcquireSlotAsync(cancellationToken);
+                        await AcquireSlotAsync(request.Observation, cancellationToken);
                         if (_agentId is not null)
                         {
                             _manager.Usage.Acquire(_agentId, _serverId, _gate.Capacity);
@@ -729,7 +730,7 @@ public sealed partial class SlotManager
             }
             else
             {
-                await AcquireSlotAsync(cancellationToken);
+                await AcquireSlotAsync(request.Observation, cancellationToken);
                 if (_agentId is not null)
                 {
                     _manager.Usage.Acquire(_agentId, _serverId, _gate.Capacity);
@@ -743,7 +744,12 @@ public sealed partial class SlotManager
             // синхронно на вызове StreamAsync (тогда finally обязан отработать).
             using var remoteWait = _gateway && _agentId is not null
                 ? new GatewayWait(_manager, _serverId, _agentId) : null;
-            if (remoteWait is not null) request = request with { ReportGatewayPosition = remoteWait.Update };
+            if (remoteWait is not null)
+            {
+                Action<int?> report = remoteWait.Update;
+                if (request.Observation is { } observation) report += observation.GatewayPosition;
+                request = request with { ReportGatewayPosition = report };
+            }
             var completed = false;
             Exception? streamError = null;
             IAsyncEnumerator<LlmChunk>? enumerator = null;
@@ -753,6 +759,7 @@ public sealed partial class SlotManager
                 // переключить маршрут. Уже начатый поток не прерываем.
                 if (!_manager.RouteAllows(_serverId))
                     throw new InvalidOperationException("Маршрут изменён. Выберите сервер заново.");
+                request.Observation?.Dispatch(_serverId, request.Model, _gateway);
                 try
                 {
                     enumerator = _inner
@@ -854,7 +861,7 @@ public sealed partial class SlotManager
         /// Аренда слота с таймаутом ожидания (волна 2, P2-6): насыщенный
         /// endpoint не должен вешать ход вечно — отказ с понятной ошибкой.
         /// </summary>
-        private async Task AcquireSlotAsync(CancellationToken cancellationToken)
+        private async Task AcquireSlotAsync(GenerationObservation? observation, CancellationToken cancellationToken)
         {
             using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             waitCts.CancelAfter(_manager.SlotWaitTimeout);
@@ -864,9 +871,17 @@ public sealed partial class SlotManager
                 // Регистрация синхронна. Уведомляем UI вне обоих локов и только
                 // при реальном ожидании, включая снятие по отмене или тайм-ауту.
                 bool queued = !admission.IsCompleted;
+                var started = queued ? Stopwatch.GetTimestamp() : 0;
                 if (queued) _manager.NotifyQueueChanged();
                 try { await admission; }
-                finally { if (queued) _manager.NotifyQueueChanged(); }
+                finally
+                {
+                    if (queued)
+                    {
+                        observation?.LocalWait(Stopwatch.GetElapsedTime(started));
+                        _manager.NotifyQueueChanged();
+                    }
+                }
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {

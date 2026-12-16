@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using Shoggoth.Core.Chat;
 using Shoggoth.Core.Compaction;
+using Shoggoth.Core.Runtime;
 using Shoggoth.Core.Security;
 using Shoggoth.Core.Storage;
 using Shoggoth.Core.Todo;
@@ -14,7 +15,7 @@ namespace Shoggoth.Infrastructure.Storage;
 /// в строку), перезаписываются целиком атомарно (AtomicFile). Битые строки
 /// пропускаются, битый state.json → null (§16.16).
 /// </summary>
-public sealed class FileAgentStore : IAgentStore
+public sealed class FileAgentStore : IAgentStore, ITurnTraceStore
 {
     private readonly JsonFileStore _store;
     private readonly object _gate = new();
@@ -39,6 +40,8 @@ public sealed class FileAgentStore : IAgentStore
     private const string InboxFileName = "inbox.jsonl";
     private const string LayersFileName = "layers.json";
     private const string TodoFileName = "todo.json";
+    private const string TurnsFileName = "turns.json";
+    private const int TurnsVersion = 1;
 
     public FileAgentStore(JsonFileStore store) => _store = store;
 
@@ -46,6 +49,42 @@ public sealed class FileAgentStore : IAgentStore
     public bool IsClosed => _store.IsClosed;
 
     private static string AgentDir(string agentId) => Path.Combine(AgentFileNames.AgentsDir, agentId);
+
+    public IReadOnlyList<TurnTrace> LoadTurns(string agentId)
+    {
+        using var document = _store.Read<JsonDocument>(Path.Combine(AgentDir(agentId), TurnsFileName));
+        if (document is null) return [];
+        var root = document.RootElement;
+        // Ранние локальные снимки содержали только массив. Не затираем
+        // неизвестную версию файла при запуске более старого приложения.
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            if (!root.TryGetProperty("Version", out var version) || version.GetInt32() != TurnsVersion)
+                throw new InvalidDataException("Неизвестная версия сводок ходов");
+            root = root.GetProperty("Turns");
+        }
+        return root.Deserialize<TurnTrace[]>(JsonFileStore.Options) ?? [];
+    }
+
+    public void SaveTurns(string agentId, IReadOnlyList<TurnTrace> turns)
+    {
+        if (IsClosed) return;
+        // AtomicFile при блокировке может перезаписать файл неатомарно. Здесь
+        // пропускаем запись без пауз, сохраняя целым предыдущий снимок.
+        var path = ResolveAgentPath(agentId, TurnsFileName);
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            var snapshot = new { Version = TurnsVersion, Turns = turns };
+            File.WriteAllText(temp, JsonSerializer.Serialize(snapshot, JsonFileStore.CompactOptions));
+            File.Move(temp, path, overwrite: true);
+        }
+        catch
+        {
+            File.Delete(temp);
+            throw;
+        }
+    }
 
     public AgentStateRecord? LoadState(string agentId)
     {

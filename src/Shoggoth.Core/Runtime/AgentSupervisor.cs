@@ -27,6 +27,10 @@ public sealed class AgentSession
 {
     public required Agent Agent { get; init; }
 
+    internal TurnJournal Turns { get; } = new();
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyList<TurnTrace> RecentTurns => Turns.Recent;
+
     /// <summary>
     /// Профиль агента. Подтягивается в начале каждого хода из реестра
     /// (DESIGN §16.1: правка в UI действует со СЛЕДУЮЩЕГО хода, волна 2, P3-22).
@@ -1514,16 +1518,19 @@ public sealed class AgentSupervisor
         // Kill между TryBeginTurn и регистрацией CTS был невидим для CancelTurn
         // (волна 2, P3-10): проверяем Killed под тем же локом, что и Kill. Либо
         // CancelTurn catches зарегистрированный CTS, либо мы здесь видим Killed.
+        TurnRecorder trace;
         lock (session)
         {
-            if (session.Killed || _paused)
+            if (session.Killed || _paused || linkedCts.IsCancellationRequested)
             {
                 return new TurnOutcome { Canceled = true };
             }
 
             session.Agent.State = AgentState.Running;
+            trace = new TurnRecorder(id.Value, session.Agent.CurrentTaskId);
         }
 
+        session.Turns.Publish(_store as ITurnTraceStore, trace.Start);
         try
         {
             // Профиль подтягивается в начале хода (DESIGN §16.1: правка в UI
@@ -1575,7 +1582,11 @@ public sealed class AgentSupervisor
                 turnLease,
                 () => session.Agent.ServerId ?? session.Profile.ServerId,
                 session.Agent.SlotPriority,
-                session.Agent.Id.Value) { SessionReasoningEffort = session.ReasoningEffortOverride };
+                session.Agent.Id.Value)
+            {
+                SessionReasoningEffort = session.ReasoningEffortOverride,
+                BeginGeneration = trace.BeginGeneration
+            };
 
             var request = BuildLoopRequest(
                 session,
@@ -1588,6 +1599,8 @@ public sealed class AgentSupervisor
             // сообщений) и записать фолбэк/LastServerId (та же анти-спам-логика,
             // что и на старте хода).
             migrator.OnMigrated = endpoint => OnTurnMigrated(session, request, endpoint);
+            request.OnEmptyRetry = trace.EmptyRetried;
+            request.OnToolMeasured = trace.ToolFinished;
 
             // Overflow-retry строго один (DESIGN §16.1, волна 2, P2-5): 400 с
             // сигнатурой переполнения контекста → принудительная компакция →
@@ -1660,6 +1673,7 @@ public sealed class AgentSupervisor
                     // отдельный клиент встал бы в очередь за ним до таймаута).
                     await _compactionCoordinator.ForceCompactAsync(
                         session, linkedCts.Token, migrator);
+                    trace.OverflowRetried();
                 }
                 catch (Exception ex) when (IsRetryableTurnError(ex)
                     && CanRetryTurn(serverRetries, retryStartedAt, retryPolicy)
@@ -1675,15 +1689,18 @@ public sealed class AgentSupervisor
                     retryStartedAt ??= DateTimeOffset.UtcNow;
                     session.SetWaitingForSlot(true);
                     SafeEvents.Invoke(SessionsChanged, OnEventError);
+                    var pauseStarted = Stopwatch.GetTimestamp();
                     try
                     {
                         await Task.Delay(TurnRetryBackoff(serverRetries, retryPolicy), linkedCts.Token);
                     }
                     finally
                     {
+                        trace.RetryPaused(Stopwatch.GetElapsedTime(pauseStarted));
                         session.SetWaitingForSlot(false);
                         SafeEvents.Invoke(SessionsChanged, OnEventError);
                     }
+                    trace.ServerRetried();
 
                     // Отмена во время ожидания: Task.Delay кинет
                     // OperationCanceledException — она уйдёт во внешний catch
@@ -1801,18 +1818,7 @@ public sealed class AgentSupervisor
                 }
             }
 
-            if (_store is not null)
-            {
-                PersistHistory(session);
-                lock (session)
-                {
-                    // Пока писалась история, Kill мог успеть записать Dead.
-                    if (!session.Killed)
-                    {
-                        _store.SaveState(ToRecord(session));
-                    }
-                }
-            }
+            PersistTurn(session, outcome, trace, stopwatch);
 
             // Уведомление спавнера об отказе (FAILURE_NOTIFICATION): ошибка не
             // должна умирать внутри сессии — финальный текст маршрутизируется
@@ -1833,6 +1839,31 @@ public sealed class AgentSupervisor
         }
 
         return outcome;
+    }
+
+    private void PersistTurn(AgentSession session, TurnOutcome outcome, TurnRecorder trace, Stopwatch stopwatch)
+    {
+        // TurnEnded закрывает лишь поток UI. Ошибку сохранения передаём вызывающему как прежде.
+        var status = TurnStatus.HistoryFailed;
+        try
+        {
+            if (_store is not null)
+            {
+                PersistHistory(session);
+                status = TurnStatus.StateFailed;
+                lock (session)
+                {
+                    // Пока писалась история, Kill мог успеть записать Dead.
+                    if (!session.Killed) _store.SaveState(ToRecord(session));
+                }
+            }
+            status = outcome.Canceled ? TurnStatus.Canceled
+                : outcome.Error is null ? TurnStatus.Succeeded : TurnStatus.Failed;
+        }
+        finally
+        {
+            session.Turns.Publish(_store as ITurnTraceStore, trace.Finish(status, stopwatch.Elapsed, outcome.Canceled));
+        }
     }
 
     // — Политика ошибок хода (DIRECTOR_PROTOCOL волна 4, issue #48) —————————
@@ -2663,6 +2694,7 @@ public sealed class AgentSupervisor
                 LastReport = record.LastReport,
             };
 
+            session.Turns.Restore(_store as ITurnTraceStore, record.Id);
             var pending = _store.LoadInbox(record.Id);
             if (pending.Count > 0)
             {

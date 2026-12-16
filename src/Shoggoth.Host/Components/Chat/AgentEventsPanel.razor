@@ -2,6 +2,76 @@
    ошибки. Вынесено из AgentChat.razor (аудит: разрез бог-страницы — панель
    связна и только отображает события). *@
 
+<details class="events-block" open="@TurnsOpen">
+    <summary>Последние ходы (@Turns.Count)</summary>
+    @if (Turns.Count == 0)
+    {
+        <p class="muted">Сводок пока нет.</p>
+    }
+    else
+    {
+        <p class="muted">Показаны наблюдаемые интервалы. Они могут пересекаться. Время работы GPU неизвестно.</p>
+        <ul class="event-list">
+            @foreach (var turn in Turns)
+            {
+                var expanded = selectedId == turn.Id;
+                <li @key="turn.Id" style="display: block; overflow-wrap: anywhere">
+                    <button class="btn" aria-expanded="@(expanded ? "true" : "false")"
+                            @onclick="() => selectedId = expanded ? null : turn.Id">
+                        @turn.StartedAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") · @Status(turn)
+                        @if (turn.Canceled && turn.Outcome != TurnStatus.Canceled)
+                        {
+                            <span> · Отменён</span>
+                        }
+                        @if (turn.DurationMs.HasValue)
+                        {
+                            <span> · @Elapsed(turn.DurationMs)</span>
+                        }
+                        @if (turn.TaskId is not null)
+                        {
+                            <span> · @turn.TaskId</span>
+                        }
+                    </button>
+                    @if (expanded)
+                    {
+                        <p>Агент @turn.AgentId · Ход <code>@turn.Id</code></p>
+                        @if (turn.Outcome != TurnStatus.Incomplete)
+                        {
+                            <p>Генераций @turn.GenerationCount · Попыток отправки @turn.Attempts · Символов @turn.OutputChars
+                                · Вызовов инструментов @turn.ToolCount · Время инструментов @Elapsed(turn.ToolMs)</p>
+                            <p>Повторы · сервер или слот @turn.ServerRetries · сеть @turn.NetworkRetries
+                                · переназначение после 409 @turn.AddressedRetries
+                                · переполнение контекста @turn.OverflowRetries · пустой ответ @turn.EmptyRetries</p>
+                            <p>Локальная очередь — @Elapsed(turn.LocalWaitMs) · Очередь шлюза — @Elapsed(turn.GatewayWaitMs)
+                                · Паузы перед повтором — @Elapsed(turn.RetryWaitMs)</p>
+                            @if (turn.Generations.Count == 0)
+                            {
+                                <span class="muted">Данных о маршрутах нет.</span>
+                            }
+                            else
+                            {
+                                @if (turn.GenerationCount > turn.Generations.Count)
+                                {
+                                    <span class="muted">Сохранены последние @turn.Generations.Count генераций.</span>
+                                }
+                                <ol start="@(turn.GenerationCount - turn.Generations.Count + 1)">
+                                    @foreach (var generation in turn.Generations)
+                                    {
+                                        <li style="display: list-item">
+                                            @Route(generation) · @Elapsed(generation.DurationMs) · Попыток @generation.Attempts
+                                            · Токены вход/выход @(generation.PromptTokens?.ToString() ?? "—")/@(generation.CompletionTokens?.ToString() ?? "—")
+                                        </li>
+                                    }
+                                </ol>
+                            }
+                        }
+                    }
+                </li>
+            }
+        </ul>
+    }
+</details>
+
 <details class="events-block" open="@Open">
     <summary title="Последние события агента (кольцевой буфер): ходы, tool-вызовы, ошибки">
         Последние события (@Events.Count)
@@ -22,6 +92,32 @@
 </details>
 
 @code {
+    [Parameter] public IReadOnlyList<TurnTrace> Turns { get; set; } = [];
+    [Parameter] public bool TurnsOpen { get; set; }
+
+    private Guid? selectedId;
+
+    private static string Status(TurnTrace turn) => turn.Outcome switch
+    {
+        TurnStatus.Succeeded => "Завершён",
+        TurnStatus.Canceled => "Отменён",
+        TurnStatus.Failed => "Ошибка хода",
+        TurnStatus.HistoryFailed => "Ошибка сохранения истории",
+        TurnStatus.StateFailed => "Ошибка сохранения состояния",
+        _ => turn.Active ? "Выполняется" : "Незавершён"
+    };
+
+    private static string Elapsed(double? ms) => ms switch
+    {
+        null => "нет данных",
+        >= 1000 => $"{ms / 1000:0.##} с",
+        _ => $"{ms:0.#} мс"
+    };
+
+    private static string Route(GenerationTrace generation) => generation.ServerId is null
+        ? "Маршрут не наблюдался"
+        : $"{(generation.Gateway ? "Шлюз" : "Напрямую")} · {generation.ServerId} · {generation.Model ?? "модель неизвестна"}";
+
     /// <summary>Последние события (кольцевой буфер от LiveHub).</summary>
     [Parameter] public IReadOnlyList<AgentEvent> Events { get; set; } = [];
 

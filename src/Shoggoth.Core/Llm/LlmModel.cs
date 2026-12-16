@@ -10,6 +10,9 @@ public sealed record LlmRequest
     [System.Text.Json.Serialization.JsonIgnore]
     public Action<int?>? ReportGatewayPosition { get; init; }
 
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal GenerationObservation? Observation { get; init; }
+
     public required IReadOnlyList<ChatMessage> Messages { get; init; }
 
     /// <summary>
@@ -19,6 +22,10 @@ public sealed record LlmRequest
     public string? Model { get; init; }
 
     public IReadOnlyList<ToolDefinition> Tools { get; init; } = [];
+
+    // Метаданные адресной отправки. Не передаются на сервер.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal Action<string, string, TimeSpan, TimeSpan>? ReportDispatch { get; init; }
 
     public double Temperature { get; init; } = 0.2;
 

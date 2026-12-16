@@ -51,6 +51,7 @@ public sealed class MigratingTurnClient : ILlmClient
     public Action<ServerEndpoint>? OnMigrated { get; set; }
 
     public string? SessionReasoningEffort { get; init; }
+    internal Func<GenerationObservation>? BeginGeneration { get; init; }
 
     /// <summary>
     /// Аренда, которую ход держит СЕЙЧАС (после миграции — новая). Ход
@@ -62,6 +63,7 @@ public sealed class MigratingTurnClient : ILlmClient
         LlmRequest request,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        using var observation = BeginGeneration?.Invoke();
         var lease = MigrateIfNeeded();
 
         // Модель/зрение — из endpoint'а аренды: до миграции они совпадают с
@@ -76,8 +78,11 @@ public sealed class MigratingTurnClient : ILlmClient
         // Только теперь известна фактическая модель. Повторный выбор не наследует семплер старой.
         var profile = _slots.ModelProfiles.Find(lease.Endpoint);
         if (profile is not null) request = profile.Apply(request, lease.Endpoint, SessionReasoningEffort);
+        if (observation is not null)
+            request = request with { Observation = observation, ReportDispatch = observation.Addressed };
         await foreach (var chunk in lease.Client.StreamAsync(request, cancellationToken))
         {
+            observation?.Observe(chunk);
             yield return chunk;
         }
     }

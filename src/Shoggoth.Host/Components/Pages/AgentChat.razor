@@ -162,6 +162,8 @@ else
                     <button @onclick="() => { repeatsOpen = !repeatsOpen; CloseChatMenu(); }">Повторяющиеся вызовы</button>
                     <button @onclick="ToggleFilesPanel"
                             title="Показать/скрыть панель файлов рабочего каталога агента">Файлы агента</button>
+                    <button @onclick="ToggleTurnsPanel"
+                            title="Показать или скрыть сводки ходов">Последние ходы</button>
                     <button @onclick="ToggleEventsPanel"
                             title="Показать/скрыть ленту последних событий агента">Последние события</button>
                     <hr />
@@ -409,7 +411,8 @@ else
     }
 
     @* Последние события: логика в AgentEventsPanel (аудит: разрез бог-страницы). *@
-    <AgentEventsPanel Events="recentEvents" Open="eventsOpen" />
+    <AgentEventsPanel Events="recentEvents" Open="eventsOpen"
+                      Turns="session.RecentTurns" TurnsOpen="turnsOpen" />
 }
 
 @code {
@@ -443,6 +446,7 @@ else
     private bool repeatsOpen;
     private bool filesOpen;
     private bool eventsOpen;
+    private bool turnsOpen;
 
     // Замок скролла чата (scroll.js): 🔒 — чат перемещается вниз на каждом
     // НОВОМ сообщении; 🔓 — свободный скролл, авто-перемещений нет.
@@ -690,6 +694,12 @@ else
     private void ToggleFilesPanel()
     {
         filesOpen = !filesOpen;
+        chatMenuOpen = false;
+    }
+
+    private void ToggleTurnsPanel()
+    {
+        turnsOpen = !turnsOpen;
         chatMenuOpen = false;
     }
 

@@ -27,6 +27,7 @@ public sealed class AgentLoop
         var mcpSearch = McpToolSearch.ForTurn(request);
         var toolCallsExecuted = 0;
         var emptyRerolls = 0; // волна 4: счётчик рероллов пустого ответа.
+        var retryingEmptyAnswer = false;
 
         // TOOL_SHELVES: имя → группа тулз для гейта исполнения (снапшот реестра
         // на старте хода; тулзы без группы — Core, гейт их не касается).
@@ -93,6 +94,9 @@ public sealed class AgentLoop
             var content = new StringBuilder();
             var reasoning = new StringBuilder();
             var builders = new SortedDictionary<int, ToolCallBuilder>();
+
+            if (retryingEmptyAnswer) request.OnEmptyRetry?.Invoke();
+            retryingEmptyAnswer = false;
 
             // Расход токенов этой итерации (Final-чанк): пришиваем к
             // assistant-сообщению — пер-сообщение видимость токенов (QP-паттерн
@@ -181,6 +185,7 @@ public sealed class AgentLoop
                 }
 
                 emptyRerolls++;
+                retryingEmptyAnswer = true;
                 continue; // реролл: тот же разговор, пустое сообщение не добавлено.
             }
 
@@ -414,10 +419,11 @@ public sealed class AgentLoop
                         // чтобы не оставить tool_call без ответа.
                         result = request.Context.Fail($"Error: {ex.Message}");
                     }
-                    finally
-                    {
-                        durationMs = sw.ElapsedMilliseconds;
-                    }
+
+                    // При отмене следующего вызова FlushBatch не пришлёт событие.
+                    // Фиксируем завершённый замер здесь, до буферизации и заглушек.
+                    durationMs = sw.ElapsedMilliseconds;
+                    request.OnToolMeasured?.Invoke(durationMs.Value);
                 }
 
                 // ROSLYN.md: результат буферизуется — диагностика приклеится к

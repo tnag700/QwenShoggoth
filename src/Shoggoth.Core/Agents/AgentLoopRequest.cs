@@ -29,6 +29,9 @@ public sealed class AgentLoopRequest
     /// <summary>LLM-клиент (уже разрешён через SlotManager).</summary>
     public required ILlmClient Llm { get; init; }
 
+    internal Action? OnEmptyRetry { get; set; }
+    internal Action<long>? OnToolMeasured { get; set; }
+
     /// <summary>
     /// Имя модели с выбранного endpoint'а (D-10, волна 4). Null — серверная
     /// дефолтная модель. Set (не init): горячая смена сервера посредине хода

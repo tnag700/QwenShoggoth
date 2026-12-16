@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 namespace Shoggoth.Core.Llm;
@@ -68,9 +69,15 @@ public sealed class RetryingLlmClient : ILlmClient, ITokenCounter
             }
 
             // Экспоненциальный бэкофф и новая попытка.
-            await Task.Delay(
-                TimeSpan.FromMilliseconds(_baseDelay.TotalMilliseconds * Math.Pow(2, attempt - 1)),
-                cancellationToken);
+            var started = Stopwatch.GetTimestamp();
+            try
+            {
+                await Task.Delay(
+                    TimeSpan.FromMilliseconds(_baseDelay.TotalMilliseconds * Math.Pow(2, attempt - 1)),
+                    cancellationToken);
+            }
+            finally { request.Observation?.RetryPaused(Stopwatch.GetElapsedTime(started)); }
+            request.Observation?.NetworkRetried();
         }
     }
 
