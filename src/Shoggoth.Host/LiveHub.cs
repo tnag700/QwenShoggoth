@@ -1,5 +1,6 @@
 using Shoggoth.Core.Agents;
 using Shoggoth.Core.Board;
+using Shoggoth.Core.Events;
 using Shoggoth.Core.Projects;
 using Shoggoth.Core.Runtime;
 using Shoggoth.Core.Todo;
@@ -32,8 +33,11 @@ public sealed class LiveHub : IDisposable
     private readonly object _gate = new();
     private readonly Dictionary<AgentId, List<AgentEvent>> _recent = new();
     private readonly Dictionary<AgentId, StreamState> _streams = new();
-    private readonly Dictionary<AgentId, DateTime> _lastStreamRaise = new();
+    private bool _disposed;
     private readonly ProjectRegistry? _projects;
+    private readonly TimeProvider _clock = TimeProvider.System;
+    private ProjectContainer? _attachedProject;
+    public event Action<ProjectContainer>? CanvasChanged;
     private AgentSupervisor? _supervisor;
     private KanbanService? _kanban;
     private TodoService? _todos;
@@ -48,6 +52,7 @@ public sealed class LiveHub : IDisposable
 
     private sealed class StreamState
     {
+        public CanvasRefresh? Notifications;
         public System.Text.StringBuilder Content { get; } = new();
         public System.Text.StringBuilder Reasoning { get; } = new();
 
@@ -75,8 +80,11 @@ public sealed class LiveHub : IDisposable
     /// <summary>
     /// Прямой конструктор (тесты): фиксированный набор сервисов без реестра.
     /// </summary>
-    public LiveHub(AgentSupervisor supervisor, KanbanService kanban, TodoService todos)
-        => Attach(supervisor, kanban, todos);
+    public LiveHub(AgentSupervisor supervisor, KanbanService kanban, TodoService todos, TimeProvider? clock = null)
+    {
+        _clock = clock ?? TimeProvider.System;
+        Attach(supervisor, kanban, todos);
+    }
 
     /// <summary>
     /// Продакшен-конструктор (PROJECTS.md, волна 2): подписки следуют за
@@ -104,13 +112,14 @@ public sealed class LiveHub : IDisposable
     {
         lock (_gate)
         {
+            _attachedProject = container;
             Attach(container?.Supervisor, container?.Kanban, container?.Todos);
 
             // Смена проекта: буферы старого проекта чистим (id агентов
             // глобально уникальны, но копить их вечно — память).
             _recent.Clear();
+            foreach (var state in _streams.Values) state.Notifications?.Dispose();
             _streams.Clear();
-            _lastStreamRaise.Clear();
         }
     }
 
@@ -195,7 +204,7 @@ public sealed class LiveHub : IDisposable
 
     /// <summary>
     /// Убрать буферы агентов, которых больше нет в сессиях (убиты): иначе
-    /// _recent/_streams/_lastStreamRaise растут всю жизнь процесса.
+    /// _recent/_streams растут всю жизнь процесса.
     /// </summary>
     private void PruneDeadAgents()
     {
@@ -216,15 +225,8 @@ public sealed class LiveHub : IDisposable
             {
                 if (!alive.Contains(key))
                 {
+                    _streams[key].Notifications?.Dispose();
                     _streams.Remove(key);
-                }
-            }
-
-            foreach (var key in _lastStreamRaise.Keys.ToList())
-            {
-                if (!alive.Contains(key))
-                {
-                    _lastStreamRaise.Remove(key);
                 }
             }
         }
@@ -302,23 +304,21 @@ public sealed class LiveHub : IDisposable
 
     private void AppendStream(AgentId agentId, string text, bool reasoning)
     {
-        StreamState? state;
+        CanvasRefresh notifications;
         lock (_gate)
         {
-            state = GetOrCreateStream(agentId);
+            if (_disposed) return;
+            var state = GetOrCreateStream(agentId);
 
             // Счётчик символов/с: сэмпл на каждый фрагмент + обрезка окна.
             state.RateSamples.Add((DateTimeOffset.UtcNow, text.Length));
             TrimRateSamples(state);
             (reasoning ? state.Reasoning : state.Content).Append(text);
 
-            if (!TryThrottleStreamRaise(agentId))
-            {
-                return;
-            }
+            notifications = Notifications(agentId, state);
         }
 
-        StreamChanged?.Invoke(agentId);
+        notifications.Request();
     }
 
     /// <summary>
@@ -327,19 +327,17 @@ public sealed class LiveHub : IDisposable
     /// </summary>
     private void AppendToolOutput(AgentId agentId, string chunk)
     {
-        StreamState? state;
+        CanvasRefresh notifications;
         lock (_gate)
         {
-            state = GetOrCreateStream(agentId);
+            if (_disposed) return;
+            var state = GetOrCreateStream(agentId);
             state.ToolOutput.Append(chunk);
 
-            if (!TryThrottleStreamRaise(agentId))
-            {
-                return;
-            }
+            notifications = Notifications(agentId, state);
         }
 
-        StreamChanged?.Invoke(agentId);
+        notifications.Request();
     }
 
     private StreamState GetOrCreateStream(AgentId agentId)
@@ -353,25 +351,28 @@ public sealed class LiveHub : IDisposable
         return state;
     }
 
-    /// <summary>Троттлинг: true — пора поднять StreamChanged (не чаще раз в StreamThrottle на агента).</summary>
-    private bool TryThrottleStreamRaise(AgentId agentId)
+    private CanvasRefresh Notifications(AgentId id, StreamState state)
     {
-        var now = DateTime.UtcNow;
-        if (_lastStreamRaise.TryGetValue(agentId, out var last)
-            && now - last < StreamThrottle)
+        if (state.Notifications is not null) return state.Notifications;
+        CanvasRefresh? source = null;
+        var owner = _attachedProject;
+        source = new CanvasRefresh(StreamThrottle, () =>
         {
-            return false;
-        }
-
-        _lastStreamRaise[agentId] = now;
-        return true;
+            lock (_gate)
+            {
+                if (_disposed || _streams.GetValueOrDefault(id)?.Notifications != source) return;
+            }
+            SafeEvents.Invoke(StreamChanged, id);
+            if (owner is not null) SafeEvents.Invoke(CanvasChanged, owner);
+        }, _clock);
+        return state.Notifications = source;
     }
 
     private void ClearStream(AgentId agentId)
     {
         lock (_gate)
         {
-            _streams.Remove(agentId);
+            if (_streams.Remove(agentId, out var state)) state.Notifications?.Dispose();
         }
     }
 
@@ -388,6 +389,7 @@ public sealed class LiveHub : IDisposable
         {
             if (_streams.TryGetValue(agentId, out var state) && state is not null)
             {
+                // Лимит уведомлений относится к агенту и сохраняется при смене итерации.
                 state.Content.Clear();
                 state.Reasoning.Clear();
 
@@ -574,6 +576,8 @@ public sealed class LiveHub : IDisposable
 
         lock (_gate)
         {
+            _disposed = true;
+            foreach (var state in _streams.Values) state.Notifications?.Dispose();
             Detach();
         }
     }

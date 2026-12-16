@@ -28,12 +28,14 @@ public class LiveHubTests : IDisposable
     private readonly AgentSupervisor _supervisor;
     private readonly TodoService _todos;
     private readonly LiveHub _hub;
+    private readonly KanbanService _kanban;
 
     public LiveHubTests()
     {
         var store = new JsonFileStore(_root);
         var events = new FileEventLog(store);
         var kanban = new KanbanService(new JsonTaskBoard(store), events);
+        _kanban = kanban;
         _todos = new TodoService(new FileAgentStore(store), events);
         _slots = new SlotManager(
             [new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1" }],
@@ -46,6 +48,70 @@ public class LiveHubTests : IDisposable
             SystemPrompt = "Ты — исполнитель.",
         });
         _hub = new LiveHub(_supervisor, kanban, _todos);
+    }
+
+    [Fact]
+    public void TwoAgentsAndAnIterationBoundaryRespectBothRefreshIntervals()
+    {
+        var a = AgentId.New();
+        var b = AgentId.New();
+        var clock = new CanvasRefreshTests.Clock();
+        var pageClock = new CanvasRefreshTests.Clock();
+        using var hub = new LiveHub(_supervisor, _kanban, _todos, clock);
+        var paints = new List<string>();
+        var events = new List<AgentId>();
+        using var page = new CanvasRefresh(TimeSpan.FromMilliseconds(250), () =>
+            paints.Add($"{hub.GetStream(a)?.Content}/{hub.GetStream(b)?.Content}"), pageClock);
+        hub.StreamChanged += agent => { events.Add(agent); page.Request(); };
+        void Emit(AgentId id, AgentEvent e) => typeof(LiveHub)
+            .GetMethod("OnAgentEvent", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(hub, [id, e]);
+        Emit(a, new TokenEvent("A"));
+        clock.Now = pageClock.Now = 10;
+        Emit(a, new AssistantMessageEvent(new() { Role = Shoggoth.Core.Chat.ChatRole.Assistant }));
+        Emit(a, new TokenEvent("next"));
+        Emit(b, new TokenEvent("B"));
+        Assert.Equal([a,b], events);
+        clock.Tick();
+        Assert.Equal([a,b,a], events);
+        pageClock.Tick();
+        Assert.Equal(["A/", "next/B"], paints);
+        clock.Now = 110;
+        Emit(a, new TokenEvent("late"));
+        hub.Dispose();
+        clock.Tick();
+        Assert.Equal(3, events.Count);
+    }
+
+    [Fact]
+    public async Task LastToolOutputIsObservableBeforeTheToolCompletes()
+    {
+        var tool = new PausedOutput();
+        _tools.Register(tool);
+        var agent = _supervisor.Spawn("worker", "Stream");
+        _llm.EnqueueToolCall(tool.Definition.Name, "{}").EnqueueText("готово");
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var seen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _hub.StreamChanged += id =>
+        {
+            if (id == agent && _hub.GetCurrentTool(id)?.Output == "ab") seen.TrySetResult();
+        };
+        var turn = _supervisor.RunTurnAsync(agent, limit.Token);
+        try { await seen.Task.WaitAsync(TimeSpan.FromSeconds(3)); }
+        finally { tool.Resume.TrySetResult(); await turn; }
+    }
+
+    private sealed class PausedOutput : ITool
+    {
+        public ToolDefinition Definition { get; } = new() { Name = "paused", Description = "Stream" };
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<string> ExecuteAsync(string argumentsJson, ToolContext context, CancellationToken cancellationToken = default)
+        {
+            context.ReportOutput?.Invoke("a");
+            context.ReportOutput?.Invoke("b");
+            await Resume.Task.WaitAsync(cancellationToken);
+            return "ок";
+        }
     }
 
     [Fact]
