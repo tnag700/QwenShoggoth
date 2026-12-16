@@ -1,0 +1,50 @@
+<section class="events-block" aria-label="Повторяющиеся вызовы">
+    <strong>Повторяющиеся вызовы</strong>
+    <button @onclick="Refresh">Обновить</button>
+    <button @onclick="Close">Закрыть</button>
+    <p class="muted">Одинаковый вызов и сохранённый результат в трёх и более ответах подряд.
+        Это может быть обычный опрос. Показаны последние 20 серий.</p>
+    @if (runs.Count == 0)
+    {
+        <p>Совпадений в доступной истории нет.</p>
+    }
+    else if (Hidden)
+    {
+        <p>Чтобы перейти к сообщениям, включите показ инструментов в чате.</p>
+    }
+    <div style="max-height: 9rem; overflow: auto">
+        @foreach (var run in runs)
+        {
+            <button disabled="@Hidden" @onclick="() => Jump(run)">
+                Ответы №@run.First–@run.Last · совпадений @run.Count
+            </button>
+        }
+    </div>
+    @if (stale)
+    {
+        <p role="status">История изменилась. Обновите отчёт.</p>
+    }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public AgentSession Session { get; set; } = default!;
+    [Parameter] public bool Hidden { get; set; }
+    [Parameter] public EventCallback Close { get; set; }
+    [Inject] private IJSRuntime JS { get; set; } = default!;
+    private IReadOnlyList<RepeatReport.Run> runs = [];
+    private bool stale;
+
+    protected override void OnInitialized() => Refresh();
+
+    private void Refresh()
+    {
+        runs = RepeatReport.Find(Session.ConversationSnapshot());
+        stale = false;
+    }
+
+    private async Task Jump(RepeatReport.Run run)
+    {
+        stale = !run.IsCurrent(Session.ConversationSnapshot());
+        if (!stale) await JS.InvokeVoidAsync("flashMessage", $"msg-{run.First}");
+    }
+}

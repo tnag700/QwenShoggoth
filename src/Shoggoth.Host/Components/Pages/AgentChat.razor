@@ -159,6 +159,7 @@ else
                     <button @onclick="CompactAllNow" disabled="@(!CanCompact)"
                             title="@CompactAllTitle">Сжать весь контекст</button>
                     <hr />
+                    <button @onclick="() => { repeatsOpen = !repeatsOpen; CloseChatMenu(); }">Повторяющиеся вызовы</button>
                     <button @onclick="ToggleFilesPanel"
                             title="Показать/скрыть панель файлов рабочего каталога агента">Файлы агента</button>
                     <button @onclick="ToggleEventsPanel"
@@ -181,6 +182,11 @@ else
     @if (todoOpen)
     {
         <AgentTodoPanel AgentId="@AgentId" OnClose="CloseTodoPanel" />
+    }
+
+    @if (repeatsOpen)
+    {
+        <RepeatPanel @key="session" Session="session" Hidden="hideToolMessages" Close="() => repeatsOpen = false" />
     }
 
     @* TEAM_SETUP решение #5: подтверждение убийства залоченной ноды.
@@ -434,6 +440,7 @@ else
     // Кнопка-группа «Чат» и панели (открытость управляется меню; ручное
     // переключение <details> допустимо — поле синхронизируется само).
     private bool chatMenuOpen;
+    private bool repeatsOpen;
     private bool filesOpen;
     private bool eventsOpen;
 
