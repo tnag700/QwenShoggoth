@@ -718,6 +718,9 @@ class Stage32Checks(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(unique_button36(row, answer, recognize), [441.6, 306.4])
         self.assertEqual(calls, [row["png"]])
+        for name in ("Сведенин", "НАСТРОЙКИ"):
+            ambiguous = [label, settings, (name, neighbors[1][1])]
+            self.assertIsNone(unique_button36(row, answer, lambda _: ambiguous))
         for y in ("333", "800"):  # Settings and background
             self.assertIsNone(unique_button36(row, answer.replace('"y":500', '"y":' + y), recognize))
         for words in ([], [("Сведенин", label[1])], [("Сведения!", label[1])],
