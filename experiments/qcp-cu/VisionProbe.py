@@ -16,10 +16,11 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, __version__ as pillow_version
+if __name__ != "__main__" or sys.argv[1:] not in (["--observe-4-6"], ["--windows-4-6"]):
+    from PIL import Image, ImageChops, ImageDraw, ImageFont, __version__ as pillow_version
 
 HERE = Path(__file__).resolve().parent
 DEMO = HERE.parent.parent / "qcp_test_server.py"
@@ -1942,20 +1943,243 @@ class Hint42(Hint41):
         return None
 
 
+TRIALS46 = {"stable": "AA", "leave": "B", "return": "A", "aba": "BA", "burst": "BABABABA",
+            "gap": "BA", "silent": "BA", "both": "BA", "recovery": "A"}
+
+
+def desktop46(stack, name, create=False):
+    import win32service
+
+    previous = win32service.GetThreadDesktop(threading.get_native_id())
+    stack.callback(previous.Detach)  # GetThreadDesktop returns a borrowed handle.
+    # pywin32 calls CreateDesktopW / OpenDesktopW. No DESKTOP_SWITCHDESKTOP access.
+    desktop = (win32service.CreateDesktop(name, 0, 0xCF, None) if create else
+               win32service.OpenDesktop(name, 0, False, 0xCF))
+    stack.callback(desktop.CloseDesktop)
+    desktop.SetThreadDesktop()
+    stack.callback(previous.SetThreadDesktop)
+    import win32gui
+    return win32gui
+
+
+def windows46():
+    import ctypes as c
+    import uuid
+    import win32con as wc
+
+    with ExitStack() as stack:
+        name = "cu46_" + uuid.uuid4().hex
+        gui = desktop46(stack, name, create=True)
+        windows = {}
+        for label in "AB":
+            hwnd = gui.CreateWindow("STATIC", label, wc.WS_OVERLAPPEDWINDOW, 10, 10, 150, 100, 0, 0, 0, None)
+            stack.callback(gui.DestroyWindow, hwnd)
+            gui.ShowWindow(hwnd, wc.SW_SHOWNOACTIVATE)
+            windows[label] = hwnd
+
+        def activate(hwnd):
+            gui.SetActiveWindow(hwnd)
+            gui.SetFocus(hwnd)
+            gui.PumpWaitingMessages()
+            if gui.GetActiveWindow() != hwnd or gui.GetFocus() != hwnd:
+                raise RuntimeError("Synthetic window activation failed")
+
+        activate(windows["A"])
+        print(json.dumps([name, threading.get_native_id(), windows]), flush=True)
+        for line in sys.stdin:
+            sequence = line.strip()
+            if sequence not in TRIALS46.values():
+                raise ValueError("Unknown window sequence")
+            actual = []
+            for label in sequence:
+                activate(windows[label])
+                actual.append(gui.GetWindowText(gui.GetActiveWindow()))
+            # End of this synthetic batch, independent of both measured streams.
+            c.windll.user32.NotifyWinEvent(wc.EVENT_OBJECT_NAMECHANGE, c.c_void_p(gui.GetActiveWindow()), 0, 0)
+            print("".join(actual), flush=True)
+
+
+def serve46(stamp, trial):
+    tools = [{"name": "stamp", "description": "Read the current synthetic window stamp.",
+              "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+             {"name": "trial", "description": "Run an isolated window transition trial.",
+              "inputSchema": {"type": "object", "required": ["mode", "to"], "additionalProperties": False,
+                              "properties": {"mode": {"type": "string"}, "to": {"type": "string"}},
+                              "oneOf": [{"properties": {"mode": {"const": key}, "to": {"const": value}}}
+                                        for key, value in TRIALS46.items()]}}]
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if "id" not in msg:
+            continue
+        method = msg["method"]
+        response = {"jsonrpc": "2.0", "id": msg["id"]}
+        if method == "initialize":
+            response["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                                  "serverInfo": {"name": "cu-window", "version": "1"}}
+        elif method == "tools/list":
+            response["result"] = {"tools": tools}
+        elif method == "tools/call":
+            params = msg["params"] if isinstance(msg.get("params"), dict) else {}
+            args = params.get("arguments", {})
+            if params.get("name") == "stamp" and args == {}:
+                data = stamp()
+            elif params.get("name") == "trial" and any(
+                    args == {"mode": mode, "to": seq} for mode, seq in TRIALS46.items()):
+                data = trial(args["mode"], args["to"])
+            else:
+                data = None
+            if data is None:
+                response["error"] = {"code": -32602, "message": "Invalid window trial or stamp"}
+            else:
+                response["result"] = {"content": [], "structuredContent": data, "isError": False}
+        else:
+            response["error"] = {"code": -32601, "message": "Unknown method"}
+        print(json.dumps(response), flush=True)
+
+
+def watch46(child, stack):
+    import ctypes as c
+    import ctypes.wintypes as w
+    import uuid
+    import win32con as wc
+
+    def reply():
+        timeout = threading.Timer(3, child.kill)
+        timeout.start()
+        try:
+            line = child.stdout.readline()
+            if not line:
+                raise RuntimeError("Missing window process response")
+            return line.strip()
+        finally:
+            timeout.cancel()
+
+    name, tid, windows = json.loads(reply())
+    gui = desktop46(stack, name)
+    labels = {hwnd: label for label, hwnd in windows.items()}
+    user = c.WinDLL("user32", use_last_error=True)
+    event_type = c.WINFUNCTYPE(None, w.HANDLE, w.DWORD, w.HWND, w.LONG, w.LONG, w.DWORD, w.DWORD)
+
+    class ThreadInfo(c.Structure):
+        _fields_ = [("size", w.DWORD), ("flags", w.DWORD), ("active", w.HWND),
+                    ("other_windows", w.HWND * 5), ("caret", w.RECT)]
+
+    user.GetGUIThreadInfo.argtypes = [w.DWORD, c.POINTER(ThreadInfo)]
+    user.SetWinEventHook.argtypes = [w.DWORD, w.DWORD, w.HANDLE, event_type, w.DWORD, w.DWORD, w.DWORD]
+    user.SetWinEventHook.restype = w.HANDLE
+    user.UnhookWinEvent.argtypes = [w.HANDLE]
+
+    def read():
+        info = ThreadInfo(c.sizeof(ThreadInfo))
+        if not user.GetGUIThreadInfo(tid, c.byref(info)):
+            raise c.WinError(c.get_last_error())
+        return labels[info.active]
+
+    foreground, focus = wc.EVENT_SYSTEM_FOREGROUND, wc.EVENT_OBJECT_FOCUS
+    marker = wc.EVENT_OBJECT_NAMECHANGE
+    streams = {foreground: [], focus: [], marker: []}
+    hooks = {}
+
+    @event_type
+    def event(hook, code, hwnd, obj, sub, thread, tick):
+        if hwnd in labels:
+            streams[code].append(labels[hwnd])
+
+    def listen(code):
+        handle = user.SetWinEventHook(code, code, None, event, child.pid, tid, wc.WINEVENT_OUTOFCONTEXT)
+        if not handle:
+            raise c.WinError(c.get_last_error())
+        hooks[code] = handle
+
+    def stop(code):
+        if code in hooks and not user.UnhookWinEvent(hooks.pop(code)):
+            raise c.WinError(c.get_last_error())
+
+    for code in streams:
+        listen(code)
+        stack.callback(stop, code)
+    session, active, generation = uuid.uuid4().hex, read(), 0
+
+    def stamp(raw=False):
+        window = read()
+        return dict(session=session, window=window, generation=generation, valid=raw or window == active)
+
+    def trial(mode, sequence):
+        nonlocal session, active, generation
+        for stream in streams.values():
+            stream.clear()
+        if mode in ("gap", "silent", "both"):
+            stop(foreground)
+        if mode in ("gap", "both"):
+            stop(focus)
+        print(sequence, file=child.stdin, flush=True)
+        actual = reply()
+        raw = stamp(raw=True)
+        deadline = time.monotonic() + 1
+        while not streams[marker]:
+            gui.PumpWaitingMessages()
+            if not streams[marker]:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Missing synthetic batch marker")
+                time.sleep(0.001)
+        for code in streams.keys() - hooks.keys():
+            listen(code)
+        events, focused = streams[foreground], streams[focus]
+        for label in events:
+            if active != label:
+                active = label
+                generation += 1
+        if events:
+            print(json.dumps({"jsonrpc": "2.0", "method": "notifications/cu_window",
+                              "params": {"generation": generation}}), flush=True)
+        confirmed = stamp()
+        # A silent loss of BOTH streams on A -> B -> A still admits the stale stamp.
+        if mode == "gap" or events != focused or not confirmed["valid"]:
+            confirmed["valid"] = False
+            session, active, generation = uuid.uuid4().hex, confirmed["window"], 0
+        return dict(raw=raw, confirmed=confirmed, events="".join(events), focus="".join(focused), actual=actual)
+
+    serve46(stamp, trial)
+
+
+def observe46():
+    with subprocess.Popen([sys.executable, "-I", "-B", "-u", __file__, "--windows-4-6"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                          creationflags=subprocess.CREATE_NO_WINDOW) as child:
+        try:
+            with ExitStack() as stack:
+                watch46(child, stack)
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                raise
+        if child.returncode:
+            raise RuntimeError("Window process failed")
+
+
 def main():
-    if not __debug__:
-        raise RuntimeError("Run without -O so contract checks are enabled")
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--observe", action="store_true")
     mode.add_argument("--observe-3-2", action="store_true")
     mode.add_argument("--observe-4-1", action="store_true")
+    mode.add_argument("--observe-4-6", action="store_true")
+    mode.add_argument("--windows-4-6", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--self-test-2", action="store_true")
     mode.add_argument("--self-test-3", action="store_true")
     mode.add_argument("--self-test-3-2", action="store_true")
     mode.add_argument("--model-port", type=int)
     args = parser.parse_args()
+    if args.observe_4_6:
+        return observe46()
+    if args.windows_4_6:
+        return windows46()
+    if not __debug__:
+        raise RuntimeError("Run without -O so contract checks are enabled")
     if args.observe or args.observe_3_2 or args.observe_4_1:
         return observe(args.observe_3_2, args.observe_4_1)
     if args.model_port is not None and not 1 <= args.model_port <= 65535:
