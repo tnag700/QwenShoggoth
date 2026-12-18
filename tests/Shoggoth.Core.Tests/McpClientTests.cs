@@ -10,6 +10,7 @@ using Shoggoth.Core.Llm;
 using Shoggoth.Core.Mcp;
 using Shoggoth.Core.Runtime;
 using Shoggoth.Core.Slots;
+using Shoggoth.Core.Storage;
 using Shoggoth.Core.Tools;
 using Shoggoth.Infrastructure.Llm;
 using Shoggoth.Infrastructure.Storage;
@@ -132,6 +133,47 @@ public class McpClientHttpTests : IAsyncLifetime
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC",
     ];
 
+    private const string Buttons = """{"buttons":[{"id":1,"label":"Open"},{"id":2,"label":"Close"}]}""";
+    public enum ImageCase { Text, Structured, Selection, Error, Experiment }
+
+    [Theory]
+    [InlineData(ImageCase.Text, true)]
+    [InlineData(ImageCase.Text, false)]
+    [InlineData(ImageCase.Structured, true)]
+    [InlineData(ImageCase.Structured, false)]
+    [InlineData(ImageCase.Selection, true)]
+    [InlineData(ImageCase.Selection, false)]
+    [InlineData(ImageCase.Error, true)]
+    [InlineData(ImageCase.Error, false)]
+    public async Task Http_Images_Registered_V1(ImageCase scenario, bool vision)
+    {
+        var requests = await RunImageTurnsAsync(Pngs, scenario: scenario, vision: vision);
+        var tool = requests[1][^1]!;
+        Assert.Equal("tool", (string?)tool["role"]);
+        Assert.True(JsonNode.DeepEquals(tool, Assert.Single(requests[2], m => (string?)m!["role"] == "tool")));
+        Assert.Equal(["tool", "assistant", "user"], requests[2].Select(m => (string?)m!["role"]).SkipWhile(r => r != "tool"));
+        var text = tool["content"]!.GetValue<string>();
+        switch (scenario)
+        {
+            case ImageCase.Text: Assert.Equal("echo: shot", text); break;
+            case ImageCase.Structured: Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Buttons), JsonNode.Parse(text))); break;
+            case ImageCase.Error: Assert.Equal("Error: fail: boom", text); break;
+            case ImageCase.Selection:
+                Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"text":"shot"}"""), _server!.LastArguments));
+                var selection = JsonNode.Parse(text)!;
+                Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""[{"id":1},{"id":2}]"""), selection["rows"]));
+                Assert.DoesNotContain("\"label\":", selection.ToJsonString());
+                break;
+        }
+        Assert.All(requests, messages =>
+        {
+            AssertNoImages(messages);
+            Assert.DoesNotContain(messages, m => m!["content"] is JsonArray);
+            Assert.DoesNotContain(messages, m => m!["content"]!.ToString().Contains("изображение недоступно"));
+            Assert.DoesNotContain("load_image", messages.ToJsonString());
+        });
+    }
+
     [Fact]
     public async Task Http_Images_V1_KeepsOnlyText()
     {
@@ -141,24 +183,32 @@ public class McpClientHttpTests : IAsyncLifetime
         Assert.All(requests, AssertNoImages);
     }
 
-    [Fact]
-    public async Task Http_Images_Experiment_StagesPairOnceAfterTool()
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(ImageCase.Experiment, true)]
+    [InlineData(ImageCase.Experiment, false)]
+    public async Task Http_Images_Experiment_StagesPairOnceAfterTool(ImageCase? scenario, bool vision)
     {
-        var requests = await RunImageTurnsAsync(Pngs);
+        var requests = await RunImageTurnsAsync(Pngs, scenario: scenario, vision: vision);
+        if (scenario is null) Assert.False(_server!.LastResult!.ContainsKey("structuredContent"));
         AssertNoImages(requests[0]);
-        Assert.Equal(Pngs.Select(png => "data:image/png;base64," + png), ImageUrls(requests[1]));
+        if (vision)
+        {
+            Assert.Equal(Pngs.Select(png => "data:image/png;base64," + png), ImageUrls(requests[1]));
+            Assert.All(requests.Skip(1), messages => Assert.Equal(2, messages.ToJsonString().AsSpan().Count("iVBORw0KGgo")));
+        }
+        else
+            Assert.All(requests, AssertNoImages);
         var tool = requests[1][^2]!;
         Assert.Equal("tool", (string?)tool["role"]);
         Assert.Equal("echo: shot", (string?)tool["content"]);
         var injected = requests[1][^1]!;
         Assert.Equal("user", (string?)injected["role"]);
         Assert.Same(injected, Assert.Single(requests[1], m => m!["content"] is JsonArray));
-        Assert.All(requests.Skip(1), messages => Assert.Equal(2, messages.ToJsonString().AsSpan().Count("iVBORw0KGgo")));
+        Assert.All(requests.Skip(1), messages => Assert.Equal(1, messages.ToJsonString().AsSpan().Count("load_image")));
 
         var history = Assert.Single(requests[2], m => m!["content"] is JsonArray);
         Assert.True(JsonNode.DeepEquals(injected, history));
-        Assert.Equal("user", (string?)requests[2][^1]!["role"]);
-        Assert.Contains("Дальше", (string?)requests[2][^1]!["content"]);
     }
 
     [Fact]
@@ -183,7 +233,9 @@ public class McpClientHttpTests : IAsyncLifetime
     private static void AssertNoImages(JsonArray messages)
     {
         Assert.Empty(ImageUrls(messages));
-        Assert.DoesNotContain("iVBORw0KGgo", messages.ToJsonString());
+        var body = messages.Parent!.ToJsonString();
+        Assert.DoesNotContain("iVBORw0KGgo", body);
+        Assert.DoesNotContain("image_url", body);
     }
 
     private static IEnumerable<string> ImageUrls(JsonArray messages) =>
@@ -191,23 +243,34 @@ public class McpClientHttpTests : IAsyncLifetime
             .Where(p => (string?)p!["type"] == "image_url")
             .Select(p => p!["image_url"]!["url"]!.GetValue<string>());
 
-    private async Task<List<JsonArray>> RunImageTurnsAsync(string[] images, bool stage = true, bool failNext = false)
+    private async Task<List<JsonArray>> RunImageTurnsAsync(string[] images, bool stage = true, bool failNext = false,
+        ImageCase? scenario = null, bool vision = true)
     {
         _server!.Images = images;
-        await using var client = NewClient();
-        await client.InitializeAsync();
+        _server.Scenario = scenario;
+        await using var manager = new McpServerManager(new McpOptions());
+        var client = await manager.ConnectAsync(new McpServerConfig
+        {
+            Name = "fake", Transport = "http", Url = _url, SelectableTools = ["echo"],
+        });
+        Assert.NotNull(client);
         var root = Directory.CreateTempSubdirectory("shoggoth-mcp-");
         try
         {
             var store = new JsonFileStore(root.FullName);
             var agents = new FileAgentStore(store);
             using var events = new FileEventLog(store);
-            var endpoint = new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1", Vision = true };
-            using var model = new ImageModel(failNext);
+            var endpoint = new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1", Vision = vision };
+            using var model = new ImageModel(failNext, scenario);
             using var llm = new OpenAiLlmClient(endpoint.BaseUrl, model, attachmentResolver: agents.ReadDataFile);
             var tools = new InMemoryToolRegistry();
-            foreach (var tool in client.Tools.Where(t => t.Name is "echo" or "fail"))
-                tools.Register(new ImageTool(client, tool, root.FullName, stage));
+            if (scenario is null or ImageCase.Experiment)
+            {
+                foreach (var tool in client.Tools.Where(t => t.Name is "echo" or "fail"))
+                    tools.Register(new ImageTool(client, tool, root.FullName, stage));
+            }
+            else
+                McpToolRegistrar.RegisterAll(tools, manager);
             var supervisor = new AgentSupervisor(tools, events, new KanbanService(new JsonTaskBoard(store), events),
                 new SlotManager([endpoint], _ => llm), agents, defaultWorkDir: root.FullName, multimodal: new MultimodalOptions());
             supervisor.RegisterProfile(new AgentProfile { Id = "worker" });
@@ -218,9 +281,56 @@ public class McpClientHttpTests : IAsyncLifetime
             supervisor.Send(id, "Дальше", wake: false);
             Assert.Null((await supervisor.RunTurnAsync(id)).Error);
             Assert.Equal(failNext ? 4 : 3, model.Requests.Count);
+            Assert.Equal("user", (string?)model.Requests[2][^1]!["role"]);
+            Assert.Contains("Дальше", (string?)model.Requests[2][^1]!["content"]);
+            if (scenario is { } current)
+                AssertImageFiles(current, vision, model.Requests[1], agents.LoadHistory(id.Value), root.FullName, id.Value);
             return model.Requests;
         }
         finally { root.Delete(recursive: true); }
+    }
+
+    private void AssertImageFiles(ImageCase scenario, bool vision, JsonArray messages,
+        IReadOnlyList<ChatMessage> history, string root, string id)
+    {
+        var result = _server!.LastResult!;
+        var blocks = result["content"]!.AsArray();
+        Assert.Equal(Pngs, blocks.Where(b => (string?)b!["type"] == "image").Select(b => (string?)b!["data"]));
+        if (scenario != ImageCase.Error)
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Buttons), result["structuredContent"]));
+        var dir = Path.Combine(root, AgentFileNames.AgentsDir, id, AgentFileNames.UploadsDir);
+        var uploads = Directory.Exists(dir) ? Directory.GetFiles(dir) : [];
+        var tool = Assert.Single(history, m => m.Role == ChatRole.Tool);
+        Assert.Equal(tool.Content, (string?)Assert.Single(messages, m => (string?)m!["role"] == "tool")!["content"]);
+        var attached = history.Where(m => m.Attachments is { Count: > 0 });
+        if (scenario != ImageCase.Experiment)
+        {
+            Assert.Empty(uploads);
+            Assert.Empty(attached);
+            if (scenario == ImageCase.Selection)
+            {
+                var path = JsonNode.Parse(tool.Content)!["attachment"]!.GetValue<string>();
+                Assert.True(JsonNode.DeepEquals(result, JsonNode.Parse(File.ReadAllText(path))));
+            }
+            return;
+        }
+
+        var injected = Assert.Single(attached);
+        Assert.Equal(ChatRole.User, injected.Role);
+        Assert.Equal("[изображения из load_image]", injected.Content);
+        Assert.Same(injected, Assert.Single(history, m => m.Content.Contains("load_image")));
+        var files = injected.Attachments!.Select(a => Path.Combine(root, a.Path)).ToArray();
+        Assert.Equal(files.Order(), uploads.Order());
+        Assert.Equal(Pngs, files.Select(file => Convert.ToBase64String(File.ReadAllBytes(file))));
+        var parts = messages[^1]!["content"]!.AsArray();
+        Assert.Equal(3, parts.Count);
+        Assert.Equal(injected.Content, (string?)parts[0]!["text"]);
+        if (!vision)
+        {
+            Assert.All(parts, part => Assert.Equal("text", (string?)part!["type"]));
+            Assert.Equal(injected.Attachments!.Select(a => $"[изображение недоступно: {a.Path} ({a.SizeBytes} байт)]"),
+                parts.Skip(1).Select(part => (string?)part!["text"]));
+        }
     }
 
     private sealed class ImageTool(McpClient client, McpToolInfo tool, string root, bool stage) : ITool
@@ -258,7 +368,7 @@ public class McpClientHttpTests : IAsyncLifetime
         }
     }
 
-    private sealed class ImageModel(bool failNext) : HttpMessageHandler
+    private sealed class ImageModel(bool failNext, ImageCase? scenario) : HttpMessageHandler
     {
         public List<JsonArray> Requests { get; } = [];
 
@@ -266,10 +376,13 @@ public class McpClientHttpTests : IAsyncLifetime
         {
             var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct));
             Requests.Add(body!["messages"]!.AsArray());
+            const string fail = """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"fake_fail","arguments":"{\"message\":\"boom\"}"}}]}}]}""";
             var reply = Requests.Count switch
             {
+                1 when scenario == ImageCase.Error => fail,
+                1 when scenario == ImageCase.Selection => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\",\"_shoggoth_select\":{\"array\":\"buttons\",\"fields\":[\"id\"]}}"}}]}}]}""",
                 1 => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\"}"}}]}}]}""",
-                3 when failNext => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"fake_fail","arguments":"{\"message\":\"boom\"}"}}]}}]}""",
+                3 when failNext => fail,
                 _ => """data: {"choices":[{"delta":{"content":"Готово"}}]}""",
             };
             return new HttpResponseMessage(HttpStatusCode.OK)
@@ -299,6 +412,9 @@ public class McpClientHttpTests : IAsyncLifetime
 
         public string Mode { get; set; } = "normal";
         public string[] Images { get; set; } = [];
+        public ImageCase? Scenario { get; set; }
+        public JsonObject? LastArguments { get; private set; }
+        public JsonObject? LastResult { get; private set; }
 
         /// <summary>Сколько запросов пришли с заголовком Mcp-Session-Id (реплей сессии).</summary>
         public int SessionHeaderSeen { get; private set; }
@@ -424,6 +540,7 @@ public class McpClientHttpTests : IAsyncLifetime
                 {
                     var name = request!["params"]?["name"]?.GetValue<string>();
                     var arguments = request["params"]?["arguments"] as JsonObject;
+                    LastArguments = arguments;
                     var text = name switch
                     {
                         "echo" => $"echo: {arguments?["text"]?.GetValue<string>() ?? ""}",
@@ -431,14 +548,19 @@ public class McpClientHttpTests : IAsyncLifetime
                         "fail" => $"fail: {arguments?["message"]?.GetValue<string>() ?? ""}",
                         _ => $"unknown tool: {name}",
                     };
-                    var content = new JsonArray { new JsonObject { ["type"] = "text", ["text"] = text } };
+                    var content = new JsonArray();
+                    if (Scenario != ImageCase.Structured)
+                        content.Add(new JsonObject { ["type"] = "text", ["text"] = text });
                     foreach (var data in Images)
                         content.Add(new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = data });
-                    WriteJson(context, Response(id, new JsonObject
+                    var result = new JsonObject
                     {
                         ["content"] = content,
                         ["isError"] = name == "fail",
-                    }));
+                    };
+                    if (Scenario is not null && name == "echo") result["structuredContent"] = JsonNode.Parse(Buttons);
+                    LastResult = result;
+                    WriteJson(context, Response(id, result));
                     return;
                 }
 
@@ -465,7 +587,8 @@ public class McpClientHttpTests : IAsyncLifetime
 
         private static JsonArray Tools() =>
         [
-            new JsonObject { ["name"] = "echo", ["description"] = "Echo", ["inputSchema"] = new JsonObject { ["type"] = "object" } },
+            new JsonObject { ["name"] = "echo", ["description"] = "Echo",
+                ["inputSchema"] = JsonNode.Parse("""{"type":"object","properties":{"text":{"type":"string"}}}""") },
             new JsonObject { ["name"] = "add", ["description"] = "Sum", ["inputSchema"] = new JsonObject { ["type"] = "object" } },
             new JsonObject { ["name"] = "fail", ["description"] = "Fail", ["inputSchema"] = new JsonObject { ["type"] = "object" } },
         ];
