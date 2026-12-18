@@ -159,6 +159,10 @@ public class McpClientHttpTests : IAsyncLifetime
             case ImageCase.Structured: Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Buttons), JsonNode.Parse(text))); break;
             case ImageCase.Error: Assert.Equal("Error: fail: boom", text); break;
             case ImageCase.Selection:
+                var echo = Assert.Single(requests[0].Parent!["tools"]!.AsArray(), t => (string?)t!["function"]!["name"] == "fake_echo");
+                var properties = echo!["function"]!["parameters"]!["properties"]!;
+                Assert.Equal("string", (string?)properties["text"]!["type"]);
+                Assert.Equal("object", (string?)properties["_shoggoth_select"]!["type"]);
                 Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"text":"shot"}"""), _server!.LastArguments));
                 var selection = JsonNode.Parse(text)!;
                 Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""[{"id":1},{"id":2}]"""), selection["rows"]));
@@ -189,7 +193,7 @@ public class McpClientHttpTests : IAsyncLifetime
     [InlineData(ImageCase.Experiment, false)]
     public async Task Http_Images_Experiment_StagesPairOnceAfterTool(ImageCase? scenario, bool vision)
     {
-        var requests = await RunImageTurnsAsync(Pngs, scenario: scenario, vision: vision);
+        var requests = await RunImageTurnsAsync(Pngs, scenario: scenario, vision: vision, expectPair: true);
         if (scenario is null) Assert.False(_server!.LastResult!.ContainsKey("structuredContent"));
         AssertNoImages(requests[0]);
         if (vision)
@@ -209,6 +213,9 @@ public class McpClientHttpTests : IAsyncLifetime
 
         var history = Assert.Single(requests[2], m => m!["content"] is JsonArray);
         Assert.True(JsonNode.DeepEquals(injected, history));
+        var replay = Assert.Single(requests[2], m => (string?)m!["role"] == "tool");
+        Assert.True(JsonNode.DeepEquals(tool, replay));
+        Assert.Same(history, requests[2][requests[2].IndexOf(replay) + 1]);
     }
 
     [Fact]
@@ -217,6 +224,8 @@ public class McpClientHttpTests : IAsyncLifetime
         var requests = await RunImageTurnsAsync([], failNext: true);
         Assert.Equal("echo: shot", (string?)requests[1][^1]!["content"]);
         Assert.Equal("Error: fail: boom", (string?)requests[3][^1]!["content"]);
+        Assert.Equal("user", (string?)requests[4][^1]!["role"]);
+        Assert.Contains("После ошибки", (string?)requests[4][^1]!["content"]);
         Assert.All(requests, AssertNoImages);
     }
 
@@ -244,7 +253,7 @@ public class McpClientHttpTests : IAsyncLifetime
             .Select(p => p!["image_url"]!["url"]!.GetValue<string>());
 
     private async Task<List<JsonArray>> RunImageTurnsAsync(string[] images, bool stage = true, bool failNext = false,
-        ImageCase? scenario = null, bool vision = true)
+        ImageCase? scenario = null, bool vision = true, bool expectPair = false)
     {
         _server!.Images = images;
         _server.Scenario = scenario;
@@ -277,39 +286,51 @@ public class McpClientHttpTests : IAsyncLifetime
             var id = supervisor.Spawn("worker", "Worker");
             supervisor.Send(id, "Снимки", wake: false);
             Assert.Null((await supervisor.RunTurnAsync(id)).Error);
+            Assert.Equal(1, _server.ToolCalls);
             if (failNext) _server.Images = Pngs;
             supervisor.Send(id, "Дальше", wake: false);
             Assert.Null((await supervisor.RunTurnAsync(id)).Error);
-            Assert.Equal(failNext ? 4 : 3, model.Requests.Count);
+            if (failNext)
+            {
+                Assert.Equal(2, _server.ToolCalls);
+                supervisor.Send(id, "После ошибки", wake: false);
+                Assert.Null((await supervisor.RunTurnAsync(id)).Error);
+            }
+            Assert.Equal(failNext ? 5 : 3, model.Requests.Count);
+            Assert.Equal(failNext ? 2 : 1, _server.ToolCalls);
+            var result = _server.LastResult!;
+            Assert.Equal(failNext || scenario == ImageCase.Error, (bool)result["isError"]!);
+            var blocks = result["content"]!.AsArray().Where(b => (string?)b!["type"] == "image");
+            Assert.Equal(failNext ? Pngs : images, blocks.Select(b => (string?)b!["data"]));
+            Assert.All(blocks, b => Assert.Equal("image/png", (string?)b!["mimeType"]));
             Assert.Equal("user", (string?)model.Requests[2][^1]!["role"]);
             Assert.Contains("Дальше", (string?)model.Requests[2][^1]!["content"]);
-            if (scenario is { } current)
-                AssertImageFiles(current, vision, model.Requests[1], agents.LoadHistory(id.Value), root.FullName, id.Value);
+            AssertImageFiles(scenario, vision, expectPair, model.Requests[failNext ? 3 : 1],
+                agents.LoadHistory(id.Value), root.FullName, id.Value);
             return model.Requests;
         }
         finally { root.Delete(recursive: true); }
     }
 
-    private void AssertImageFiles(ImageCase scenario, bool vision, JsonArray messages,
+    private void AssertImageFiles(ImageCase? scenario, bool vision, bool expectPair, JsonArray messages,
         IReadOnlyList<ChatMessage> history, string root, string id)
     {
         var result = _server!.LastResult!;
-        var blocks = result["content"]!.AsArray();
-        Assert.Equal(Pngs, blocks.Where(b => (string?)b!["type"] == "image").Select(b => (string?)b!["data"]));
-        if (scenario != ImageCase.Error)
+        if (scenario is not null and not ImageCase.Error)
             Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Buttons), result["structuredContent"]));
         var dir = Path.Combine(root, AgentFileNames.AgentsDir, id, AgentFileNames.UploadsDir);
         var uploads = Directory.Exists(dir) ? Directory.GetFiles(dir) : [];
-        var tool = Assert.Single(history, m => m.Role == ChatRole.Tool);
-        Assert.Equal(tool.Content, (string?)Assert.Single(messages, m => (string?)m!["role"] == "tool")!["content"]);
+        var tools = history.Where(m => m.Role == ChatRole.Tool).Select(m => m.Content).ToArray();
+        Assert.Equal(_server.ToolCalls, tools.Length);
+        Assert.Equal(tools, messages.Where(m => (string?)m!["role"] == "tool").Select(m => (string?)m!["content"]));
         var attached = history.Where(m => m.Attachments is { Count: > 0 });
-        if (scenario != ImageCase.Experiment)
+        if (!expectPair)
         {
             Assert.Empty(uploads);
             Assert.Empty(attached);
             if (scenario == ImageCase.Selection)
             {
-                var path = JsonNode.Parse(tool.Content)!["attachment"]!.GetValue<string>();
+                var path = JsonNode.Parse(tools[0])!["attachment"]!.GetValue<string>();
                 Assert.True(JsonNode.DeepEquals(result, JsonNode.Parse(File.ReadAllText(path))));
             }
             return;
@@ -319,6 +340,8 @@ public class McpClientHttpTests : IAsyncLifetime
         Assert.Equal(ChatRole.User, injected.Role);
         Assert.Equal("[изображения из load_image]", injected.Content);
         Assert.Same(injected, Assert.Single(history, m => m.Content.Contains("load_image")));
+        Assert.All(injected.Attachments!, a => Assert.False(Path.IsPathRooted(a.Path)));
+        Assert.Equal(Pngs.Select(png => Convert.FromBase64String(png).LongLength), injected.Attachments!.Select(a => a.SizeBytes));
         var files = injected.Attachments!.Select(a => Path.Combine(root, a.Path)).ToArray();
         Assert.Equal(files.Order(), uploads.Order());
         Assert.Equal(Pngs, files.Select(file => Convert.ToBase64String(File.ReadAllBytes(file))));
@@ -415,6 +438,7 @@ public class McpClientHttpTests : IAsyncLifetime
         public ImageCase? Scenario { get; set; }
         public JsonObject? LastArguments { get; private set; }
         public JsonObject? LastResult { get; private set; }
+        public int ToolCalls;
 
         /// <summary>Сколько запросов пришли с заголовком Mcp-Session-Id (реплей сессии).</summary>
         public int SessionHeaderSeen { get; private set; }
@@ -538,6 +562,7 @@ public class McpClientHttpTests : IAsyncLifetime
 
                 if (method == "tools/call")
                 {
+                    Interlocked.Increment(ref ToolCalls);
                     var name = request!["params"]?["name"]?.GetValue<string>();
                     var arguments = request["params"]?["arguments"] as JsonObject;
                     LastArguments = arguments;
