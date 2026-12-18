@@ -269,27 +269,34 @@ public class McpClientHttpTests : IAsyncLifetime
     }
 
     private void AssertFrameRequests(List<JsonArray> requests, FrameTrial frames, bool temporary,
-        bool vision, bool next, bool ordinary, bool current)
+        bool vision, bool next, bool ordinary, bool current, string? markerResult = null)
     {
-        Assert.Equal(5, requests.Count);
+        int last = markerResult is null ? 4 : 5;
+        Assert.Equal(last + 1, requests.Count);
         Assert.Equal(2, _server!.ToolCalls);
         var label = temporary ? FrameLabel : "[изображения из load_image]";
         for (int i = 0; i < requests.Count; i++)
         {
             var messages = requests[i];
-            bool enabled = i < 2 ? vision : i == 2 ? next : true;
+            bool hasMarker = markerResult is not null && i >= 2;
+            int step = hasMarker ? i - 1 : i;
+            bool enabled = step < 2 ? vision : step == 2 ? next : true;
             bool first = temporary ? i == 1 && vision && current : i >= 1;
-            var users = ExpectedUsers(i, ordinary, first, i == 4, label);
+            var users = ExpectedUsers(step, ordinary, first, i == last, label);
             AssertFrameContent(messages, frames.Files, enabled, users);
 
-            string[] ids = i == 0 ? [] : i == 4 ? ["a", "b"] : ["a"];
+            List<string> ids = i == 0 ? [] : ["a"];
+            if (hasMarker) ids.Add("apply");
+            if (i == last) ids.Add("b");
             var tools = messages.Where(m => (string?)m!["role"] == "tool").ToArray();
             Assert.Equal(ids, tools.Select(m => (string?)m!["tool_call_id"]));
             Assert.Equal(ids, messages.Where(m => (string?)m!["role"] == "assistant")
                 .SelectMany(m => m!["tool_calls"] as JsonArray ?? []).Select(c => (string?)c!["id"]));
-            Assert.All(tools, m => Assert.Equal("echo: shot", (string?)m!["content"]));
+            Assert.Equal(ids.Select(id => id == "apply" ? markerResult : "echo: shot"),
+                tools.Select(m => (string?)m!["content"]));
             if (i == 1 && !first) Assert.Same(tools[0], messages[^1]);
-            if (i == 4 || i == 1 && first) Assert.Same(tools[^1], messages[^2]);
+            if (hasMarker && i == 2) Assert.Same(tools[^1], messages[^1]);
+            if (i == last || i == 1 && first) Assert.Same(tools[^1], messages[^2]);
         }
     }
 
@@ -372,6 +379,9 @@ public class McpClientHttpTests : IAsyncLifetime
                 ? new FrameGate(model, window) : model;
             using var llm = new OpenAiLlmClient(endpoint.BaseUrl, handler, attachmentResolver: agents.ReadDataFile);
             var tools = new InMemoryToolRegistry();
+#if CU410
+            if (frames?.Window?.Marker is { } marker) tools.Register(marker);
+#endif
             if (scenario is null or ImageCase.Experiment)
             {
                 foreach (var tool in client.Tools.Where(t => t.Name is "echo" or "fail"))
@@ -468,8 +478,8 @@ public class McpClientHttpTests : IAsyncLifetime
         }
     }
 
-    // Опыты Windows. Запускать с -p:DefineConstants=CU47, CU48 или CU49 и фильтром нужного метода.
-#if CU47 || CU48 || CU49
+    // Опыты Windows. Запускать с -p:DefineConstants=CU47, CU48, CU49 или CU410 и фильтром нужного метода.
+#if CU47 || CU48 || CU49 || CU410
     private static async Task WithObserverAsync(Func<McpClient, Task> check)
     {
         static string Probe([CallerFilePath] string file = "") =>
@@ -620,6 +630,53 @@ public class McpClientHttpTests : IAsyncLifetime
         });
 #endif
 
+#if CU410
+    [Fact]
+    public Task Http_Images_WindowAtAction() =>
+        WithObserverAsync(async client =>
+        {
+            (string Phase, string Shift)[] cases =
+            [
+                ("stable", "none"), ("missing-reply", "none"), ("missing-apply", "none"),
+                ("wait", "leave"), ("wait", "aba"), ("wait", "both"), ("wait", "gap"),
+                ("apply", "leave"), ("apply", "aba"), ("apply", "both"), ("apply", "gap"),
+                ("tail", "leave"), ("tail", "both"),
+                ("split", "leave"), ("split", "aba"), ("split", "both"), ("split", "gap")
+            ];
+            foreach (var (phase, shift) in cases)
+            foreach (bool reply in new[] { false, true })
+            foreach (bool apply in new[] { false, true })
+            {
+                _server!.ToolCalls = 0;
+                var observer = new WindowTrial(client, "unchanged", WindowPolicy.Recheck)
+                {
+                    Rebuild = true, SendTrial = (false, false, _url + $"frame/{Guid.NewGuid():N}/")
+                };
+                var marker = observer.Marker = new WindowTrial.MarkerTool(observer, phase, shift, reply, apply);
+                var frames = new FrameTrial(true, true, true, FrameChange.Same, observer);
+                var requests = await RunImageTurnsAsync([Pngs[0]], frames: frames);
+                bool allowed = phase switch
+                {
+                    "wait" or "split" => !reply && !apply,
+                    "apply" or "missing-apply" => !apply,
+                    "missing-reply" => !reply,
+                    _ => true // Даже обе сверки пропускают смену после последнего чтения.
+                };
+                Assert.True(observer.CurrentAtReceipt);
+                Assert.Equal(1, marker.Calls);
+                Assert.Equal((reply ? 1 : 0) + (apply ? 1 : 0), marker.Reads);
+                Assert.True(marker.Writes == (allowed ? 1 : 0),
+                    $"{phase}/{shift}, reply={reply}, apply={apply}, writes={marker.Writes}");
+                Assert.Equal(6, observer.Attempts);
+                Assert.Equal(0, observer.Rebuilds);
+                Assert.Equal(2, observer.Observations);
+                Assert.Equal(2, observer.BodiesChecked);
+                AssertFrameRequests(requests, frames, true, true, true, true, true,
+                    allowed ? "marker accepted" : "marker rejected");
+            }
+        });
+#endif
+
     private enum WindowPolicy { Streams, Owner, Recheck }
 
     private sealed class WindowTrial(McpClient client, string scenario, WindowPolicy policy)
@@ -636,16 +693,120 @@ public class McpClientHttpTests : IAsyncLifetime
         public int Rebuilds { get; set; }
         public CancellationTokenSource? CancelOnRefusal { get; init; }
         public int Attempts { get; set; }
-#if CU49
+#if CU410
+        public MarkerTool? Marker { get; set; }
+        private Stamp? _afterAction;
+
+        public sealed class MarkerTool(WindowTrial trial, string phase, string shift, bool reply, bool apply) : ITool
+        {
+            public ToolDefinition Definition { get; } = new()
+            {
+                Name = "commit_marker", Description = "Mark the synthetic window.",
+                ParametersJsonSchema = """{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"""
+            };
+            public int Calls { get; private set; }
+            public int Writes { get; private set; }
+            public int Reads { get; private set; }
+            private Stamp _bound = null!;
+            private int _fragments;
+            private bool _complete, _allowed = true;
+
+            private async Task ChangeAsync(CancellationToken token)
+            {
+                Assert.Equal(phase is "wait" or "split" ? 0 : 1, Calls);
+                Assert.Equal(phase == "wait" ? 0 : 1, _fragments);
+                Assert.Equal((reply && _complete ? 1 : 0) + (apply && phase == "tail" ? 1 : 0), Reads);
+                Assert.Equal(0, Writes);
+                if (shift == "leave") await trial.SwitchAsync(true, token);
+                else await trial.MoveAsync(shift, token);
+            }
+
+            public async Task<string> ProposeAsync(JsonNode body, CancellationToken token)
+            {
+                Assert.True(trial.CurrentAtReceipt);
+                Assert.True(HasFrame(body["messages"]!.AsArray()));
+                Assert.Single(body["tools"]!.AsArray(), t => (string?)t!["function"]!["name"] == Definition.Name);
+                _bound = trial._start;
+                if (phase == "wait") await ChangeAsync(token);
+                Assert.Equal(0, Calls);
+                return phase == "split"
+                    ? """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"apply","function":{"name":"commit_marker","arguments":"{\"target\":"}}]}}]}"""
+                      + "\n\n" + """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"A\"}"}}]}}]}"""
+                    : """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"apply","function":{"name":"commit_marker","arguments":"{\"target\":\"A\"}"}}]}}]}""";
+            }
+
+            // AgentLoop уже получил этот фрагмент, следующий ещё не запрошен.
+            public async Task ConsumedAsync(LlmChunk chunk, CancellationToken token)
+            {
+                if (chunk.Kind != LlmChunkKind.ToolCallArguments) return;
+                _fragments++;
+                if (phase == "split")
+                {
+                    Assert.Equal(_fragments == 1 ? "{\"target\":" : "\"A\"}", chunk.ArgumentsDelta);
+                    if (_fragments == 1) await ChangeAsync(token);
+                }
+                Assert.Equal(0, Calls);
+                Assert.Equal(0, Writes);
+            }
+
+            private bool Matches(Stamp now) => _bound.Valid && _bound.Owner >= 0 && _bound == now;
+
+            private async Task<bool> CurrentAsync(string missing, CancellationToken token)
+            {
+                Assert.Equal(missing == "missing-apply" ? 1 : 0, Calls);
+                var now = await trial.ReadAsync("marker", token, phase == missing);
+                Reads++;
+                if (phase == missing) Assert.Null(now.Owner);
+                // Новая сессия должна отменить допуск даже при совпадении всех счётчиков.
+                if (now.Session != _bound.Session) Assert.False(Matches(_bound with { Session = now.Session }));
+                return Matches(now);
+            }
+
+            public async Task CompleteAsync(CancellationToken token)
+            {
+                Assert.Equal(phase == "split" ? 2 : 1, _fragments);
+                Assert.Equal(0, Calls);
+                if (reply) _allowed = await CurrentAsync("missing-reply", token);
+                _complete = true;
+            }
+
+            public async Task<string> ExecuteAsync(string argumentsJson, ToolContext context, CancellationToken token)
+            {
+                Calls++;
+                Assert.True(_complete);
+                Assert.Equal("A", (string?)JsonNode.Parse(argumentsJson)!["target"]);
+                if (phase == "apply") await ChangeAsync(token);
+                if (apply) _allowed &= await CurrentAsync("missing-apply", token);
+                if (phase == "tail") await ChangeAsync(token);
+                if (_allowed) Writes++;
+
+                var actual = await trial.ReadAsync("written", token);
+                int changes = shift switch { "none" => 0, "leave" => 1, _ => 2 };
+                Assert.Equal(shift == "gap", actual.Session != _bound.Session);
+                Assert.Equal(_bound with
+                {
+                    Window = shift == "leave" ? "B" : "A", Owner = _bound.Owner + changes,
+                    Session = actual.Session, Generation = shift switch
+                    {
+                        "gap" => 0, "leave" or "aba" => _bound.Generation + changes, _ => _bound.Generation
+                    }
+                }, actual);
+                if (shift == "leave") await trial.SwitchAsync(true, token, back: true);
+                trial._afterAction = shift == "leave" ? trial._switched : actual;
+                return _allowed ? "marker accepted" : "marker rejected";
+            }
+        }
+#endif
+#if CU49 || CU410
         public (bool Direct, bool ExtraRead, string Url)? SendTrial { get; init; }
         private Stamp? _switched;
         public bool? CurrentAtReceipt { get; private set; }
 #endif
 
-        private async Task<Stamp> ReadAsync(string missing, CancellationToken token)
+        private async Task<Stamp> ReadAsync(string missing, CancellationToken token, bool omitOwner = false)
         {
             var data = JsonNode.Parse(await client.CallToolAsync("stamp", new(), token))!.AsObject();
-            if (Observations == 1 && (mode == missing || mode == "missing-all")) Assert.True(data.Remove("owner"));
+            if (omitOwner || Observations == 1 && (mode == missing || mode == "missing-all")) Assert.True(data.Remove("owner"));
             return data.Deserialize<Stamp>(JsonSerializerOptions.Web)!;
         }
 
@@ -672,12 +833,16 @@ public class McpClientHttpTests : IAsyncLifetime
             Observations++;
             _confirmed = null;
             var next = await ReadAsync("missing-start", token);
-#if CU49
+#if CU49 || CU410
             if (Observations == 2 && SendTrial is { } trial)
             {
                 int changes = mode == "unchanged" ? 0 : 2;
-                Assert.Equal(_start with { Owner = _start.Owner + changes,
-                    Generation = _start.Generation + (trial.Direct ? changes : 0) }, next);
+                var expected = _start with { Owner = _start.Owner + changes,
+                    Generation = _start.Generation + (trial.Direct ? changes : 0) };
+#if CU410
+                if (Marker is not null) expected = Assert.IsType<Stamp>(_afterAction);
+#endif
+                Assert.Equal(expected, next);
             }
 #endif
             if (Observations == 2 && mode is "both" or "late" or "race" or "after-http")
@@ -715,12 +880,12 @@ public class McpClientHttpTests : IAsyncLifetime
             if (Observations == 1 && mode == "race") await MoveAsync("both", token);
             if (policy == WindowPolicy.Recheck)
             {
-#if CU49
+#if CU49 || CU410
                 var send = Observations == 1 ? SendTrial : null;
                 if (send is { } before && mode == "before-read") await SwitchAsync(before.Direct, token);
 #endif
                 var latest = await ReadAsync("missing-http", token);
-#if CU49
+#if CU49 || CU410
                 if (send is { } trial && Matches(latest))
                 {
                     if (mode == "between") await SwitchAsync(trial.Direct, token);
@@ -739,7 +904,7 @@ public class McpClientHttpTests : IAsyncLifetime
             return true;
         }
 
-#if CU49
+#if CU49 || CU410
         private async Task SwitchAsync(bool direct, CancellationToken token, bool back = false)
         {
             if (!direct)
@@ -903,9 +1068,16 @@ public class McpClientHttpTests : IAsyncLifetime
                     while (more)
                     {
                         yield return chunks.Current;
+#if CU410
+                        if (trial.Window is { Attempts: 2, Marker: { } marker })
+                            await marker.ConsumedAsync(chunks.Current, cancellationToken);
+#endif
                         more = await chunks.MoveNextAsync();
                     }
                 }
+#if CU410
+                if (trial.Window is { Attempts: 2, Marker: { } action }) await action.CompleteAsync(cancellationToken);
+#endif
                 if (!rebuild) yield break;
                 trial.Window!.CancelOnRefusal?.Cancel();
                 cancellationToken.ThrowIfCancellationRequested();
@@ -937,7 +1109,11 @@ public class McpClientHttpTests : IAsyncLifetime
                 Assert.Null(first.Error);
                 if (stop is null) Assert.Equal("Готово", first.FinalText);
             }
-            Assert.Equal(stop is null ? 2 : 1, model.Requests.Count);
+            int count = stop is null ? 2 : 1;
+#if CU410
+            if (Window?.Marker is not null) count++;
+#endif
+            Assert.Equal(count, model.Requests.Count);
             if (stop is not null) Assert.Equal(2, Window!.Attempts);
             Assert.Null(_pending);
             AssertHistory(agents.LoadHistory(id.Value), finished: false);
@@ -947,7 +1123,7 @@ public class McpClientHttpTests : IAsyncLifetime
             var second = await supervisor.RunTurnAsync(id);
             Assert.False(second.Canceled);
             Assert.Null(second.Error);
-            Assert.Equal(stop is null ? 3 : 2, model.Requests.Count);
+            Assert.Equal(count + 1, model.Requests.Count);
             Assert.Equal(1, server.ToolCalls);
             if (stop is not null) return;
             _now.Turn = 3;
@@ -968,6 +1144,17 @@ public class McpClientHttpTests : IAsyncLifetime
 
         private void AssertHistory(IReadOnlyList<ChatMessage> history, bool finished)
         {
+#if CU410
+            if (Window?.Marker is { } marker)
+            {
+                var result = Assert.Single(history, m => m.Role == ChatRole.Tool && m.ToolCallId == "apply");
+                var proposal = Assert.Single(history.Where(m => m.Role == ChatRole.Assistant)
+                    .SelectMany(m => m.ToolCalls), c => c.Id == result.ToolCallId);
+                Assert.Equal(marker.Definition.Name, proposal.Name);
+                Assert.Equal("A", (string?)JsonNode.Parse(proposal.ArgumentsJson)!["target"]);
+                Assert.Equal(marker.Writes == 1 ? "marker accepted" : "marker rejected", result.Content);
+            }
+#endif
             var users = history.Where(m => m.Role == ChatRole.User).ToArray();
             var expected = ExpectedUsers(finished ? 4 : 1, ordinary, !temporary, finished && !temporary, "[изображения из load_image]");
             Assert.Equal(expected.Count, users.Length);
@@ -1070,7 +1257,7 @@ public class McpClientHttpTests : IAsyncLifetime
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct));
-#if CU49
+#if CU49 || CU410
             if (Requests.Count == 1 && window?.SendTrial is { } trial)
                 body = await window.DeliverAsync(request.Content, trial.Direct, trial.Url, ct);
 #endif
@@ -1080,13 +1267,20 @@ public class McpClientHttpTests : IAsyncLifetime
                 : HasFrame(Requests[^1]) && !await window.AcceptBodyAsync(ct)))
                 return new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("stale frame") };
             const string fail = """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"fake_fail","arguments":"{\"message\":\"boom\"}"}}]}}]}""";
+            int refreshAt = 4;
+#if CU410
+            if (window?.Marker is not null) refreshAt++;
+#endif
             var reply = Requests.Count switch
             {
+#if CU410
+                2 when window?.Marker is { } marker => await marker.ProposeAsync(body!, ct) + "\n",
+#endif
                 1 when scenario == ImageCase.Error => fail,
                 1 when scenario == ImageCase.Selection => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\",\"_shoggoth_select\":{\"array\":\"buttons\",\"fields\":[\"id\"]}}"}}]}}]}""",
                 1 => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\"}"}}]}}]}""",
                 3 when failNext => fail,
-                4 when refresh => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\"}"}}]}}]}""",
+                _ when refresh && Requests.Count == refreshAt => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\"}"}}]}}]}""",
                 _ => """data: {"choices":[{"delta":{"content":"Готово"}}]}""",
             };
             return new HttpResponseMessage(HttpStatusCode.OK)
