@@ -239,6 +239,95 @@ public class McpClientHttpTests : IAsyncLifetime
         Assert.Equal("Error: " + error, (string?)requests[1][^1]!["content"]);
     }
 
+    public enum FrameChange { Same, Revision, Window, Return, Late, Turn }
+
+    public static IEnumerable<object[]> FrameCases()
+    {
+        bool[] both = [false, true];
+        foreach (var temporary in both)
+        foreach (var vision in both)
+        foreach (var next in both)
+        foreach (var ordinary in both)
+        foreach (var change in Enum.GetValues<FrameChange>())
+            if (change != FrameChange.Turn || temporary && vision && next && !ordinary)
+                yield return [temporary, vision, next, ordinary, change];
+    }
+
+    // Зелёный PNG 1×1 — обычное вложение. Снимки по порядку красный и синий.
+    private const string OrdinaryPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC";
+    private const string FrameLabel = "[снимок окна]";
+
+    [Theory]
+    [MemberData(nameof(FrameCases))]
+    public async Task Http_Images_CurrentFrame(bool temporary, bool vision, bool next, bool ordinary, FrameChange change)
+    {
+        var frames = new FrameTrial(temporary, next, ordinary, change);
+        var requests = await RunImageTurnsAsync([Pngs[0]], vision: vision, frames: frames);
+        Assert.Equal(5, requests.Count);
+        Assert.Equal(2, _server!.ToolCalls);
+        var label = temporary ? FrameLabel : "[изображения из load_image]";
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var messages = requests[i];
+            bool enabled = i < 2 ? vision : i == 2 ? next : true;
+            bool first = temporary ? i == 1 && vision && change == FrameChange.Same : i >= 1;
+            var users = ExpectedUsers(i, ordinary, first, i == 4, label);
+            AssertFrameContent(messages, frames.Files, enabled, users);
+
+            string[] ids = i == 0 ? [] : i == 4 ? ["a", "b"] : ["a"];
+            var tools = messages.Where(m => (string?)m!["role"] == "tool").ToArray();
+            Assert.Equal(ids, tools.Select(m => (string?)m!["tool_call_id"]));
+            Assert.Equal(ids, messages.Where(m => (string?)m!["role"] == "assistant")
+                .SelectMany(m => m!["tool_calls"] as JsonArray ?? []).Select(c => (string?)c!["id"]));
+            Assert.All(tools, m => Assert.Equal("echo: shot", (string?)m!["content"]));
+            if (i == 1 && !first) Assert.Same(tools[0], messages[^1]);
+            if (i == 4 || i == 1 && first) Assert.Same(tools[^1], messages[^2]);
+        }
+    }
+
+    private static List<(string Text, string? Png)> ExpectedUsers(int index, bool ordinary, bool first, bool fresh, string label)
+    {
+        var users = new List<(string Text, string? Png)> { ("Снимки", ordinary ? OrdinaryPng : null) };
+        if (first) users.Add((label, Pngs[0]));
+        if (index >= 2) users.Add(("Дальше", null));
+        if (index >= 3) users.Add(("Обнови", null));
+        if (fresh) users.Add((label, Pngs[1]));
+        return users;
+    }
+
+    private static void AssertFrameContent(JsonArray messages, Dictionary<string, ChatAttachment> files,
+        bool enabled, List<(string Text, string? Png)> expected)
+    {
+        var users = messages.Where(m => (string?)m!["role"] == "user").ToArray();
+        Assert.Equal(expected.Count, users.Length);
+        for (int i = 0; i < users.Length; i++)
+        {
+            var (text, png) = expected[i];
+            var content = users[i]!["content"]!;
+            if (png is null)
+            {
+                Assert.EndsWith(text, content.GetValue<string>());
+                continue;
+            }
+
+            var parts = content.AsArray();
+            Assert.Equal(2, parts.Count);
+            Assert.Equal("text", (string?)parts[0]!["type"]);
+            Assert.EndsWith(text, (string?)parts[0]!["text"]);
+            var file = files[png];
+            Assert.Equal(enabled ? "image_url" : "text", (string?)parts[1]!["type"]);
+            if (enabled)
+                Assert.Equal("data:image/png;base64," + png, (string?)parts[1]!["image_url"]!["url"]);
+            else
+                Assert.Equal($"[изображение недоступно: {file.Path} ({file.SizeBytes} байт)]", (string?)parts[1]!["text"]);
+        }
+
+        var body = messages.Parent!.ToJsonString();
+        Assert.Equal(enabled ? expected.Count(u => u.Png is not null) : 0, body.AsSpan().Count("iVBORw0KGgo"));
+        foreach (var (png, file) in files)
+            if (enabled || expected.All(u => u.Png != png)) Assert.DoesNotContain(Path.GetFileName(file.Path), body);
+    }
+
     private static void AssertNoImages(JsonArray messages)
     {
         Assert.Empty(ImageUrls(messages));
@@ -253,7 +342,7 @@ public class McpClientHttpTests : IAsyncLifetime
             .Select(p => p!["image_url"]!["url"]!.GetValue<string>());
 
     private async Task<List<JsonArray>> RunImageTurnsAsync(string[] images, bool stage = true, bool failNext = false,
-        ImageCase? scenario = null, bool vision = true, bool expectPair = false)
+        ImageCase? scenario = null, bool vision = true, bool expectPair = false, FrameTrial? frames = null)
     {
         _server!.Images = images;
         _server.Scenario = scenario;
@@ -270,20 +359,28 @@ public class McpClientHttpTests : IAsyncLifetime
             var agents = new FileAgentStore(store);
             using var events = new FileEventLog(store);
             var endpoint = new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1", Vision = vision };
-            using var model = new ImageModel(failNext, scenario);
+            using var model = new ImageModel(failNext, scenario, frames is not null);
             using var llm = new OpenAiLlmClient(endpoint.BaseUrl, model, attachmentResolver: agents.ReadDataFile);
             var tools = new InMemoryToolRegistry();
             if (scenario is null or ImageCase.Experiment)
             {
                 foreach (var tool in client.Tools.Where(t => t.Name is "echo" or "fail"))
-                    tools.Register(new ImageTool(client, tool, root.FullName, stage));
+                    tools.Register(new ImageTool(client, tool, root.FullName, stage, frames));
             }
             else
                 McpToolRegistrar.RegisterAll(tools, manager);
             var supervisor = new AgentSupervisor(tools, events, new KanbanService(new JsonTaskBoard(store), events),
-                new SlotManager([endpoint], _ => llm), agents, defaultWorkDir: root.FullName, multimodal: new MultimodalOptions());
+                new SlotManager([endpoint], _ => frames?.Wrap(llm) ?? llm), agents,
+                defaultWorkDir: root.FullName, multimodal: new MultimodalOptions());
             supervisor.RegisterProfile(new AgentProfile { Id = "worker" });
             var id = supervisor.Spawn("worker", "Worker");
+            if (frames is not null)
+            {
+                await frames.RunAsync(supervisor, id, agents, endpoint, _server, model);
+                var files = frames.Files.Values.Select(a => Path.Combine(root.FullName, a.Path));
+                Assert.Equal(files.Order(), Uploads(root.FullName, id.Value).Order());
+                return model.Requests;
+            }
             supervisor.Send(id, "Снимки", wake: false);
             Assert.Null((await supervisor.RunTurnAsync(id)).Error);
             Assert.Equal(1, _server.ToolCalls);
@@ -312,14 +409,19 @@ public class McpClientHttpTests : IAsyncLifetime
         finally { root.Delete(recursive: true); }
     }
 
+    private static string[] Uploads(string root, string id)
+    {
+        var dir = Path.Combine(root, AgentFileNames.AgentsDir, id, AgentFileNames.UploadsDir);
+        return Directory.Exists(dir) ? Directory.GetFiles(dir) : [];
+    }
+
     private void AssertImageFiles(ImageCase? scenario, bool vision, bool expectPair, JsonArray messages,
         IReadOnlyList<ChatMessage> history, string root, string id)
     {
         var result = _server!.LastResult!;
         if (scenario is not null and not ImageCase.Error)
             Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Buttons), result["structuredContent"]));
-        var dir = Path.Combine(root, AgentFileNames.AgentsDir, id, AgentFileNames.UploadsDir);
-        var uploads = Directory.Exists(dir) ? Directory.GetFiles(dir) : [];
+        var uploads = Uploads(root, id);
         var tools = history.Where(m => m.Role == ChatRole.Tool).Select(m => m.Content).ToArray();
         Assert.Equal(_server.ToolCalls, tools.Length);
         Assert.Equal(tools, messages.Where(m => (string?)m!["role"] == "tool").Select(m => (string?)m!["content"]));
@@ -356,13 +458,122 @@ public class McpClientHttpTests : IAsyncLifetime
         }
     }
 
-    private sealed class ImageTool(McpClient client, McpToolInfo tool, string root, bool stage) : ITool
+    private sealed class FrameTrial(bool temporary, bool next, bool ordinary, FrameChange change)
+    {
+        public Dictionary<string, ChatAttachment> Files { get; } = [];
+        private (int Turn, string Window, int Revision, int Generation) _now = (1, "A", 1, 0), _observed;
+        private ChatAttachment? _pending;
+
+        public ILlmClient Wrap(ILlmClient client) => temporary ? new FrameClient(this, client) : client;
+
+        public void Begin() => _observed = _now;
+
+        public void BeforeSend()
+        {
+            if (_now.Turn == 1 && change == FrameChange.Late) _now.Revision++;
+        }
+
+        // Один синтетический снимок на вызов. Обычные вложения не трогаем.
+        public void Capture(ToolContext context, ChatAttachment file, byte[] bytes)
+        {
+            Files.Add(Convert.ToBase64String(bytes), file);
+            if (temporary)
+            {
+                Assert.True(context.StagedImages.Remove(file));
+                _pending = file;
+            }
+            if (_now.Turn != 1) return;
+            switch (change)
+            {
+                case FrameChange.Window: _now.Window = "B"; break;
+                case FrameChange.Revision: _now.Revision++; break;
+                case FrameChange.Turn: _now.Turn++; break;
+                case FrameChange.Return:
+                    _now.Window = "B";
+                    _now.Generation++;
+                    _now.Window = "A";
+                    _now.Generation++;
+                    break;
+            }
+        }
+
+        private sealed class FrameClient(FrameTrial trial, ILlmClient client) : ILlmClient
+        {
+            public IAsyncEnumerable<LlmChunk> StreamAsync(LlmRequest request, CancellationToken cancellationToken = default)
+            {
+                var file = trial._pending;
+                trial._pending = null;
+                if (file is not null && request.AllowImages && trial._observed == trial._now && request.Messages[^1].Role == ChatRole.Tool)
+                {
+                    var frame = new ChatMessage { Role = ChatRole.User, Content = FrameLabel, Attachments = [file] };
+                    request = request with { Messages = [.. request.Messages, frame] };
+                }
+                return client.StreamAsync(request, cancellationToken);
+            }
+        }
+
+        public async Task RunAsync(AgentSupervisor supervisor, AgentId id, FileAgentStore agents,
+            ServerEndpoint endpoint, FakeHttpMcpServer server, ImageModel model)
+        {
+            if (ordinary)
+            {
+                var bytes = Convert.FromBase64String(OrdinaryPng);
+                Files[OrdinaryPng] = new ChatAttachment
+                {
+                    Path = agents.SaveUpload(id.Value, "ordinary.png", bytes), Mime = "image/png", SizeBytes = bytes.Length,
+                };
+            }
+            supervisor.Send(id, "Снимки", wake: false, attachments: ordinary ? [Files[OrdinaryPng]] : null);
+            Assert.Null((await supervisor.RunTurnAsync(id)).Error);
+            Assert.Equal(2, model.Requests.Count);
+            Assert.Null(_pending);
+            AssertHistory(agents.LoadHistory(id.Value), finished: false);
+            _now = (2, "A", 1, _now.Generation);
+            endpoint.Vision = next;
+            supervisor.Send(id, "Дальше", wake: false);
+            Assert.Null((await supervisor.RunTurnAsync(id)).Error);
+            Assert.Equal(3, model.Requests.Count);
+            Assert.Equal(1, server.ToolCalls);
+            _now.Turn = 3;
+            endpoint.Vision = true;
+            server.Images = [Pngs[1]];
+            supervisor.Send(id, "Обнови", wake: false);
+            Assert.Null((await supervisor.RunTurnAsync(id)).Error);
+            Assert.Null(_pending);
+            Assert.Equal(ordinary ? 3 : 2, Files.Count);
+            AssertHistory(agents.LoadHistory(id.Value), finished: true);
+            foreach (var (png, file) in Files)
+            {
+                Assert.False(Path.IsPathRooted(file.Path));
+                Assert.Equal(Convert.FromBase64String(png).LongLength, file.SizeBytes);
+                Assert.Equal(png, Convert.ToBase64String(agents.ReadDataFile(file.Path)!));
+            }
+        }
+
+        private void AssertHistory(IReadOnlyList<ChatMessage> history, bool finished)
+        {
+            var users = history.Where(m => m.Role == ChatRole.User).ToArray();
+            var expected = ExpectedUsers(finished ? 4 : 1, ordinary, !temporary, finished && !temporary, "[изображения из load_image]");
+            Assert.Equal(expected.Count, users.Length);
+            for (int i = 0; i < users.Length; i++)
+            {
+                var (text, png) = expected[i];
+                Assert.EndsWith(text, users[i].Content);
+                Assert.Equal(png is null ? null : Files[png].Path, users[i].Attachments?.SingleOrDefault()?.Path);
+            }
+            Assert.DoesNotContain(history, m => m.Role != ChatRole.User && m.Attachments is { Count: > 0 });
+        }
+    }
+
+    private sealed class ImageTool(McpClient client, McpToolInfo tool, string root, bool stage, FrameTrial? frames) : ITool
     {
         public ToolDefinition Definition { get; } = new() { Name = "fake_" + tool.Name, Description = tool.Description };
 
         public Task<string> ExecuteAsync(string argumentsJson, ToolContext context, CancellationToken cancellationToken)
         {
             var args = JsonNode.Parse(argumentsJson)!.AsObject();
+            frames?.Begin();
+            frames?.BeforeSend();
             return stage
                 ? client.CallToolAsync(tool.Name, args, result => StagePngs(result, context), cancellationToken)
                 : client.CallToolAsync(tool.Name, args, cancellationToken);
@@ -385,13 +596,14 @@ public class McpClientHttpTests : IAsyncLifetime
             {
                 var path = Path.Combine(root, $"{Guid.NewGuid():N}.png");
                 File.WriteAllBytes(path, bytes);
-                if (context.StageImage!(path) is null) throw new IOException("StageImage");
+                var file = context.StageImage!(path) ?? throw new IOException("StageImage");
+                frames?.Capture(context, file, bytes);
             }
             return content[0]!["text"]!.GetValue<string>();
         }
     }
 
-    private sealed class ImageModel(bool failNext, ImageCase? scenario) : HttpMessageHandler
+    private sealed class ImageModel(bool failNext, ImageCase? scenario, bool refresh) : HttpMessageHandler
     {
         public List<JsonArray> Requests { get; } = [];
 
@@ -406,6 +618,7 @@ public class McpClientHttpTests : IAsyncLifetime
                 1 when scenario == ImageCase.Selection => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\",\"_shoggoth_select\":{\"array\":\"buttons\",\"fields\":[\"id\"]}}"}}]}}]}""",
                 1 => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\"}"}}]}}]}""",
                 3 when failNext => fail,
+                4 when refresh => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\"}"}}]}}]}""",
                 _ => """data: {"choices":[{"delta":{"content":"Готово"}}]}""",
             };
             return new HttpResponseMessage(HttpStatusCode.OK)
