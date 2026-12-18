@@ -19,7 +19,8 @@ import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-if __name__ != "__main__" or sys.argv[1:] not in (["--observe-4-6"], ["--observe-4-7"], ["--windows-4-6"]):
+if __name__ != "__main__" or sys.argv[1:] not in (
+        ["--observe-4-6"], ["--observe-4-7"], ["--windows-4-6"], ["--observe-4-11"], ["--windows-4-11"]):
     from PIL import Image, ImageChops, ImageDraw, ImageFont, __version__ as pillow_version
 
 HERE = Path(__file__).resolve().parent
@@ -1962,7 +1963,66 @@ def desktop46(stack, name, create=False):
     return win32gui
 
 
-def windows46():
+class Marker411:
+    key = "CU411.TestMarker"
+    fields = {"session": {"type": "string"}, "window": {"const": "A"}, "generation": {"type": "integer"},
+              "valid": {"const": True}, "owner": {"type": "integer"}}
+
+    def __init__(self, gui, windows, epoch):
+        import ctypes as c
+        import ctypes.wintypes as w
+
+        self.gui, self.windows, self.epoch = gui, windows, epoch
+        self.user = c.WinDLL("user32", use_last_error=True)
+        self.user.GetPropW.argtypes = [w.HWND, w.LPCWSTR]
+        self.user.GetPropW.restype = w.HANDLE
+        self.user.SetPropW.argtypes = [w.HWND, w.LPCWSTR, w.HANDLE]
+        self.last = self.outcome = None
+
+    def read(self, label):
+        return self.user.GetPropW(self.windows[label], self.key) or 0
+
+    def live(self, stamp, owner):
+        a = self.windows["A"]
+        return stamp["owner"] == owner and self.gui.GetActiveWindow() == a and self.gui.GetFocus() == a
+
+    def decide(self, args, owner):
+        if args == {"op": "state"}:
+            return "state"
+        op = args.pop("op", None)
+        current = args.pop("current", None) if op == "issue" else None
+        number, stamp = args.get("operation"), args.get("stamp")
+        if (op not in ("issue", "apply", "revoke") or args.keys() != {"epoch", "operation", "action", "stamp"}
+                or args["epoch"] != self.epoch or args["action"] != "marker" or type(number) is not int or number < 1
+                or not isinstance(stamp, dict) or stamp.keys() != self.fields.keys()
+                or not isinstance(stamp["session"], str) or stamp["valid"] is not True or stamp["window"] != "A"
+                or type(stamp["owner"]) is not int or type(stamp["generation"]) is not int):
+            return "invalid"
+        if op == "issue" and (self.last is None or number > self.last["operation"]):
+            if stamp != current or not self.live(stamp, owner):
+                return "invalid"
+            self.last, self.outcome = args, "issued"
+        if args != self.last:
+            return "invalid"
+        if op == "issue" or self.outcome != "issued":
+            return self.outcome
+        if op == "revoke":
+            self.outcome = "revoked"
+            return self.outcome
+        self.outcome = "stale"
+        if not self.live(stamp, owner):
+            return self.outcome
+        if not self.user.SetPropW(self.windows["A"], self.key, self.read("A") + 1):
+            raise RuntimeError("Synthetic marker write failed")
+        self.outcome = "duplicate"
+        return "written"
+
+    def call(self, args, owner):
+        outcome = self.decide(args, owner)
+        return dict(outcome=outcome, epoch=self.epoch, a=self.read("A"), b=self.read("B"))
+
+
+def windows46(with_marker):
     import ctypes as c
     import uuid
     import win32con as wc
@@ -1988,11 +2048,15 @@ def windows46():
 
         active = activate(windows["A"])
         owner = 0
+        marker = Marker411(gui, windows, name) if with_marker else None
         print(json.dumps([name, threading.get_native_id(), windows]), flush=True)
         for line in sys.stdin:
             sequence = line.strip()
             if sequence == "owner":
                 print(owner, flush=True)
+                continue
+            if marker and sequence.startswith("{"):
+                print(json.dumps(marker.call(json.loads(sequence), owner)), flush=True)
                 continue
             if sequence not in TRIALS46.values():
                 raise ValueError("Unknown window sequence")
@@ -2008,7 +2072,7 @@ def windows46():
             print("".join(actual), flush=True)
 
 
-def serve46(stamp, trial):
+def serve46(stamp, trial, marker):
     tools = [{"name": "stamp", "description": "Read the current synthetic window stamp.",
               "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
              {"name": "trial", "description": "Run an isolated window transition trial.",
@@ -2016,6 +2080,15 @@ def serve46(stamp, trial):
                               "properties": {"mode": {"type": "string"}, "to": {"type": "string"}},
                               "oneOf": [{"properties": {"mode": {"const": key}, "to": {"const": value}}}
                                         for key, value in TRIALS46.items()]}}]
+    if marker:
+        fields = Marker411.fields
+        binding = {"op": {"enum": ["issue", "apply", "revoke"]}, "operation": {"type": "integer", "minimum": 1},
+                   "epoch": {"type": "string"}, "action": {"const": "marker"},
+                   "stamp": {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}}
+        tools.append({"name": "marker", "description": "Read, issue, apply or revoke a synthetic marker on window A.",
+                      "inputSchema": {"type": "object", "oneOf": [
+                          {"properties": {"op": {"const": "state"}}, "required": ["op"], "additionalProperties": False},
+                          {"properties": binding, "required": list(binding), "additionalProperties": False}]}})
     for line in sys.stdin:
         msg = json.loads(line)
         if "id" not in msg:
@@ -2032,6 +2105,8 @@ def serve46(stamp, trial):
             args = params.get("arguments", {})
             if params.get("name") == "stamp" and args == {}:
                 data = stamp()
+            elif marker and params.get("name") == "marker":
+                data = marker(args)
             elif params.get("name") == "trial" and any(
                     args == {"mode": mode, "to": seq} for mode, seq in TRIALS46.items()):
                 data = trial(args["mode"], args["to"])
@@ -2046,7 +2121,7 @@ def serve46(stamp, trial):
         print(json.dumps(response), flush=True)
 
 
-def watch46(child, stack, with_owner):
+def watch46(child, stack, with_owner, with_marker):
     import ctypes as c
     import ctypes.wintypes as w
     import uuid
@@ -2152,16 +2227,25 @@ def watch46(child, stack, with_owner):
             session, active, generation = uuid.uuid4().hex, confirmed["window"], 0
         return dict(raw=raw, confirmed=confirmed, events="".join(events), focus="".join(focused), actual=actual)
 
-    serve46(stamp, trial)
+    def call_marker(args):
+        if not isinstance(args, dict) or "current" in args:
+            args = {}
+        if args.get("op") == "issue":
+            args["current"] = stamp()
+        print(json.dumps(args), file=child.stdin, flush=True)
+        return json.loads(reply())
+
+    serve46(stamp, trial, call_marker if with_marker else None)
 
 
-def observe46(with_owner):
-    with subprocess.Popen([sys.executable, "-I", "-B", "-u", __file__, "--windows-4-6"],
+def observe46(with_owner, with_marker):
+    mode = "--windows-4-11" if with_marker else "--windows-4-6"
+    with subprocess.Popen([sys.executable, "-I", "-B", "-u", __file__, mode],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                           creationflags=subprocess.CREATE_NO_WINDOW) as child:
         try:
             with ExitStack() as stack:
-                watch46(child, stack, with_owner)
+                watch46(child, stack, with_owner, with_marker)
         finally:
             child.stdin.close()
             try:
@@ -2181,17 +2265,19 @@ def main():
     mode.add_argument("--observe-4-1", action="store_true")
     mode.add_argument("--observe-4-6", action="store_true")
     mode.add_argument("--observe-4-7", action="store_true")
+    mode.add_argument("--observe-4-11", action="store_true")
     mode.add_argument("--windows-4-6", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--windows-4-11", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--self-test-2", action="store_true")
     mode.add_argument("--self-test-3", action="store_true")
     mode.add_argument("--self-test-3-2", action="store_true")
     mode.add_argument("--model-port", type=int)
     args = parser.parse_args()
-    if args.observe_4_6 or args.observe_4_7:
-        return observe46(args.observe_4_7)
-    if args.windows_4_6:
-        return windows46()
+    if args.observe_4_6 or args.observe_4_7 or args.observe_4_11:
+        return observe46(args.observe_4_7 or args.observe_4_11, args.observe_4_11)
+    if args.windows_4_6 or args.windows_4_11:
+        return windows46(args.windows_4_11)
     if not __debug__:
         raise RuntimeError("Run without -O so contract checks are enabled")
     if args.observe or args.observe_3_2 or args.observe_4_1:
