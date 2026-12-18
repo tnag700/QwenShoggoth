@@ -10,6 +10,7 @@ using Shoggoth.Core.Background;
 using Shoggoth.Core.Board;
 using Shoggoth.Core.Chat;
 using Shoggoth.Core.Llm;
+using Shoggoth.Core.Mcp;
 using Shoggoth.Core.Projects;
 using Shoggoth.Core.Runtime;
 using Shoggoth.Core.Slots;
@@ -20,6 +21,11 @@ using Shoggoth.Infrastructure.Llm;
 using Shoggoth.Infrastructure.Storage;
 using static Admission;
 
+if (args is ["--self-test-4-6"])
+{
+    await WindowChecks.Run();
+    return;
+}
 var checks = await TestProtocol();
 await TestStaging(cancel: false);
 checks.Add("failed second StageImage preserves only earlier calls");
@@ -33,7 +39,7 @@ if (args is ["--self-test"])
 ushort port = 0;
 if (args is not ["--self-test-3"] &&
     (args is not ["--receiver-port", var value] || !ushort.TryParse(value, out port) || port == 0))
-    throw new ArgumentException("Expected --self-test, --self-test-3 or --receiver-port PORT");
+    throw new ArgumentException("Expected --self-test, --self-test-3, --self-test-4-6 or --receiver-port PORT");
 var input = await JsonSerializer.DeserializeAsync<Inputs>(Console.OpenStandardInput());
 var root = Directory.CreateTempSubdirectory("qs-vision-");
 try
@@ -1045,5 +1051,81 @@ sealed class CancelAfterBin(byte[] wire, int boundary, CancellationTokenSource c
         int n = await base.ReadAsync(buffer, token);
         if (Position == boundary) cts.Cancel();
         return n;
+    }
+}
+
+static class WindowChecks
+{
+    sealed record Stamp(string Session, string Window, int Generation, bool Valid);
+    sealed record Trial(Stamp Raw, Stamp Confirmed, string Events, string Focus, string Actual);
+
+    public static async Task Run([System.Runtime.CompilerServices.CallerFilePath] string file = "")
+    {
+        var config = new McpServerConfig
+        {
+            Name = "window-test", Transport = "stdio", Command = "python",
+            Args = ["-I", "-B", "-u", Path.Combine(Path.GetDirectoryName(file)!, "VisionProbe.py"), "--observe-4-6"]
+        };
+        (string Mode, string To, string Events, string Focus)[] cases =
+        [
+            ("stable", "AA", "", ""), ("leave", "B", "B", "B"), ("return", "A", "A", "A"),
+            ("gap", "BA", "", ""), ("aba", "BA", "BA", "BA"),
+            ("silent", "BA", "", "BA"), ("burst", "BABABABA", "BABABABA", "BABABABA"),
+            ("both", "BA", "", ""), ("recovery", "A", "", "")
+        ];
+        HashSet<string> sessions = [];
+        for (int pass = 1; pass <= 2; pass++)
+        {
+            int calls = 0, ignored = 0;
+            var client = new McpClient(config, new McpOptions { CallTimeoutSeconds = 5 },
+                line => { if (line.Contains("notifications/cu_window")) ignored++; });
+            async Task<T> Call<T>(string tool, System.Text.Json.Nodes.JsonObject args)
+            {
+                calls++;
+                return JsonSerializer.Deserialize<T>(await client.CallToolAsync(tool, args), JsonSerializerOptions.Web)!;
+            }
+
+            var timer = Stopwatch.StartNew();
+            List<(string Mode, bool Window, bool Raw, bool Confirmed)> samples = [];
+            await client.InitializeAsync();
+            using var process = Process.GetProcessById(client.StdioProcessId!.Value);
+            await using (client)
+            {
+                _ = process.Handle; // Keep the exit code available after EOF.
+                if (!client.Tools.Select(t => t.Name).Order().SequenceEqual(["stamp", "trial"]))
+                    throw new InvalidOperationException("Window tools missing");
+                var current = await Call<Stamp>("stamp", new());
+                bool Fresh(Stamp s) => s is { Valid: true, Window: "A", Generation: 0, Session.Length: > 0 }
+                    && sessions.Add(s.Session);
+                if (!Fresh(current)) throw new InvalidOperationException("Expected a fresh A session");
+                calls++;
+                var invalid = await client.CallToolAsync("trial", new() { ["mode"] = "stable", ["to"] = "B" });
+                if (!invalid.StartsWith("MCP error [-32602]")) throw new InvalidOperationException(invalid);
+                for (int round = 0; round < 10; round++)
+                foreach (var (mode, to, events, focus) in cases)
+                {
+                    var before = await Call<Stamp>("stamp", new());
+                    int previous = ignored;
+                    var sample = await Call<Trial>("trial", new() { ["mode"] = mode, ["to"] = to });
+                    var after = await Call<Stamp>("stamp", new());
+                    var raw = before with { Window = to[^1].ToString() };
+                    bool revoked = mode is "gap" or "silent";
+                    var expected = raw with { Generation = before.Generation + events.Length };
+                    if (before != current || sample.Actual != to || sample.Raw != raw ||
+                        sample.Events != events || sample.Focus != focus || ignored - previous != (events.Length == 0 ? 0 : 1) ||
+                        (revoked ? sample.Confirmed != (raw with { Valid = false }) || !Fresh(after) :
+                            sample.Confirmed != expected || after != expected))
+                        throw new InvalidOperationException($"Window mismatch {pass}/{round}/{mode}: {before}, {sample}, {after}");
+                    current = after;
+                    // Negative control: losing BOTH event streams hides A → B → A even after confirmation.
+                    samples.Add((mode, before.Window == sample.Raw.Window, before == sample.Raw, before == sample.Confirmed));
+                }
+            }
+            if (!process.HasExited || process.ExitCode != 0)
+                throw new InvalidOperationException("Window observer shutdown failed: " + client.StderrTail(800));
+            var results = samples.GroupBy(s => s.Mode).Select(g => new { mode = g.Key, trials = g.Count(),
+                sameWindow = g.Count(s => s.Window), sameRaw = g.Count(s => s.Raw), admitted = g.Count(s => s.Confirmed) });
+            Console.WriteLine(JsonSerializer.Serialize(new { pass, calls, ignored, elapsedMs = timer.ElapsedMilliseconds, results }));
+        }
     }
 }
