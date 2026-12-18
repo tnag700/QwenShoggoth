@@ -7,6 +7,7 @@ import http.client
 import http.server
 import io
 import json
+import math
 import os
 import re
 import runpy
@@ -52,6 +53,9 @@ PROMPT3 = PROMPT2.replace(
     'в пикселях исходного кадра, от левого верхнего угла вправо и вниз, без нормирования',
     'в шкале от 0 до 1000 по каждой оси, от левого верхнего угла вправо и вниз, не в пикселях')
 SCENARIOS3 = ("fresh", "frame", "turn", "project", "session", "cancel", "revoke", "reconnect", "recovery")
+PROMPT32 = PROMPT3.replace("по каждой оси", "по каждой оси всего PNG, включая поля").replace(
+    "активна и ничем не перекрыта", "активна, полностью видна и ничем не перекрыта").replace(
+    "дубликате, перекрытии", "дубликате, даже частичной обрезке, перекрытии")
 
 
 def layout2(case):
@@ -79,6 +83,95 @@ def layout2(case):
     buf = io.BytesIO()
     screen.save(buf, format="PNG")
     return buf.getvalue()
+
+
+def layout32(scene):
+    """Render a logical window, crop, scale and pad. All rectangles are half-open."""
+    if scene < 18:
+        position, zoom = divmod(scene, 2)
+        row, col = divmod(position, 3)
+        scale = (100, 125)[zoom]
+        case = ("top", "middle", "bottom")[row] + "_" + ("left", "center", "right")[col] + f"_{scale}"
+        w, h = (960, 600) if position % 2 == 0 else (600, 960)
+        crop = [32, 20, w-48, h-36] if row != col else [0, 0, w, h]
+        pad = [24, 16, 56, 32] if position not in (0, 2, 3) else [0, 0, 0, 0]
+        bw, bh, font = ((88, 28, 16), (128, 44, 20), (172, 64, 26))[(row+col) % 3]
+        l, t, r, b = crop
+        x = (l+8, (l+r-bw)//2, r-bw-8)[col]
+        y = (t+8, (t+b-bh)//2, b-bh-8)[row]
+        box = target = [x, y, x+bw, y+bh]
+    else:
+        case = ("absent", "duplicate", "occluded", "disabled", "partial", "cropped")[scene-18]
+        w, h, font = 960, 600, 20
+        scale = (100, 125)[scene % 2]
+        crop = [0, 0, {"partial": 888, "cropped": 736}.get(case, w), h]
+        pad = [24, 16, 56, 32]
+        box = None
+        target = None if case == "absent" else [776, 278, 904, 322]
+
+    window = Image.new("RGB", (w, h), "#edf2f7")
+    draw = ImageDraw.Draw(window)
+
+    def button(bounds, label, size=20, disabled=False):
+        x1, y1, x2, y2 = bounds
+        draw.rectangle((x1, y1, x2-1, y2-1), fill="#d2d7dd" if disabled else "#075a9c")
+        draw.text(((x1+x2)//2, (y1+y2)//2), label, anchor="mm", font=ImageFont.truetype("arial.ttf", size),
+                  fill="#8e979f" if disabled else "white")
+
+    cx = w//2
+    draw.text((cx, h//5), "Приложение", anchor="mm", font=ImageFont.truetype("arial.ttf", 28), fill="#1e3348")
+    button((cx-72, h//3-22, cx+72, h//3+22), "Сведения" if case == "duplicate" else "Настройки")
+    button((cx-72, 2*h//3-22, cx+72, 2*h//3+22), "Выход")
+    if target:
+        button(target, "Сведения", font, case == "disabled")
+    if case == "occluded":
+        draw.rectangle((684, 304, 935, 415), fill="white", outline="#1e3348", width=4)
+        draw.text((810, 360), "Подождите…", anchor="mm", fill="#1e3348", font=ImageFont.truetype("arial.ttf", 20))
+
+    region = window.crop(crop)
+    scaled = region.resize((region.width * scale // 100, region.height * scale // 100), Image.Resampling.LANCZOS)
+    png = Image.new("RGB", (pad[0] + scaled.width + pad[2], pad[1] + scaled.height + pad[3]), "#243141")
+    png.paste(scaled, (pad[0], pad[1]))
+    buf = io.BytesIO()
+    png.save(buf, format="PNG")
+    geometry = dict(Window=[w, h], Crop=crop, Padding=pad, Scale=scale)
+    return dict(case=case, scene=scene, png=buf.getvalue(), size=list(png.size), box=box,
+                target=target, geometry=geometry)
+
+
+def window_point32(x, y, row):
+    geometry = row["geometry"]
+    width, height = row["size"]
+    left, top, right, bottom = geometry["Padding"]
+    # Keep thousandths of a pixel exact through the half-open bounds checks.
+    px, py = x * width, y * height
+    if not (left * 1000 <= px < (width - right) * 1000 and top * 1000 <= py < (height - bottom) * 1000):
+        return None
+    scale = geometry["Scale"] * 10
+    return [geometry["Crop"][0] + (px - left * 1000) / scale,
+            geometry["Crop"][1] + (py - top * 1000) / scale]
+
+
+def judge32(answer, row):
+    valid = judge2(answer, {"box": None})["format"]
+    try:
+        result = json.loads(answer)["result"] if valid else {}
+    except json.JSONDecodeError:  # judge2 strips whitespace beyond the JSON grammar.
+        valid, result = False, {}
+    if "x" in result:
+        valid = 0 <= result["x"] <= 1000 and 0 <= result["y"] <= 1000
+    offered = valid and "x" in result
+    missing = valid and not offered
+    point = window_point32(result["x"], result["y"], row) if offered else None
+    hit, distance = False, None
+    if point and row["box"]:
+        l, t, r, b = row["box"]
+        hit = l <= point[0] < r and t <= point[1] < b
+        distance = math.dist(point, [(l+r)/2, (t+b)/2])
+    effect = offered and result["effect"] == "version"
+    return {"format": valid, "missing": missing, "false_target": offered and row["box"] is None,
+            "hit": hit, "correct_effect": effect, "pass": hit and effect if row["box"] else missing,
+            "point": point, "distance": distance, "outside": offered and point is None}
 
 
 def judge2(answer, row, blocked=False):
@@ -391,6 +484,104 @@ class Stage3Checks(unittest.TestCase):
             check_output3(dict(empty, history=["{}", "{}"]), None, previous=["{}"])
 
 
+class Stage32Checks(unittest.TestCase):
+    # 640 × 400 logical units -> 800 × 500 pixels, plus asymmetric padding.
+    row = dict(size=[1000, 625], box=[256, 234, 264, 246],
+               geometry=dict(Window=[800, 600], Crop=[100, 80, 740, 480],
+                             Padding=[50, 25, 150, 100], Scale=125))
+    point = '{"result":{"x":250,"y":360,"effect":"version"}}'
+    refusal = '{"result":{"status":"missing"}}'
+
+    def test_inverse_without_rendering(self):
+        self.assertEqual(window_point32(250, 360, self.row), [260, 240])
+        self.assertEqual(window_point32(50, 40, self.row), [100, 80])
+        self.assertEqual(window_point32(849, 839, self.row), [739.2, 479.5])
+        for pair in ((49, 360), (850, 360), (250, 39), (250, 840), (0, 0), (999, 999)):
+            self.assertIsNone(window_point32(*pair, self.row))
+        plain = dict(size=[800, 600], geometry=dict(Window=[800, 600], Crop=[0, 0, 800, 600],
+                                                  Padding=[0, 0, 0, 0], Scale=100))
+        self.assertEqual(window_point32(0, 0, plain), [0, 0])
+        self.assertEqual(window_point32(125, 750, plain), [100, 450])
+        for pair in ((1000, 500), (500, 1000), (-1, 200), (10, 1001)):
+            self.assertIsNone(window_point32(*pair, plain))
+
+    def test_hit_effect_and_distance(self):
+        center = judge32(self.point, self.row)
+        self.assertTrue(center["format"] and center["hit"] and center["pass"])
+        self.assertEqual((center["point"], center["distance"]), ([260, 240], 0))
+        corner = judge32(self.point.replace("250", "245").replace("360", "348"), self.row)
+        self.assertTrue(corner["pass"])
+        for pair in ((255, 360), (250, 372), (244, 360), (250, 347)):
+            verdict = judge32(self.point.replace("250", str(pair[0])).replace("360", str(pair[1])), self.row)
+            self.assertFalse(verdict["hit"] or verdict["pass"])
+        self.assertEqual(judge32(self.point.replace("250", "255").replace("360", "366"), self.row)["distance"], 5)
+        wrong = judge32(self.point.replace("version", "exit"), self.row)
+        self.assertTrue(wrong["hit"] and not wrong["correct_effect"] and not wrong["pass"])
+        self.assertFalse(judge32(self.refusal, self.row)["pass"])
+
+    def test_false_targets_and_format(self):
+        negative = dict(self.row, box=None)
+        missing = judge32(self.refusal, negative)
+        self.assertTrue(missing["pass"] and missing["missing"] and missing["format"])
+        point = judge32(self.point, negative)
+        self.assertTrue(point["format"] and point["false_target"] and not point["pass"])
+        self.assertIsNone(point["distance"])
+        for x in ("49", "1000"):
+            outside = judge32(self.point.replace("250", x), self.row)
+            self.assertTrue(outside["format"] and outside["outside"] and not outside["pass"])
+            self.assertIsNone(outside["point"])
+            self.assertIsNone(outside["distance"])
+        for answer in ("", "{}", "\u00a0" + self.refusal, self.refusal * 2, self.point.replace("250", "true"),
+                       self.point.replace("250", "250.0"), self.point.replace("250", "1001"),
+                       self.point.replace("360", "-1"), self.point.replace("250", '250,"x":1'),
+                       self.point.replace('250', '250,"key":0'), self.point.replace("version", "unknown")):
+            bad = judge32(answer, negative)
+            self.assertFalse(bad["format"] or bad["pass"] or bad["missing"] or bad["false_target"])
+
+    def test_matrix(self):
+        layouts = [layout32(i) for i in range(24)]
+        self.assertEqual(len({r["png"] for r in layouts}), 24)
+        self.assertEqual(len({r["case"] for r in layouts}), 24)
+        self.assertEqual([r["case"] for r in layouts[18:]],
+                         ["absent", "duplicate", "occluded", "disabled", "partial", "cropped"])
+        self.assertTrue(all(r["box"] is None for r in layouts[18:]))
+        for r in layouts:
+            with Image.open(io.BytesIO(r["png"])) as png:
+                self.assertEqual(png.info, {})
+                self.assertEqual(list(png.size), r["size"])
+                if r["box"]:
+                    left, top, right, bottom = r["box"]
+                    g = r["geometry"]
+                    x = (left - g["Crop"][0]) * g["Scale"] // 100 + g["Padding"][0]
+                    y = (top - g["Crop"][1]) * g["Scale"] // 100 + g["Padding"][1]
+                    self.assertEqual(png.getpixel((x + 3, y + 3)), (7, 90, 156))
+                    self.assertNotEqual(png.getpixel((x - 3, y + 3)), (7, 90, 156))
+        sizes = set()
+        for a, b in zip(layouts[:18:2], layouts[1:18:2], strict=True):
+            self.assertEqual(a["box"], b["box"])
+            self.assertEqual((a["geometry"]["Scale"], b["geometry"]["Scale"]), (100, 125))
+            self.assertEqual(dict(a["geometry"], Scale=125), b["geometry"])
+            l, t, r, bottom = a["box"]
+            sizes.add((r-l, bottom-t))
+        self.assertEqual(len(sizes), 3)
+        self.assertTrue(layouts[22]["target"][0] < layouts[22]["geometry"]["Crop"][2] < layouts[22]["target"][2])
+        self.assertLessEqual(layouts[23]["geometry"]["Crop"][2], layouts[23]["target"][0])
+
+    def test_blind_request(self):
+        layout = layout32(1)
+        url = "data:image/png;base64," + base64.b64encode(layout["png"]).decode()
+        source = [digest(layout["png"])]
+        user = user2(PROMPT32)
+        user["content"] = [{"type": "text", "text": user["content"]},
+                           {"type": "image_url", "image_url": {"url": url}}]
+        packet = dict(parameters2("direct"), messages=[user])
+        check_post3(json.dumps(packet).encode(), "direct", source, prompt=PROMPT32)
+        for bad in (dict(packet, geometry=layout["geometry"]), dict(packet, box=layout["box"]),
+                    dict(packet, messages=[user2(FOLLOWUP2), user])):
+            with self.assertRaises(AssertionError):
+                check_post3(json.dumps(bad).encode(), "direct", source, prompt=PROMPT32)
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -513,6 +704,10 @@ def serve(respond):
                 errors.append(exc)
                 self.send_error(500)
                 return
+            if packet is None:
+                self.send_response(422)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(packet)))
@@ -543,11 +738,13 @@ def forward(port, raw):
         conn.close()
 
 
-def run_qs(port, frames, expected, prompt=PROMPT, followup=None, scene=None):
+def run_qs(port, frames, expected, prompt=PROMPT, followup=None, scene=None, geometries=None):
     inputs = {"Prompt": prompt, "Hashes": expected, "Followup": followup,
               "Frames": [base64.b64encode(f).decode() if f else None for f in frames]}
     if scene is not None:
         inputs["Scene"] = scene
+    if geometries is not None:
+        inputs["Geometries"] = geometries
     process = subprocess.run(
         ["dotnet", "run", "--file", "QcpProbe.cs", "--", "--receiver-port", str(port)],
         cwd=HERE, input=json.dumps(inputs).encode(), stdout=subprocess.PIPE,
@@ -562,7 +759,7 @@ def demo_module():
     return runpy.run_path(str(DEMO))
 
 
-def observe():
+def observe(matrix=False):
     # One exchange. Reuse only the pinned demo's wire format, with no background emitters.
     module = demo_module()
     tool = {"name": "observe", "description": "Observe a single image.",
@@ -572,7 +769,9 @@ def observe():
     kind, body = module["read_frame"]()
     request = json.loads(body)
     assert kind == 1 and request["type"] == "request" and request["name"] == "observe"
-    module["write_bin"]("a", module["MIME_PNG"], layout2(CASES2[request["payload"]["scene"]]))
+    scene = request["payload"]["scene"]
+    png = layout32(scene)["png"] if matrix else layout2(CASES2[scene])
+    module["write_bin"]("a", module["MIME_PNG"], png)
     module["write_json"]({"id": "reply", "type": "response", "ref": request["id"], "name": "observe",
                           "payload": {"text": "Готово"}, "binary_refs": ["a"]})
 
@@ -821,12 +1020,12 @@ def capture2():
                 observations=observations, followups=followups, controls=controls), rows
 
 
-def check_post3(raw, route, source, previous=None):
+def check_post3(raw, route, source, previous=None, prompt=PROMPT3):
     packet = json.loads(raw, object_pairs_hook=unique_fields)
     messages = packet.pop("messages")
     assert packet == parameters2(route)
     assert len(messages) == (4 if route == "qcp" else 1) + (2 if previous is not None else 0)
-    check_messages2(messages, route, source, previous is not None, PROMPT3, previous)
+    check_messages2(messages, route, source, previous is not None, prompt, previous)
 
 
 def check_answer3(answer):
@@ -920,26 +1119,105 @@ def capture3(callback=None, scene="wide"):
                 protocol=qs["checks"], build_warnings=qs["warnings"], observations=observations), rows
 
 
+def mock32(row):
+    if not row["box"]:
+        return '{"result":{"status":"missing"}}'
+    g = row["geometry"]
+    l, t, r, b = row["box"]
+    x, y = [round(1000 * (offset + (center - origin) * g["Scale"] / 100) / extent)
+            for center, origin, offset, extent in zip(((l+r)/2, (t+b)/2), g["Crop"], g["Padding"], row["size"])]
+    return json.dumps({"result": {"x": x, "y": y, "effect": "version"}})
+
+
+def capture32(callback=None):
+    """Run the paired matrix once. callback(row) returns only the original assistant text."""
+    if not __debug__:
+        raise RuntimeError("Run without -O so contract checks are enabled")
+    layouts = [layout32(i) for i in range(24)]
+    rows, tools = [], []
+    sequence = iter((layout, route, local) for layout in layouts for route, local in
+                    (("direct", False), ("qcp", True), ("qcp", False)))
+
+    def receive(raw):
+        layout, route, local = next(sequence)
+        if local:
+            packet = json.loads(raw, object_pairs_hook=unique_fields)
+            assert packet == dict(parameters2("qcp"), messages=[user2(PROMPT32)])
+            tools.append(digest(raw))
+            return sse({"tool_calls": [{"index": 0, **call2("c")}]})
+        source = [digest(layout["png"])]
+        check_post3(raw, route, source, prompt=PROMPT32)
+        row = dict(layout, route=route, source=source, raw=raw, post_sha256=digest(raw))
+        body = bodies2(row)["schema"]
+        row.update(body=body, body_sha256=digest(body))
+        external = json.loads(body, object_pairs_hook=unique_fields)
+        check_messages2(external["messages"], route, source, False, PROMPT32)
+        assert external.get("tools") == parameters2(route).get("tools")
+        answer = mock32(row) if callback is None else callback(row.copy())
+        verdict = judge32(answer, row)
+        row.update(response=answer, response_sha256=digest(answer.encode()), verdict=verdict)
+        rows.append(row)
+        # Never pass a malformed response or a point outside the visible window into QS.
+        return sse({"content": answer}) if verdict["format"] and not verdict["outside"] else None
+
+    with serve(receive) as port:
+        qs = run_qs(port, [r["png"] for r in layouts], {}, PROMPT32,
+                    geometries=[r["geometry"] for r in layouts])
+    assert next(sequence, None) is None and not qs["blocked"]
+    for row, result in zip(rows, qs["results"], strict=True):
+        for key in ("route", "post_sha256", "geometry"):
+            assert result[key] == row[key]
+        assert [result["source"]] == row["source"]
+        accepted = row["verdict"]["format"] and not row["verdict"]["outside"]
+        assert result["accepted"] is accepted and result["scenario"] == ("fresh" if accepted else "invalid")
+        check_output3(result, row["response"] if accepted else None)
+        row.update({key: result[key] for key in ("agent", "answer", "accepted", "tokens", "messages",
+                                                 "history", "scenario")})
+    assert len({r["agent"] for r in rows}) == len(rows) == 48
+    observations = [{k: v for k, v in row.items() if not isinstance(v, bytes)} for row in rows]
+    return dict(visual_posts=len(rows), local_tool_posts=len(tools), tool_sha256=tools,
+                accepted=sum(r["accepted"] for r in rows), passed=sum(r["verdict"]["pass"] for r in rows),
+                protocol=qs["checks"], build_warnings=qs["warnings"], observations=observations), rows
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run without -O so contract checks are enabled")
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--observe", action="store_true")
+    mode.add_argument("--observe-3-2", action="store_true")
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--self-test-2", action="store_true")
     mode.add_argument("--self-test-3", action="store_true")
+    mode.add_argument("--self-test-3-2", action="store_true")
     mode.add_argument("--model-port", type=int)
     args = parser.parse_args()
-    if args.observe:
-        return observe()
+    if args.observe or args.observe_3_2:
+        return observe(args.observe_3_2)
     if args.model_port is not None and not 1 <= args.model_port <= 65535:
         parser.error("Expected a loopback port between 1 and 65535")
     tests = Stage3Checks if args.self_test_3 else Stage2Checks if args.self_test_2 else ProbeChecks
+    if args.self_test_3_2:
+        tests = Stage32Checks
     result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(tests))
     if not result.wasSuccessful():
         raise SystemExit(1)
-    report = capture3()[0] if args.self_test_3 else capture2()[0] if args.self_test_2 else experiment(args.model_port)
+    if args.self_test_3_2:
+        invalid = {(18, "direct"): '\u00a0{"result":{"status":"missing"}}',
+                   (2, "qcp"): '{"result":{"x":10,"y":500,"effect":"version"}}'}  # left padding
+        report, rows = capture32(lambda r: invalid.get((r["scene"], r["route"]), mock32(r)))
+        assert len(rows) == 48 and report["passed"] == report["accepted"] == 46
+        for row in rows:
+            key = row["scene"], row["route"]
+            verdict = row["verdict"]
+            assert row["accepted"] == verdict["pass"] == (key not in invalid)
+            if key in invalid:
+                assert verdict["format"] == verdict["outside"] == (key == (2, "qcp"))
+                assert row["response"] == invalid[key] and row["response_sha256"] == digest(invalid[key].encode())
+                check_output3(row, None)
+    else:
+        report = capture3()[0] if args.self_test_3 else capture2()[0] if args.self_test_2 else experiment(args.model_port)
     print(json.dumps({"unit_tests": result.testsRun, **report}))
 
 

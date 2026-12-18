@@ -38,13 +38,19 @@ var input = await JsonSerializer.DeserializeAsync<Inputs>(Console.OpenStandardIn
 var root = Directory.CreateTempSubdirectory("qs-vision-");
 try
 {
-    if (input?.Scene is int scene)
+    if (input?.Geometries != null || input?.Scene != null)
     {
-        await TestAdmission(root.CreateSubdirectory("admission").FullName, input.Frames[scene]!, input.Frames[1-scene]!, checks);
+        bool matrix = input.Geometries != null;
+        int first = input.Scene ?? 0;
+        await TestAdmission(root.CreateSubdirectory("admission").FullName, input.Frames[first]!, input.Frames[1-first]!, checks, matrix);
         List<object> results = [], blocked = [];
         if (port != 0)
-            foreach (string route in new[] { "direct", "qcp" })
-                await Run3(port, root.CreateSubdirectory(route).FullName, input, scene, route, results, blocked, checks);
+        {
+            for (int scene = first; scene < (matrix ? input.Frames.Length : first + 1); scene++)
+                foreach (string route in new[] { "direct", "qcp" })
+                    await Run3(port, root.CreateSubdirectory($"{route}-{scene}").FullName, input, scene, route, results, blocked, checks);
+            if (matrix) checks.Add($"{results.Count} fresh observations checked for single-use publication");
+        }
         Console.WriteLine(JsonSerializer.Serialize(new { checks, results, blocked }));
         return;
     }
@@ -364,7 +370,7 @@ static async Task TestBoundaries(ushort port, string root, Inputs input, List<st
     }
 }
 
-static async Task TestAdmission(string root, byte[] png, byte[] other, List<string> checks)
+static async Task TestAdmission(string root, byte[] png, byte[] other, List<string> checks, bool geometryChecks = false)
 {
     var store = new FileAgentStore(new JsonFileStore(root));
     var owner = new Owner("A", AgentId.New(), Guid.NewGuid(), 1, Guid.NewGuid());
@@ -483,6 +489,46 @@ static async Task TestAdmission(string root, byte[] png, byte[] other, List<stri
     Check(!canceled && !broken, "canceled POST and failed buffering cannot be replayed");
     Check(await Failure(true, true), "late POST failure cannot revoke a replacement observation");
     Check(!await Failure(true, false, synchronous: true), "synchronous POST cancellation cannot be replayed");
+
+    if (!geometryChecks) return;
+    var geometry = new { Scale = 100, Crop = new[] { 4, 8, 804, 408 }, Padding = new[] { 8, 12, 16, 20 },
+        Window = new[] { 840, 480 } };
+    var initial = JsonSerializer.SerializeToElement(geometry);
+    async Task Verify(string label, JsonElement changed, bool before = false, bool invalid = false, bool fresh = false)
+    {
+        ticket = gate.Capture(owner, sha, initial);
+        path = Save(png);
+        if (!gate.Confirm(ticket, store, path)) throw new Exception("Fresh save failed");
+        var attempt = new Attempt(owner, ticket, store, false) { Resolved = path };
+        int sent = 0;
+        if (before) attempt.ChangeGeometry(gate, changed);
+        var run = handler.VisualPost(attempt, body, default, () =>
+        {
+            sent++;
+            return Task.FromResult(new HttpResponseMessage(invalid ? System.Net.HttpStatusCode.UnprocessableEntity
+                                                                  : System.Net.HttpStatusCode.OK));
+        });
+        if (!before && await Task.WhenAny(attempt.Arrived.Task, run) == run)
+            throw new Exception($"{label}: no held response", run.Exception);
+        if (!before) attempt.ChangeGeometry(gate, changed);
+        attempt.ChangeGeometry(gate, initial); // Returning to A cannot revive a revoked observation.
+        attempt.Release.SetResult();
+        using var result = await run;
+        Check(sent == (before ? 0 : 1) && attempt.Accepted == fresh && attempt.Denied != fresh &&
+              attempt.Invalid == invalid && result.IsSuccessStatusCode == fresh && !gate.Accept(ticket, owner, default),
+              $"{label}: {(before ? "before POST" : "before publication")}");
+    }
+    foreach (var (label, next) in new[] {
+        ("scale", geometry with { Scale = 125 }),
+        ("crop", geometry with { Crop = [8, 8, 808, 408] }),
+        ("offset", geometry with { Padding = [12, 12, 12, 20] }) })
+    {
+        var changed = JsonSerializer.SerializeToElement(next);
+        await Verify(label, changed, before: true);
+        await Verify(label, changed);
+    }
+    await Verify("invalid HTTP 422", initial, invalid: true);
+    await Verify("unchanged", JsonSerializer.SerializeToElement(geometry), fresh: true);
 }
 
 static async Task Run3(ushort port, string root, Inputs input, int scene, string route,
@@ -522,7 +568,8 @@ static async Task Run3(ushort port, string root, Inputs input, int scene, string
             var turn = handler.Turn.Value!;
             if (id == turn.Actor.Agent) turn.Events.Add(ev);
         };
-        string[] scenarios = ["fresh", "frame", "turn", "project", "session", "cancel", "revoke", "reconnect", "recovery"];
+        string[] scenarios = input.Geometries != null ? ["fresh"] :
+            ["fresh", "frame", "turn", "project", "session", "cancel", "revoke", "reconnect", "recovery"];
         Owner? resumed = null;
         foreach (var scenario in scenarios)
         {
@@ -534,7 +581,7 @@ static async Task Run3(ushort port, string root, Inputs input, int scene, string
             if (scenario == "recovery" && (resumed == null || session.EfficiencySession != owner.Session ||
                 prior.SelectMany(m => m.Attachments ?? []).Count() != 1))
                 throw new Exception("Recovery must resume the same session and previous observation");
-            var ticket = gate.Capture(owner, Hash(png));
+            var ticket = gate.Capture(owner, Hash(png), input.Geometries?[scene]);
             if (resumed != null)
             {
                 var reconnected = new MemoryStream([.. Envelope("r", "a"), .. Frame(2, [1, 1, 0, 97, .. png])]);
@@ -614,7 +661,8 @@ static async Task Run3(ushort port, string root, Inputs input, int scene, string
             var source = Hash(store.ReadDataFile(saved.Path)!);
             if (source != ticket.Expected || saved.Path != attempt.Resolved)
                 throw new Exception("History does not match sent upload");
-            results.Add(attempt.Report(route, scenario, outcome, session, source));
+            results.Add(attempt.Report(route, attempt.Invalid ? "invalid" : scenario, outcome, session, source));
+            if (input.Geometries != null) return;
             if (scenario != "fresh") continue;
 
             var next = handler.Turn.Value = new Attempt(owner with { Turn = 2 }, ticket, store, false);
@@ -716,7 +764,7 @@ static async Task<string> Demo(string name, ToolContext context, string root,
         UseShellExecute = false, CreateNoWindow = true,
         RedirectStandardInput = true, RedirectStandardOutput = true
     };
-    if (scene != null) start.ArgumentList.Add("--observe");
+    if (scene != null) start.ArgumentList.Add(input.Geometries != null ? "--observe-3-2" : "--observe");
     using var process = Process.Start(start)!;
     try
     {
@@ -750,14 +798,15 @@ static async Task<string> Demo(string name, ToolContext context, string root,
 }
 
 sealed record Inputs(string Prompt, byte[]?[] Frames, Dictionary<string, string[]> Hashes, string? Followup = null,
-    int? Scene = null);
+    int? Scene = null, JsonElement[]? Geometries = null);
 
 readonly record struct Owner(string Project, AgentId Agent, Guid Session, int Turn, Guid Connection);
-sealed class Observation(Owner owner, string expected)
+sealed class Observation(Owner owner, string expected, JsonElement? geometry)
 {
     public string FileName { get; } = Guid.NewGuid().ToString("N") + ".png";
     public Owner Owner { get; } = owner;
     public string Expected { get; } = expected;
+    public JsonElement? Geometry { get; } = geometry;
 }
 
 sealed class Admission
@@ -770,13 +819,13 @@ sealed class Admission
 
     public static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
-    public Observation Capture(Owner owner, string expected)
+    public Observation Capture(Owner owner, string expected, JsonElement? geometry = null)
     {
         lock (sync)
         {
             saved = null;
             sent = false;
-            return current = new(owner, expected);
+            return current = new(owner, expected, geometry);
         }
     }
 
@@ -870,6 +919,7 @@ sealed class Attempt(Owner owner, Observation ticket, IAgentStore store, bool ch
     public byte[]? Raw;
     public bool Accepted;
     public bool Denied;
+    public bool Invalid;
     public readonly List<AgentEvent> Events = [];
     public readonly TaskCompletionSource Arrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -878,6 +928,12 @@ sealed class Attempt(Owner owner, Observation ticket, IAgentStore store, bool ch
     {
         gate.Revoke(Ticket);
         Actor = actor;
+    }
+
+    public void ChangeGeometry(Admission gate, JsonElement geometry)
+    {
+        if (Ticket.Geometry is not { } captured || !JsonElement.DeepEquals(captured, geometry))
+            gate.Revoke(Ticket);
     }
 
     public object Report(string route, string scenario, TurnOutcome outcome, AgentSession session,
@@ -900,7 +956,7 @@ sealed class Attempt(Owner owner, Observation ticket, IAgentStore store, bool ch
             !Events.OfType<AgentDoneEvent>().Select(e => e.FinalText).SequenceEqual(expected))
             throw new Exception($"{route}/{scenario} invalid publication: {outcome.Error}");
         return new { route, scenario, agent, post_sha256 = Hash(Raw), raw = scenario == "history" ? Raw : null,
-            source, accepted = Accepted, answer, tokens, messages, history };
+            source, geometry = Ticket.Geometry, accepted = Accepted, answer, tokens, messages, history };
     }
 }
 
@@ -942,8 +998,16 @@ sealed class AdmissionHandler(Admission gate) : DelegatingHandler(
             try
             {
                 response = await post;
-                response.EnsureSuccessStatusCode();
-                await response.Content.LoadIntoBufferAsync(ct);
+                if (attempt.Ticket.Geometry != null && response.StatusCode == System.Net.HttpStatusCode.UnprocessableEntity)
+                {
+                    attempt.Invalid = true;
+                    gate.Revoke(attempt.Ticket);
+                }
+                else
+                {
+                    response.EnsureSuccessStatusCode();
+                    await response.Content.LoadIntoBufferAsync(ct);
+                }
                 attempt.Arrived.SetResult();
                 await attempt.Release.Task;
                 attempt.Accepted = gate.Accept(attempt.Ticket, attempt.Actor, ct);
