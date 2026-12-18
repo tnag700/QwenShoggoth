@@ -3,7 +3,16 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
+using Shoggoth.Core.Agents;
+using Shoggoth.Core.Board;
+using Shoggoth.Core.Chat;
+using Shoggoth.Core.Llm;
 using Shoggoth.Core.Mcp;
+using Shoggoth.Core.Runtime;
+using Shoggoth.Core.Slots;
+using Shoggoth.Core.Tools;
+using Shoggoth.Infrastructure.Llm;
+using Shoggoth.Infrastructure.Storage;
 using Xunit;
 
 namespace Shoggoth.Core.Tests;
@@ -116,6 +125,160 @@ public class McpClientHttpTests : IAsyncLifetime
         Assert.Contains("internal boom", ex.Message);
     }
 
+    // Два RGB PNG 1×1: красный и синий.
+    private static readonly string[] Pngs =
+    [
+        Convert.ToBase64String(TinyPng.Create()),
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC",
+    ];
+
+    [Fact]
+    public async Task Http_Images_V1_KeepsOnlyText()
+    {
+        var requests = await RunImageTurnsAsync(Pngs, stage: false);
+        Assert.Equal("tool", (string?)requests[1][^1]!["role"]);
+        Assert.Equal("echo: shot", (string?)requests[1][^1]!["content"]);
+        Assert.All(requests, AssertNoImages);
+    }
+
+    [Fact]
+    public async Task Http_Images_Experiment_StagesPairOnceAfterTool()
+    {
+        var requests = await RunImageTurnsAsync(Pngs);
+        AssertNoImages(requests[0]);
+        Assert.Equal(Pngs.Select(png => "data:image/png;base64," + png), ImageUrls(requests[1]));
+        var tool = requests[1][^2]!;
+        Assert.Equal("tool", (string?)tool["role"]);
+        Assert.Equal("echo: shot", (string?)tool["content"]);
+        var injected = requests[1][^1]!;
+        Assert.Equal("user", (string?)injected["role"]);
+        Assert.Same(injected, Assert.Single(requests[1], m => m!["content"] is JsonArray));
+        Assert.All(requests.Skip(1), messages => Assert.Equal(2, messages.ToJsonString().AsSpan().Count("iVBORw0KGgo")));
+
+        var history = Assert.Single(requests[2], m => m!["content"] is JsonArray);
+        Assert.True(JsonNode.DeepEquals(injected, history));
+        Assert.Equal("user", (string?)requests[2][^1]!["role"]);
+        Assert.Contains("Дальше", (string?)requests[2][^1]!["content"]);
+    }
+
+    [Fact]
+    public async Task Http_Images_Experiment_TextThenErrorWithImages_DoesNotStage()
+    {
+        var requests = await RunImageTurnsAsync([], failNext: true);
+        Assert.Equal("echo: shot", (string?)requests[1][^1]!["content"]);
+        Assert.Equal("Error: fail: boom", (string?)requests[3][^1]!["content"]);
+        Assert.All(requests, AssertNoImages);
+    }
+
+    [Theory]
+    [InlineData("invalid!", "повреждён base64 изображения")]
+    [InlineData("", "пустые данные изображения")]
+    public async Task Http_Images_Experiment_BrokenSecondBlock_RejectsBoth(string data, string error)
+    {
+        var requests = await RunImageTurnsAsync([Pngs[0], data]);
+        Assert.All(requests, AssertNoImages);
+        Assert.Equal("Error: " + error, (string?)requests[1][^1]!["content"]);
+    }
+
+    private static void AssertNoImages(JsonArray messages)
+    {
+        Assert.Empty(ImageUrls(messages));
+        Assert.DoesNotContain("iVBORw0KGgo", messages.ToJsonString());
+    }
+
+    private static IEnumerable<string> ImageUrls(JsonArray messages) =>
+        messages.SelectMany(m => m!["content"] as JsonArray ?? [])
+            .Where(p => (string?)p!["type"] == "image_url")
+            .Select(p => p!["image_url"]!["url"]!.GetValue<string>());
+
+    private async Task<List<JsonArray>> RunImageTurnsAsync(string[] images, bool stage = true, bool failNext = false)
+    {
+        _server!.Images = images;
+        await using var client = NewClient();
+        await client.InitializeAsync();
+        var root = Directory.CreateTempSubdirectory("shoggoth-mcp-");
+        try
+        {
+            var store = new JsonFileStore(root.FullName);
+            var agents = new FileAgentStore(store);
+            using var events = new FileEventLog(store);
+            var endpoint = new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1", Vision = true };
+            using var model = new ImageModel(failNext);
+            using var llm = new OpenAiLlmClient(endpoint.BaseUrl, model, attachmentResolver: agents.ReadDataFile);
+            var tools = new InMemoryToolRegistry();
+            foreach (var tool in client.Tools.Where(t => t.Name is "echo" or "fail"))
+                tools.Register(new ImageTool(client, tool, root.FullName, stage));
+            var supervisor = new AgentSupervisor(tools, events, new KanbanService(new JsonTaskBoard(store), events),
+                new SlotManager([endpoint], _ => llm), agents, defaultWorkDir: root.FullName, multimodal: new MultimodalOptions());
+            supervisor.RegisterProfile(new AgentProfile { Id = "worker" });
+            var id = supervisor.Spawn("worker", "Worker");
+            supervisor.Send(id, "Снимки", wake: false);
+            Assert.Null((await supervisor.RunTurnAsync(id)).Error);
+            if (failNext) _server.Images = Pngs;
+            supervisor.Send(id, "Дальше", wake: false);
+            Assert.Null((await supervisor.RunTurnAsync(id)).Error);
+            Assert.Equal(failNext ? 4 : 3, model.Requests.Count);
+            return model.Requests;
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    private sealed class ImageTool(McpClient client, McpToolInfo tool, string root, bool stage) : ITool
+    {
+        public ToolDefinition Definition { get; } = new() { Name = "fake_" + tool.Name, Description = tool.Description };
+
+        public Task<string> ExecuteAsync(string argumentsJson, ToolContext context, CancellationToken cancellationToken)
+        {
+            var args = JsonNode.Parse(argumentsJson)!.AsObject();
+            return stage
+                ? client.CallToolAsync(tool.Name, args, result => StagePngs(result, context), cancellationToken)
+                : client.CallToolAsync(tool.Name, args, cancellationToken);
+        }
+
+        // Только для ответа тестового сервера. Декодируем всю пару до первого StageImage.
+        private string StagePngs(JsonObject result, ToolContext context)
+        {
+            var content = result["content"]!.AsArray();
+            byte[][] images;
+            try
+            {
+                images = content.Where(b => (string?)b!["type"] == "image" && (string?)b["mimeType"] == "image/png")
+                    .Select(b => Convert.FromBase64String(b!["data"]!.GetValue<string>())).ToArray();
+            }
+            catch (FormatException) { return "Error: повреждён base64 изображения"; }
+            if (images.Any(bytes => bytes.Length == 0)) return "Error: пустые данные изображения";
+
+            foreach (var bytes in images)
+            {
+                var path = Path.Combine(root, $"{Guid.NewGuid():N}.png");
+                File.WriteAllBytes(path, bytes);
+                if (context.StageImage!(path) is null) throw new IOException("StageImage");
+            }
+            return content[0]!["text"]!.GetValue<string>();
+        }
+    }
+
+    private sealed class ImageModel(bool failNext) : HttpMessageHandler
+    {
+        public List<JsonArray> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct));
+            Requests.Add(body!["messages"]!.AsArray());
+            var reply = Requests.Count switch
+            {
+                1 => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"fake_echo","arguments":"{\"text\":\"shot\"}"}}]}}]}""",
+                3 when failNext => """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"fake_fail","arguments":"{\"message\":\"boom\"}"}}]}}]}""",
+                _ => """data: {"choices":[{"delta":{"content":"Готово"}}]}""",
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(reply + "\ndata: [DONE]", Encoding.UTF8, "text/event-stream"),
+            };
+        }
+    }
+
     private static int FindFreePort()
     {
         var probe = new TcpListener(IPAddress.Loopback, 0);
@@ -135,6 +298,7 @@ public class McpClientHttpTests : IAsyncLifetime
         public int Port { get; }
 
         public string Mode { get; set; } = "normal";
+        public string[] Images { get; set; } = [];
 
         /// <summary>Сколько запросов пришли с заголовком Mcp-Session-Id (реплей сессии).</summary>
         public int SessionHeaderSeen { get; private set; }
@@ -267,12 +431,12 @@ public class McpClientHttpTests : IAsyncLifetime
                         "fail" => $"fail: {arguments?["message"]?.GetValue<string>() ?? ""}",
                         _ => $"unknown tool: {name}",
                     };
+                    var content = new JsonArray { new JsonObject { ["type"] = "text", ["text"] = text } };
+                    foreach (var data in Images)
+                        content.Add(new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = data });
                     WriteJson(context, Response(id, new JsonObject
                     {
-                        ["content"] = new JsonArray
-                        {
-                            new JsonObject { ["type"] = "text", ["text"] = text },
-                        },
+                        ["content"] = content,
                         ["isError"] = name == "fail",
                     }));
                     return;
