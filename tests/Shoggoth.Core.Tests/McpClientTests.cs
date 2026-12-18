@@ -367,8 +367,10 @@ public class McpClientHttpTests : IAsyncLifetime
             var agents = new FileAgentStore(store);
             using var events = new FileEventLog(store);
             var endpoint = new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1", Vision = vision };
-            using var model = new ImageModel(failNext, scenario, frames is not null, frames?.Window);
-            using var llm = new OpenAiLlmClient(endpoint.BaseUrl, model, attachmentResolver: agents.ReadDataFile);
+            var model = new ImageModel(failNext, scenario, frames is not null, frames?.Window);
+            using HttpMessageHandler handler = frames?.Window is { Rebuild: true } window
+                ? new FrameGate(model, window) : model;
+            using var llm = new OpenAiLlmClient(endpoint.BaseUrl, handler, attachmentResolver: agents.ReadDataFile);
             var tools = new InMemoryToolRegistry();
             if (scenario is null or ImageCase.Experiment)
             {
@@ -466,10 +468,9 @@ public class McpClientHttpTests : IAsyncLifetime
         }
     }
 
-    // Отдельный опыт Windows. Запускать с -p:DefineConstants=CU47 и фильтром этого метода.
-#if CU47
-    [Fact]
-    public async Task Http_Images_ObservedFrame()
+    // Опыты Windows. Запускать с -p:DefineConstants=CU47 или CU48 и фильтром нужного метода.
+#if CU47 || CU48
+    private static async Task WithObserverAsync(Func<McpClient, Task> check)
     {
         static string Probe([CallerFilePath] string file = "") =>
             Path.GetFullPath(Path.Combine(Path.GetDirectoryName(file)!, "../../experiments/qcp-cu/VisionProbe.py"));
@@ -488,7 +489,7 @@ public class McpClientHttpTests : IAsyncLifetime
                 _ = process.Handle;
                 var first = JsonNode.Parse(await client.CallToolAsync("stamp", new()))!;
                 Assert.Equal(0, (int?)first["owner"]);
-                await CheckWindowCasesAsync(client);
+                await check(client);
             }
             Assert.True(process.HasExited && process.ExitCode == 0, client.StderrTail(800));
         }
@@ -496,8 +497,13 @@ public class McpClientHttpTests : IAsyncLifetime
         {
             process?.Dispose();
         }
+    }
+#endif
 
-        async Task CheckWindowCasesAsync(McpClient observerClient)
+#if CU47
+    [Fact]
+    public Task Http_Images_ObservedFrame() =>
+        WithObserverAsync(async observerClient =>
         {
             // Expected presence in the serialized body, before the final HTTP check.
             (string Mode, bool Streams, bool Owner, bool Recheck, bool Refuse)[] cases =
@@ -532,20 +538,68 @@ public class McpClientHttpTests : IAsyncLifetime
                 Assert.Equal(present ? 2 : 1, observer.BodiesChecked);
                 Assert.Equal(2, observer.Observations);
             }
-        }
-    }
+        });
+#endif
+
+#if CU48
+    [Fact]
+    public Task Http_Images_RebuiltFrame() =>
+        WithObserverAsync(async client =>
+        {
+            (string Mode, bool Ordinary, bool Next, bool Present, bool Refuse)[] cases =
+            [
+                ("race", true, false, false, true), ("race", false, true, false, true),
+                ("race", true, true, false, true), ("retry-403", true, true, false, true),
+                ("missing-http", true, false, false, true), ("missing-http", false, true, false, true),
+                ("stable", true, true, true, false), ("both", true, true, false, false),
+                ("late", true, true, false, false), ("after-http", true, true, true, false),
+                ("forbidden", true, true, true, false), ("disconnect", true, true, true, false),
+                ("cancel", true, true, false, true)
+            ];
+            foreach (var row in cases)
+            {
+                _server!.ToolCalls = 0;
+                using var stop = row.Mode == "cancel" ? new CancellationTokenSource() : null;
+                var observer = new WindowTrial(client, row.Mode, WindowPolicy.Recheck)
+                {
+                    Rebuild = true, CancelOnRefusal = stop
+                };
+                var frames = new FrameTrial(true, row.Next, row.Ordinary, FrameChange.Same, observer);
+                var requests = await RunImageTurnsAsync([Pngs[0]], frames: frames);
+                Assert.Equal(row.Refuse, observer.Refused);
+                Assert.Equal(row.Refuse && stop is null ? 1 : 0, observer.Rebuilds);
+                if (stop is not null)
+                {
+                    Assert.Equal(3, observer.Attempts);
+                    Assert.Equal(1, observer.BodiesChecked);
+                    Assert.Equal(1, observer.Observations);
+                    AssertFrameContent(requests[1], frames.Files, true, ExpectedUsers(2, true, false, false, FrameLabel));
+                    continue;
+                }
+                AssertFrameRequests(requests, frames, true, true, row.Next, row.Ordinary, row.Present);
+                Assert.Equal(row.Refuse ? 6 : 5, observer.Attempts);
+                Assert.Equal(row.Present || row.Refuse ? 2 : 1, observer.BodiesChecked);
+                Assert.Equal(2, observer.Observations);
+            }
+        });
 #endif
 
     private enum WindowPolicy { Streams, Owner, Recheck }
 
-    private sealed class WindowTrial(McpClient client, string mode, WindowPolicy policy)
+    private sealed class WindowTrial(McpClient client, string scenario, WindowPolicy policy)
     {
+        private readonly string mode = scenario is "cancel" or "retry-403" ? "race" : scenario;
         private sealed record Stamp(string Session, string Window, int Generation, bool Valid, int? Owner);
         private Stamp _start = null!;
         private Stamp? _confirmed;
         public int Observations { get; private set; }
         public int BodiesChecked { get; private set; }
         public bool Refused { get; private set; }
+        public bool Rebuild { get; init; }
+        public string Scenario => scenario;
+        public int Rebuilds { get; set; }
+        public CancellationTokenSource? CancelOnRefusal { get; init; }
+        public int Attempts { get; set; }
 
         private async Task<Stamp> ReadAsync(string missing, CancellationToken token)
         {
@@ -670,6 +724,7 @@ public class McpClientHttpTests : IAsyncLifetime
             public async IAsyncEnumerable<LlmChunk> StreamAsync(LlmRequest request,
                 [EnumeratorCancellation] CancellationToken cancellationToken = default)
             {
+                var original = request;
                 var file = trial._pending;
                 trial._pending = null;
                 if (file is not null && request.AllowImages && trial._observed == trial._now &&
@@ -679,7 +734,27 @@ public class McpClientHttpTests : IAsyncLifetime
                     var frame = new ChatMessage { Role = ChatRole.User, Content = FrameLabel, Attachments = [file] };
                     request = request with { Messages = [.. request.Messages, frame] };
                 }
-                await foreach (var chunk in client.StreamAsync(request, cancellationToken)) yield return chunk;
+                bool rebuild = false;
+                await using (var chunks = client.StreamAsync(request, cancellationToken).GetAsyncEnumerator(cancellationToken))
+                {
+                    bool more;
+                    try { more = await chunks.MoveNextAsync(); }
+                    catch (FrameRevoked) when (!ReferenceEquals(request, original))
+                    {
+                        rebuild = true;
+                        more = false;
+                    }
+                    while (more)
+                    {
+                        yield return chunks.Current;
+                        more = await chunks.MoveNextAsync();
+                    }
+                }
+                if (!rebuild) yield break;
+                trial.Window!.CancelOnRefusal?.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+                trial.Window.Rebuilds++;
+                await foreach (var chunk in client.StreamAsync(original, cancellationToken)) yield return chunk;
             }
         }
 
@@ -695,18 +770,30 @@ public class McpClientHttpTests : IAsyncLifetime
                 };
             }
             supervisor.Send(id, "Снимки", wake: false, attachments: ordinary ? [Files[OrdinaryPng]] : null);
-            var first = await supervisor.RunTurnAsync(id);
-            if (Window?.Refused == true) Assert.Contains("HTTP 403: stale frame", first.Error);
-            else Assert.Null(first.Error);
-            Assert.Equal(2, model.Requests.Count);
+            var stop = Window?.CancelOnRefusal;
+            var first = await supervisor.RunTurnAsync(id, stop?.Token ?? default);
+            Assert.Equal(stop is not null, first.Canceled);
+            if (Window is { Rebuild: false, Refused: true } || Window?.Scenario is "forbidden" or "retry-403")
+                Assert.Contains("HTTP 403: stale frame", first.Error);
+            else if (Window?.Scenario == "disconnect") Assert.Contains("test disconnect", first.Error);
+            else
+            {
+                Assert.Null(first.Error);
+                if (stop is null) Assert.Equal("Готово", first.FinalText);
+            }
+            Assert.Equal(stop is null ? 2 : 1, model.Requests.Count);
+            if (stop is not null) Assert.Equal(2, Window!.Attempts);
             Assert.Null(_pending);
             AssertHistory(agents.LoadHistory(id.Value), finished: false);
             _now = (2, "A", 1, _now.Generation);
             endpoint.Vision = next;
             supervisor.Send(id, "Дальше", wake: false);
-            Assert.Null((await supervisor.RunTurnAsync(id)).Error);
-            Assert.Equal(3, model.Requests.Count);
+            var second = await supervisor.RunTurnAsync(id);
+            Assert.False(second.Canceled);
+            Assert.Null(second.Error);
+            Assert.Equal(stop is null ? 3 : 2, model.Requests.Count);
             Assert.Equal(1, server.ToolCalls);
+            if (stop is not null) return;
             _now.Turn = 3;
             endpoint.Vision = true;
             server.Images = [Pngs[1]];
@@ -779,6 +866,47 @@ public class McpClientHttpTests : IAsyncLifetime
         }
     }
 
+    private static bool HasFrame(JsonArray messages) =>
+        messages.Count >= 2 && (string?)messages[^2]!["role"] == "tool" &&
+        (string?)messages[^1]!["role"] == "user" &&
+        messages[^1]!["content"] is JsonArray { Count: 2 } parts &&
+        (string?)parts[0]!["text"] == FrameLabel &&
+        (string?)parts[1]!["type"] == "image_url";
+
+    private sealed class FrameRevoked : Exception;
+
+    private sealed class FrameGate(ImageModel model, WindowTrial window) : DelegatingHandler(model)
+    {
+        private JsonNode? _expected;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            window.Attempts++;
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!;
+            var messages = body["messages"]!.AsArray();
+            if (_expected is not null)
+            {
+                Assert.Equal(3, window.Attempts);
+                Assert.True(JsonNode.DeepEquals(_expected, body), "При пересборке изменилось что-то кроме снимка");
+                _expected = null;
+            }
+            if (HasFrame(messages) && !await window.AcceptBodyAsync(ct))
+            {
+                Assert.Equal(2, window.Attempts);
+                Assert.True(JsonNode.DeepEquals(messages[^1], JsonSerializer.SerializeToNode(new
+                {
+                    role = "user",
+                    content = new object[] { new { type = "text", text = FrameLabel },
+                        new { type = "image_url", image_url = new { url = "data:image/png;base64," + Pngs[0] } } }
+                })));
+                messages.RemoveAt(messages.Count - 1);
+                if (window.CancelOnRefusal is null) _expected = body;
+                throw new FrameRevoked();
+            }
+            return await base.SendAsync(request, ct);
+        }
+    }
+
     private sealed class ImageModel(bool failNext, ImageCase? scenario, bool refresh, WindowTrial? window) : HttpMessageHandler
     {
         public List<JsonArray> Requests { get; } = [];
@@ -787,10 +915,9 @@ public class McpClientHttpTests : IAsyncLifetime
         {
             var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct));
             Requests.Add(body!["messages"]!.AsArray());
-            if (window is not null && Requests[^1][^1]!["content"] is JsonArray { Count: 2 } parts &&
-                ((string?)parts[0]!["text"])?.EndsWith(FrameLabel, StringComparison.Ordinal) == true &&
-                (string?)parts[1]!["type"] == "image_url" &&
-                !await window.AcceptBodyAsync(ct))
+            if (Requests.Count == 2 && window?.Scenario == "disconnect") throw new HttpRequestException("test disconnect");
+            if (window is not null && (window.Rebuild ? Requests.Count == 2 && window.Scenario is "forbidden" or "retry-403"
+                : HasFrame(Requests[^1]) && !await window.AcceptBodyAsync(ct)))
                 return new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("stale frame") };
             const string fail = """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"fake_fail","arguments":"{\"message\":\"boom\"}"}}]}}]}""";
             var reply = Requests.Count switch
