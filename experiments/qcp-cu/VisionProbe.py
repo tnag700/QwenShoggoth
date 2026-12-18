@@ -631,6 +631,72 @@ class Stage32Checks(unittest.TestCase):
         for bad in (point(1000, 999), point(999, 1000)):
             self.assertIsNone(crop34(layout32(0), point(999, 999), lambda *_: bad))
 
+    def test_same_button35(self):
+        image = Image.new("RGB", (148, 88), "ivory")
+        draw = ImageDraw.Draw(image)
+        for x, bottom in ((10, 40), (76, 46)):
+            draw.rectangle((x, 12, x+64, bottom), fill="navy")
+            draw.rectangle((x+26, 19, x+38, 33), outline="ivory", width=3)  # Letter O
+        draw.rectangle((5, 50, 50, 72), fill="navy")  # Clipped at the content edge
+        draw.rectangle((20, 54, 32, 68), outline="ivory", width=3)
+        draw.rectangle((60, 50, 90, 85), fill="navy")
+        draw.rectangle((100, 50, 130, 72), outline="navy")
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+
+        def same(a, b):
+            return same_button35(buf.getvalue(), (5, 4, 3, 7), a, b)
+
+        self.assertTrue(same((10000, 12000), (74999, 40999)))
+        self.assertTrue(same((36000, 26000), (48000, 26000)))
+        self.assertTrue(same((40000, 24000), (43000, 29000)))
+        self.assertFalse(same((24000, 58000), (27000, 63000)))
+        self.assertTrue(same((76000, 12000), (140999, 46999)))
+        for other in ((9999, 12000), (75000, 12000), (10000, 41000), (76000, 12000)):
+            self.assertFalse(same((74999, 12000), other))
+        for x, y in ((2, 20), (75, 12), (20, 60), (70, 60), (115, 60), (135, 60)):
+            self.assertFalse(same((x*1000, y*1000), (x*1000, y*1000)))
+
+        # Neither gap spans the full image. The local edges still separate the buttons.
+        image = Image.new("RGB", (196, 110), "white")
+        draw = ImageDraw.Draw(image)
+        for box in ((10, 10, 74, 45), (76, 10, 140, 45), (10, 47, 140, 90), (143, 10, 182, 90)):
+            draw.rectangle(box, fill="navy")
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        png, pad = buf.getvalue(), (0, 0, 0, 0)
+        self.assertFalse(same_button35(png, pad, (74000, 32000), (76000, 32000)))
+        self.assertFalse(same_button35(png, pad, (75000, 15000), (75000, 15000)))
+        self.assertTrue(same_button35(png, pad, (10000, 47000), (140999, 90999)))
+
+    def test_scaled_edges35(self):
+        def scaled(image):
+            buf = io.BytesIO()
+            image.resize((120, 80), Image.Resampling.LANCZOS).save(buf, format="PNG")
+            return buf.getvalue()
+
+        image = Image.new("RGB", (96, 64), "white")
+        ImageDraw.Draw(image).rectangle((10, 10, 69, 41), fill="navy")
+        png, pad = scaled(image), (0, 0, 0, 0)
+        self.assertTrue(same_button35(png, pad, (12500, 12500), (87499, 52499)))
+        for pt in ((12499, 30000), (50000, 12499), (87500, 30000), (50000, 52500)):
+            self.assertFalse(same_button35(png, pad, (50000, 30000), pt))
+
+        image = Image.new("RGB", (96, 64), "#282b36")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((8, 8, 69, 41), fill="#f6b732")
+        draw.rectangle((71, 8, 87, 41), fill="#f6b732")
+        png = scaled(image)
+        self.assertTrue(same_button35(png, pad, (25000, 25000), (87499, 52499)))
+        self.assertFalse(same_button35(png, pad, (87000, 25000), (89000, 25000)))
+
+        image = Image.new("RGB", (96, 64), "#edf2f7")
+        ImageDraw.Draw(image).rectangle((8, 11, 71, 42), fill="#075a9c")
+        png = scaled(image)
+        self.assertTrue(same_button35(png, pad, (30000, 13750), (40000, 53749)))
+        for y in (13749, 53750):
+            self.assertFalse(same_button35(png, pad, (30000, 20000), (40000, y)))
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -1281,6 +1347,75 @@ def crop34(row, answer, observe):
     qx, qy = project34(rect, point["x"], point["y"])
     dx, dy = qx - px, qy - py
     return first["point"] if dx*dx + dy*dy < (14 * g["Scale"] * 10)**2 else None
+
+
+def same_button35(png, padding, first, second):
+    """Offline geometry only. Look for an isolated, high-contrast rectangular button."""
+    image = Image.open(io.BytesIO(png))
+    left, top, right, bottom = padding
+    content = image.crop((left, top, image.width-right, image.height-bottom)).convert("L")
+    x0, x1 = sorted(x//1000-left for x, _ in (first, second))
+    y0, y1 = sorted(y//1000-top for _, y in (first, second))
+    if not (0 <= x0 <= x1 < content.width and 0 <= y0 <= y1 < content.height):
+        return False
+
+    # Infer the background from the frame even when buttons cover most of the image.
+    w, h = content.size
+    edges = ((0, 0, w, 1), (0, h-1, w, h), (0, 0, 1, h), (w-1, 0, w, h))
+    histogram = list(map(sum, zip(*(content.crop(edge).histogram() for edge in edges))))
+    background = histogram.index(max(histogram))
+    # Keep partial pixels along antialiased edges.
+    contrast = content.point(lambda value: abs(value-background))
+    mask = contrast.point(lambda delta: 255 if delta >= 32 else 0)
+    ink = mask.load()
+
+    def inset(x, y, dx, dy):
+        # At 125% each logical pixel spans five quarters. Skip the first inner halo.
+        edge = contrast.getpixel((x, y))
+        fill = contrast.getpixel((x+2*dx, y+2*dy))
+        return (4 - round(4 * edge / max(edge, fill))) * 250
+
+    def exterior(x, y):
+        # A hole inside a letter can look like a button, but its surround is enclosed.
+        pending, seen = [(x, y)], set()
+        while pending:
+            x, y = pending.pop()
+            if ink[x, y] or (x, y) in seen:
+                continue
+            if x in (0, w-1) or y in (0, h-1):
+                return True
+            seen.add((x, y))
+            pending.extend(((x, y-1), (x, y+1), (x+1, y), (x-1, y)))
+        return False
+
+    # Scan past label strokes to a solid top edge. Follow its left edge to the first gap.
+    for t in range(y0, 0, -1):
+        if not ink[x0, t] or ink[x0, t-1]:
+            continue
+        row = mask.crop((0, t, w, t+1)).tobytes()
+        l, r = row.rfind(b"\0", 0, x0) + 1, row.find(b"\0", x0)
+        if not 0 < l <= x0 <= x1 < r or r-l < 3:
+            continue
+        b = mask.crop((l, 0, l+1, h)).tobytes().find(b"\0", t)
+        if b <= y1 or b-t < 3:
+            continue
+        if not all(ink[r-1, y] for y in range(t, b-1)) or not all(ink[x, b-1] for x in range(l, r-1)):
+            continue
+        # Require a filled rectangle and an uninterrupted blank pixel around it.
+        area = mask.crop((l, t, r, b)).histogram()[255]
+        if area < 0.6 * (r-l) * (b-t) or mask.crop((l-1, t-1, r+1, b+1)).histogram()[255] != area:
+            continue
+        if not exterior(l-1, t-1):
+            continue
+        mx, my = (l+r)//2, (t+b)//2
+        dx, dy = inset(r-1, my, -1, 0), inset(mx, b-1, 0, -1)
+        # Two partially covered edges can meet below the contrast threshold.
+        if not ink[r-1, b-1] and not (dx and dy):
+            continue
+        xmin, xmax = (l+left)*1000 + inset(l, my, 1, 0), (r+left)*1000 - dx
+        ymin, ymax = (t+top)*1000 + inset(mx, t, 0, 1), (b+top)*1000 - dy
+        return all(xmin <= x < xmax and ymin <= y < ymax for x, y in (first, second))
+    return False
 
 
 def main():
