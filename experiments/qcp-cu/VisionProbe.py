@@ -907,6 +907,94 @@ class Stage32Checks(unittest.TestCase):
         self.assertEqual(bins, [("a", 1, png)])
         self.assertEqual(json.loads(reply["payload"]["text"]), data)
 
+    def test_confirm42(self):
+        gate, start, old = Hint42(), ("A", 2), ("A", 1)
+        answer = '{"result":{"x":485,"y":488,"effect":"version"}}'
+        words = [("Настройки", (465, 205, 545, 227)), ("Выход", (475, 405, 535, 427)),
+                 ("Сведения", (450, 305, 560, 327))]
+        conflict = [("Сведения", words[0][1]), words[1], ("Настройки", words[2][1])]
+        for frame, controls, labels, during, expected in (
+                (start, start, words, start, (2, [480.4, 300.224])),
+                (old, start, words, start, None), (start, old, words, start, None),
+                (old, old, words, start, None), (start, start, words, ("A", 3), None),
+                (start, start, words, ("B", 2), None), (start, start, [], start, None),
+                (start, start, conflict, start, None), (start, start, words, None, None)):
+            token = gate.begin(start)
+            png, data = observation41(8, token)
+            revision = start
+
+            def recognize(image):
+                nonlocal revision
+                self.assertEqual(image, png)
+                revision = during
+                return digest(image), labels
+
+            result = gate.confirm(token, (frame, png), (controls, data), answer, data["geometry"],
+                                  recognize, lambda: revision)
+            self.assertEqual(result, expected, (frame, controls, labels, during))
+            self.assertIsNone(gate.confirm(token, (start, png), (start, data), answer, data["geometry"],
+                                           lambda _: (digest(png), words), lambda: start))
+
+    def test_caption_source42(self):
+        gate, owner = Hint42(), ("A", 1)
+        words = [("Настройки", (465, 205, 545, 227)), ("Выход", (475, 405, 535, 427)),
+                 ("Сведен", (450, 305, 520, 327)), ("ия", (520, 305, 560, 327))]
+        for stale, x, expected in ((False, 485, True), (True, 485, False), (False, 568, False)):
+            token = gate.begin(owner)
+            png, data = observation41(8, token)
+            # Report a right edge one pixel beyond the image's actual edge, x = 566.
+            data["elements"][-1]["bounds"][2] += 1
+            geometry = data["geometry"]
+            data["snapshot_sha"] = snapshot41(png, token, geometry, data["elements"])
+            answer = json.dumps(dict(result=dict(x=x, y=488, effect="version")))
+            source = layout32(18)["png"] if stale else png
+            result = gate.confirm(token, (owner, png), (owner, data), answer, geometry,
+                                  lambda _: (digest(source), words), lambda: owner)
+            self.assertEqual(bool(result), expected, (stale, x))
+
+    def test_unreported_duplicate42(self):
+        gate, revision = Hint42(), ("A", 1)
+        token = gate.begin(revision)
+        png, data = observation41(19, token)
+        # Both sources miss the second copy, but its pixels remain visible.
+        data["elements"].pop()
+        data["snapshot_sha"] = snapshot41(png, token, data["geometry"], data["elements"])
+        words = [("Сведения", (570, 256, 670, 275)), ("Выход", (580, 500, 660, 525))]
+        answer = '{"result":{"x":488,"y":333,"effect":"version"}}'
+        self.assertIsNone(gate.confirm(token, (revision, png), (revision, data), answer,
+                                       data["geometry"], lambda _: (digest(png), words), lambda: revision))
+        token = gate.begin(revision)
+        png, data = observation41(19, token)
+        data["elements"][-1]["name"] = "Настройки"
+        data["snapshot_sha"] = snapshot41(png, token, data["geometry"], data["elements"])
+        words.append(("Настройки", (1020, 382, 1130, 404)))
+        self.assertIsNone(gate.confirm(token, (revision, png), (revision, data), answer,
+                                       data["geometry"], lambda _: (digest(png), words), lambda: revision))
+
+    def test_revoked42(self):
+        gate = Hint42()
+        answer = '{"result":{"x":485,"y":488,"effect":"version"}}'
+        words = [("Настройки", (465, 205, 545, 227)), ("Выход", (475, 405, 535, 427)),
+                 ("Сведения", (450, 305, 560, 327))]
+        for case in ("window", "ocr", "split", "newer"):
+            owner = (None if case == "window" else "A", 2)
+            token = gate.begin(owner)
+            png, data = observation41(8, token)
+
+            def recognize(image):
+                if case == "ocr":
+                    return None
+                if case == "split":
+                    return digest(image), words + [("Сведен", (10, 70, 80, 90)), ("ия", (80, 70, 110, 90))]
+                if case == "newer":
+                    other = gate.begin(owner)
+                    gate.confirm(other, (owner, png), (owner, data), answer, data["geometry"], recognize, lambda: owner)
+                return digest(image), words
+
+            with self.subTest(case=case):
+                self.assertIsNone(gate.confirm(token, (owner, png), (owner, data), answer,
+                                               data["geometry"], recognize, lambda: owner))
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -1684,6 +1772,18 @@ def button_region35(images, padding, first, second):
     return None
 
 
+def caption36(mask, region):
+    # Missing corner pixels are not part of the letters.
+    l, t, r, b = region
+    ink = mask.crop((l+1, t+1, r-1, b-1)).point(lambda value: 255-value)
+    return ink.crop(ink.getbbox()).resize((32, 12), Image.Resampling.BOX).tobytes()
+
+
+def similar36(reference, caption):
+    difference = sum(abs(a-b) for a, b in zip(reference, caption))
+    return difference <= 0.1 * 255 * len(reference)
+
+
 def unique_button36(row, answer, recognize):
     """Offline only. Require one recognized label and keep the original window point."""
     first = judge32(answer, dict(row, box=None))
@@ -1703,14 +1803,8 @@ def unique_button36(row, answer, recognize):
     if not target or target != button_region35(images, padding, pixel, (r*1000-1, b*1000-1)):
         return None
 
-    def caption(region):
-        # Missing corner pixels are not part of the letters.
-        l, t, r, b = region
-        ink = images[1].crop((l+1, t+1, r-1, b-1)).point(lambda value: 255-value)
-        return ink.crop(ink.getbbox()).resize((32, 12), Image.Resampling.BOX).tobytes()
-
     # Account for the other buttons in the probe's closed set of actions.
-    reference = caption(target)
+    reference = caption36(images[1], target)
     remaining = images[1].copy()
     remaining.paste(0, target)
     available = {"настройки", "выход"}
@@ -1725,8 +1819,7 @@ def unique_button36(row, answer, recognize):
         if region == target or name not in available:
             return None
         # Veto a visual duplicate even if OCR supplied a different valid name.
-        difference = sum(abs(a-b) for a, b in zip(reference, caption(region)))
-        if difference <= 0.1 * 255 * len(reference):
+        if similar36(reference, caption36(images[1], region)):
             return None
         available.remove(name)
         remaining.paste(0, region)
@@ -1782,6 +1875,70 @@ class Hint41:
         x, y = point
         if left <= l <= x < r <= right and top <= t <= y < b <= bottom:
             return element["id"], point
+        return None
+
+
+def consistent42(png, geometry, elements, words, goal, point):
+    """Compare every declared button with the full synthetic frame, including its neighbours."""
+    padding, crop = geometry["Padding"], geometry["Crop"]
+    images = button_mask35(png, padding)
+    remaining = images[1].copy()
+    unassigned = list(words)
+    others = []
+    pixel = tuple(padding[i]*1000 + round((x-crop[i])*geometry["Scale"]*10) for i, x in enumerate(point))
+    for element in elements:
+        bounds = [(x - crop[i % 2]) * geometry["Scale"] / 100 for i, x in enumerate(element["bounds"])]
+        center = tuple(round((padding[i] + (bounds[i] + bounds[i+2]) / 2) * 1000) for i in (0, 1))
+        target = element["name"].casefold() == goal.casefold()
+        candidate = pixel if target else center
+        region = button_region35(images, padding, center, candidate)
+        # Fractional scaling can move a raster edge by one pixel.
+        if not region or any(abs(x - y) > 1 for x, y in zip(region, bounds)):
+            return False
+        l, t, r, b = region
+        parts = []
+        for word in unassigned.copy():
+            text, (x, y, u, v) = word
+            if l <= x - padding[0] < u - padding[0] <= r and t <= y - padding[1] < v - padding[1] <= b:
+                parts.append((x, text))
+                unassigned.remove(word)
+        if "".join(text for _, text in sorted(parts)).casefold() != element["name"].casefold():
+            return False
+        if target:
+            reference = caption36(images[1], region)
+        else:
+            others.append(caption36(images[1], region))
+        remaining.paste(0, region)
+    # A missing button can also be absent from OCR.
+    return (not any(similar36(reference, other) for other in others)
+            and goal.casefold() not in "".join(text for text, _ in unassigned).casefold()
+            and remaining.reduce(8).getextrema()[1] != 255)
+
+
+class Hint42(Hint41):
+    """Begin with (window, revision). The host supplies independent stamps and a final live read."""
+
+    def begin(self, owner):
+        self.latest = super().begin(owner)
+        return self.latest
+
+    def confirm(self, token, frame, controls, answer, geometry, recognize, current, goal=("Сведения", "version")):
+        owner, png = frame
+        source, data = controls
+        hint = self.accept(owner, token, png, data, answer, geometry, goal)
+        if hint is None or owner != source or owner is None or None in owner:
+            return None
+        # A cached recognition must identify the PNG it actually read.
+        result = recognize(png)
+        if result is None:
+            return None
+        source_sha, words = result
+        if source_sha != digest(png) or not words:
+            return None
+        if not consistent42(png, geometry, data["elements"], words, goal[0], hint[1]):
+            return None
+        if current() == owner and self.latest == token:
+            return hint
         return None
 
 
