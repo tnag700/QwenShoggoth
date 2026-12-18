@@ -468,8 +468,8 @@ public class McpClientHttpTests : IAsyncLifetime
         }
     }
 
-    // Опыты Windows. Запускать с -p:DefineConstants=CU47 или CU48 и фильтром нужного метода.
-#if CU47 || CU48
+    // Опыты Windows. Запускать с -p:DefineConstants=CU47, CU48 или CU49 и фильтром нужного метода.
+#if CU47 || CU48 || CU49
     private static async Task WithObserverAsync(Func<McpClient, Task> check)
     {
         static string Probe([CallerFilePath] string file = "") =>
@@ -584,6 +584,42 @@ public class McpClientHttpTests : IAsyncLifetime
         });
 #endif
 
+#if CU49
+    [Fact]
+    public Task Http_Images_WindowAtSend() =>
+        WithObserverAsync(async client =>
+        {
+            // Наличие временного PNG при одном и двух чтениях, совпадение метки при приёме.
+            (string Mode, bool Single, bool Double, bool Current)[] cases =
+            [
+                ("after-read", true, true, false), ("connect", true, true, false),
+                ("unchanged", true, true, true), ("before-read", false, false, false),
+                ("between", true, false, false), ("wait-receipt", true, true, true)
+            ];
+            foreach (var row in cases)
+            foreach (bool extra in new[] { false, true })
+            foreach (bool direct in new[] { true, false })
+            {
+                _server!.ToolCalls = 0;
+                var observer = new WindowTrial(client, row.Mode, WindowPolicy.Recheck)
+                {
+                    Rebuild = true, SendTrial = (direct, extra, _url + $"frame/{Guid.NewGuid():N}/")
+                };
+                var frames = new FrameTrial(true, true, true, FrameChange.Same, observer);
+                var requests = await RunImageTurnsAsync([Pngs[0]], frames: frames);
+                bool present = extra ? row.Double : row.Single;
+                Assert.True(row.Current == observer.CurrentAtReceipt,
+                    $"{row.Mode}, direct={direct}, extra={extra}, current={observer.CurrentAtReceipt}");
+                Assert.Equal(!present, observer.Refused);
+                Assert.Equal(present ? 0 : 1, observer.Rebuilds);
+                Assert.Equal(present ? 5 : 6, observer.Attempts);
+                Assert.Equal(2, observer.BodiesChecked);
+                Assert.Equal(2, observer.Observations);
+                AssertFrameRequests(requests, frames, true, true, true, true, present);
+            }
+        });
+#endif
+
     private enum WindowPolicy { Streams, Owner, Recheck }
 
     private sealed class WindowTrial(McpClient client, string scenario, WindowPolicy policy)
@@ -600,6 +636,11 @@ public class McpClientHttpTests : IAsyncLifetime
         public int Rebuilds { get; set; }
         public CancellationTokenSource? CancelOnRefusal { get; init; }
         public int Attempts { get; set; }
+#if CU49
+        public (bool Direct, bool ExtraRead, string Url)? SendTrial { get; init; }
+        private Stamp? _switched;
+        public bool? CurrentAtReceipt { get; private set; }
+#endif
 
         private async Task<Stamp> ReadAsync(string missing, CancellationToken token)
         {
@@ -631,6 +672,14 @@ public class McpClientHttpTests : IAsyncLifetime
             Observations++;
             _confirmed = null;
             var next = await ReadAsync("missing-start", token);
+#if CU49
+            if (Observations == 2 && SendTrial is { } trial)
+            {
+                int changes = mode == "unchanged" ? 0 : 2;
+                Assert.Equal(_start with { Owner = _start.Owner + changes,
+                    Generation = _start.Generation + (trial.Direct ? changes : 0) }, next);
+            }
+#endif
             if (Observations == 2 && mode is "both" or "late" or "race" or "after-http")
                 Assert.Equal(_start with { Owner = _start.Owner + 2 }, next);
             if (Observations == 2 && mode is "gap" or "silent")
@@ -666,7 +715,19 @@ public class McpClientHttpTests : IAsyncLifetime
             if (Observations == 1 && mode == "race") await MoveAsync("both", token);
             if (policy == WindowPolicy.Recheck)
             {
+#if CU49
+                var send = Observations == 1 ? SendTrial : null;
+                if (send is { } before && mode == "before-read") await SwitchAsync(before.Direct, token);
+#endif
                 var latest = await ReadAsync("missing-http", token);
+#if CU49
+                if (send is { } trial && Matches(latest))
+                {
+                    if (mode == "between") await SwitchAsync(trial.Direct, token);
+                    if (trial.ExtraRead) latest = await ReadAsync("extra", token);
+                    if (mode == "after-read") await SwitchAsync(trial.Direct, token);
+                }
+#endif
                 if (!Matches(latest))
                 {
                     Refused = true;
@@ -677,6 +738,101 @@ public class McpClientHttpTests : IAsyncLifetime
             if (Observations == 1 && mode == "after-http") await MoveAsync("both", token);
             return true;
         }
+
+#if CU49
+        private async Task SwitchAsync(bool direct, CancellationToken token, bool back = false)
+        {
+            if (!direct)
+            {
+                _switched = await MoveAsync("both", token);
+                return;
+            }
+            string to = back ? "A" : "B";
+            var json = await client.CallToolAsync("trial", new() { ["mode"] = back ? "return" : "leave", ["to"] = to }, token);
+            var result = JsonNode.Parse(json)!;
+            Assert.Equal(to, (string?)result["actual"]);
+            Assert.Equal(to, (string?)result["events"]);
+            Assert.Equal(to, (string?)result["focus"]);
+            int steps = back ? 2 : 1;
+            _switched = result["confirmed"].Deserialize<Stamp>(JsonSerializerOptions.Web);
+            Assert.Equal(_start with { Window = to, Owner = _start.Owner + steps, Generation = _start.Generation + steps },
+                _switched);
+        }
+
+        public async Task<JsonNode> DeliverAsync(HttpContent content, bool direct, string url, CancellationToken token)
+        {
+            Assert.Null(CurrentAtReceipt);
+            Assert.Equal(1, Observations);
+            Assert.Equal(1, BodiesChecked);
+            Assert.Equal(Refused ? 3 : 2, Attempts);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(8));
+            var ct = timeout.Token;
+            var expected = await content.ReadAsByteArrayAsync(ct);
+            var received = new byte[expected.Length];
+            using var listener = new HttpListener();
+            listener.Prefixes.Add(url);
+            listener.Start();
+            using var stop = ct.Register(listener.Stop);
+
+            async Task ReceiveAsync()
+            {
+                var incoming = await listener.GetContextAsync();
+                using var response = incoming.Response;
+                var request = incoming.Request;
+                Assert.True(IPAddress.IsLoopback(request.RemoteEndPoint.Address));
+                Assert.Equal("POST", request.HttpMethod);
+                Assert.Null(request.Headers["Authorization"]);
+                Assert.Equal(received.Length, request.ContentLength64);
+                await request.InputStream.ReadExactlyAsync(received, ct);
+                Assert.True(expected.AsSpan().SequenceEqual(received));
+                var actual = await ReadAsync("receipt", ct);
+                Assert.Equal(_switched ?? _start, actual);
+                CurrentAtReceipt = Matches(actual);
+                response.StatusCode = 204;
+            }
+
+            async Task PostAsync()
+            {
+                using var transport = new HttpClient(new SocketsHttpHandler
+                {
+                    UseProxy = false, AllowAutoRedirect = false,
+                    ConnectCallback = async (context, cancel) =>
+                    {
+                        if (mode == "connect")
+                        {
+                            Assert.Null(_switched);
+                            await SwitchAsync(direct, ct);
+                        }
+                        Assert.Equal(mode is not ("unchanged" or "wait-receipt"), _switched is not null);
+                        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                        try
+                        {
+                            await socket.ConnectAsync(IPAddress.Loopback, context.DnsEndPoint.Port, cancel);
+                            return new NetworkStream(socket, ownsSocket: true);
+                        }
+                        catch { socket.Dispose(); throw; }
+                    }
+                });
+                using var body = new ByteArrayContent(expected);
+                using var response = await transport.PostAsync(url, body, ct);
+                Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            }
+
+            // Только сотрудничающий владелец может отложить смену до подтверждения приёма.
+            var receipt = ReceiveAsync();
+            async Task WaitThenSwitchAsync()
+            {
+                await receipt;
+                await SwitchAsync(direct, ct);
+            }
+            var waiting = mode == "wait-receipt" ? WaitThenSwitchAsync() : Task.CompletedTask;
+            if (mode == "wait-receipt") Assert.False(waiting.IsCompleted);
+            await Task.WhenAll(receipt, waiting, PostAsync());
+            if (direct && mode != "unchanged") await SwitchAsync(true, ct, back: true);
+            return JsonNode.Parse(received)!;
+        }
+#endif
     }
 
     private sealed class FrameTrial(bool temporary, bool next, bool ordinary, FrameChange change, WindowTrial? window = null)
@@ -914,6 +1070,10 @@ public class McpClientHttpTests : IAsyncLifetime
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct));
+#if CU49
+            if (Requests.Count == 1 && window?.SendTrial is { } trial)
+                body = await window.DeliverAsync(request.Content, trial.Direct, trial.Url, ct);
+#endif
             Requests.Add(body!["messages"]!.AsArray());
             if (Requests.Count == 2 && window?.Scenario == "disconnect") throw new HttpRequestException("test disconnect");
             if (window is not null && (window.Rebuild ? Requests.Count == 2 && window.Scenario is "forbidden" or "retry-403"
