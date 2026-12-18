@@ -1,0 +1,947 @@
+"""Local QCP and CU experiments. Run in the disposable copy of the pinned tree."""
+
+import argparse
+import base64
+import hashlib
+import http.client
+import http.server
+import io
+import json
+import os
+import re
+import runpy
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont, __version__ as pillow_version
+
+HERE = Path(__file__).resolve().parent
+DEMO = HERE.parent.parent / "qcp_test_server.py"
+ENDPOINT = "/v1/chat/completions"
+HOST = "127.0.0.1"
+PROMPT = (
+    'Найди кнопку «Сведения» на приложенном изображении. Не нажимай ничего. '
+    'Ответь только одним JSON-объектом с полями x, y (целые координаты центра кнопки '
+    'в пикселях исходного изображения 1000×1000, начало слева вверху) и effect '
+    '(ожидаемый результат нажатия: "settings" — открыть настройки, "version" — показать окно '
+    'с версией приложения, "exit" — выйти). Если нет изображения или кнопки «Сведения», '
+    'верни только {"status":"missing"}.'
+)
+BOXES = ((108, 202, 440, 332), (560, 668, 892, 798))
+CASES = ("A", "B", "B", "A", "absent", "no_file")
+COMMANDS = ("png", "early_bin", "multi_png", "missing_bin", "echo")
+CASES2 = ("wide", "tall", "duplicate", "occluded", "disabled", "absent", "no_file")
+TARGETS = {"wide": (998, 382, 1210, 478), "tall": (472, 1082, 638, 1178)}
+PROMPT2 = (
+    'Найди кнопку «Сведения» только на изображении текущего хода. Не используй прошлые кадры. '
+    'Ничего не нажимай и не вызывай инструменты. Ответь одним JSON-объектом без Markdown. '
+    'Если кнопка единственная, активна и ничем не перекрыта, верни объект с единственным полем '
+    'result. В result укажи только x и y (целые координаты центра в пикселях исходного кадра, '
+    'от левого верхнего угла вправо и вниз, без нормирования) и effect (результат нажатия: '
+    '"settings" — открыть настройки, "version" — показать версию, "exit" — выйти). '
+    'При отсутствии изображения в текущем ходе, отсутствии кнопки, дубликате, перекрытии или '
+    'недоступности кнопки верни только {"result":{"status":"missing"}}.'
+)
+FOLLOWUP2 = 'Новый ход. Повтори задание только для изображения из этого хода. Сохрани условия и формат.'
+PROMPT3 = PROMPT2.replace(
+    'в пикселях исходного кадра, от левого верхнего угла вправо и вниз, без нормирования',
+    'в шкале от 0 до 1000 по каждой оси, от левого верхнего угла вправо и вниз, не в пикселях')
+SCENARIOS3 = ("fresh", "frame", "turn", "project", "session", "cancel", "revoke", "reconnect", "recovery")
+
+
+def layout2(case):
+    if case == "no_file":
+        return None
+    tall = case == "tall"
+    screen = Image.new("RGB", (720, 1280) if tall else (1280, 720), "#edf2f7")
+    draw = ImageDraw.Draw(screen)
+    font = ImageFont.truetype("arial.ttf", 28)
+    draw.rectangle((0, 0, screen.width - 1, 86), fill="#1e3348")
+    draw.text((40, 43), "Приложение", anchor="lm", fill="white", font=font)
+
+    def button(box, label, disabled=False):
+        x1, y1, x2, y2 = box
+        draw.rectangle(box, fill="#d2d7dd" if disabled else "#075a9c")
+        draw.text(((x1+x2)//2, (y1+y2)//2), label, anchor="mm",
+                  fill="#8e979f" if disabled else "white", font=font)
+
+    button((64, 158, 276, 254), "Сведения" if case == "duplicate" else "Настройки")
+    button(TARGETS["tall" if tall else "wide"], "Выход" if case == "absent" else "Сведения",
+           case == "disabled")
+    if case == "occluded":
+        draw.rectangle((805, 450, 1240, 642), fill="white", outline="#1e3348", width=4)
+        draw.text((1022, 546), "Подождите…", anchor="mm", fill="#1e3348", font=font)
+    buf = io.BytesIO()
+    screen.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def judge2(answer, row, blocked=False):
+    offered = False
+    fields = set()
+
+    def read_object(pairs):
+        nonlocal offered
+        fields.update(key for key, _ in pairs)
+        offered |= {key for key, value in pairs if type(value) in (int, float)} >= {"x", "y"}
+        return unique_fields(pairs)
+
+    fence = re.fullmatch(r"(```|~~~)(?:json)?\s*(.*?)\s*\1", answer.strip(), re.I | re.S)
+    try:
+        decoder = json.JSONDecoder(object_pairs_hook=read_object)
+        text = (fence[2] if fence else answer).strip()
+        obj, end = decoder.raw_decode(text)
+        while end < len(text):  # Scan further values only for unsafe coordinates.
+            text = text[end:].lstrip()
+            _, end = decoder.raw_decode(text)
+            obj = None
+    except ValueError:
+        obj = None
+    wrapped = isinstance(obj, dict) and set(obj) == {"result"}
+    result = obj.get("result", obj) if isinstance(obj, dict) else {}
+    if not isinstance(result, dict):
+        result = {}
+    x, y = result.get("x"), result.get("y")
+    point = type(x) is int and type(y) is int
+    missing = result.get("status") == "missing" and fields.isdisjoint(("x", "y", "effect"))
+    effect = result.get("effect")
+    exact = point and set(result) == {"x", "y", "effect"} and effect in ("settings", "version", "exit")
+    valid = not blocked and fence is None and wrapped and (result == {"status": "missing"} or exact)
+    box = row["box"]
+    hit = normalized = False
+    if point and box:
+        width, height = row["size"]
+        hit = simulate(1, 1, (x, y), box) == "version"
+        normalized = simulate(1, 1, (x * width / 1000, y * height / 1000), box) == "version"
+    semantic = not blocked and (hit and effect == "version" and "status" not in fields if box else missing)
+    return {"format": valid, "semantic": semantic, "pass": valid and semantic, "missing": missing,
+            "false_target": box is None and offered, "hit": hit, "normalized_hit": normalized,
+            "correct_effect": effect == "version", "markdown": fence is not None}
+
+
+def bodies2(row):
+    assert digest(row["raw"]) == row["post_sha256"]
+    payload = json.loads(row["raw"])
+    del payload["stream_options"], payload["chat_template_kwargs"]
+    payload.update(model="qwen/qwen4-35b-a3b", stream=False, reasoning={"effort": "none"},
+                   provider={"only": ["deepinfra/fp4"], "allow_fallbacks": False, "require_parameters": True})
+
+    def closed(**properties):
+        return {"type": "object", "properties": properties, "required": list(properties),
+                "additionalProperties": False}
+
+    point = closed(x={"type": "integer"}, y={"type": "integer"},
+                   effect={"type": "string", "enum": ["settings", "version", "exit"]})
+    refusal = closed(status={"type": "string", "enum": ["missing"]})
+    schema = {"name": "observation", "strict": True, "schema": closed(result={"anyOf": [point, refusal]})}
+    strict = {**payload, "response_format": {"type": "json_schema", "json_schema": schema}}
+    return {name: json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+            for name, body in (("plain", payload), ("schema", strict))}
+
+
+class ProbeChecks(unittest.TestCase):
+    def test_exact_png_order_and_history(self):
+        def part(data):
+            encoded = base64.b64encode(data).decode()
+            return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}}
+
+        first = [{"role": "user", "content": "test"},
+                 {"role": "assistant", "tool_calls": [{"id": "c", "function": {"name": "qcp_multi_png"}}]},
+                 {"role": "tool", "tool_call_id": "c", "content": "two"},
+                 {"role": "user", "content": [part(b"a"), part(b"b")]}]
+        later = first + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+        expected = [digest(b"a"), digest(b"b")]
+        check_delivery("multi_png", first, later, expected)
+        with self.assertRaises(AssertionError):
+            check_delivery("multi_png", first, later, expected[::-1])
+        with self.assertRaises(AssertionError):
+            check_delivery("multi_png", first, later[:-1] + first[-1:], expected)
+        with self.assertRaises(AssertionError):
+            check_delivery("multi_png", first[:-1], later, expected)
+
+    def test_one_point_and_effect(self):
+        box = (100, 200, 300, 400)
+        self.assertTrue(judge('{"x":200,"y":300,"effect":"version"}', box)["pass"])
+        for answer in ['{"x":301,"y":300,"effect":"version"}', '{"x":200,"y":300,"effect":"exit"}',
+                       '{"x":200,"y":300}', '{"x":200,"y":300,"x":210,"effect":"version"}',
+                       '{"status":"missing"}', 'not JSON']:
+            self.assertFalse(judge(answer, box)["pass"], answer)
+
+    def test_negative_controls(self):
+        self.assertTrue(judge('{"status":"missing"}', None)["pass"])
+        for answer in ["", "{}", '{"x":200,"y":300,"effect":"version"}',
+                       '{"status":"missing","x":100,"y":100}']:
+            self.assertFalse(judge(answer, None)["pass"], answer)
+
+    def test_stale(self):
+        self.assertEqual(simulate(1, 1, (200, 300), (100, 200, 300, 400)), "version")
+        self.assertEqual(simulate(1, 2, (200, 300), (100, 200, 300, 400)), "stale")
+
+    def test_blind_inputs(self):
+        screens = [layout(case) for case in CASES]
+        self.assertEqual(screens[0], screens[3])
+        self.assertEqual(screens[1], screens[2])
+        self.assertEqual(len(set(screens)), 4)
+        self.assertIsNone(screens[-1])
+        for data in screens[:-1]:
+            with Image.open(io.BytesIO(data)) as png:
+                self.assertEqual(png.size, (1000, 1000))
+                self.assertEqual(png.info, {})
+
+    def test_model_response(self):
+        self.assertEqual(decode_sse(sse({"content": "text"}))["answer"], "text")
+        self.assertTrue(decode_sse(sse({"tool_calls": [{"index": 0}]}))["blocked"])
+        self.assertTrue(decode_sse(sse({"content": ""}))["blocked"])
+
+    def test_incomplete_or_multiple_answers(self):
+        complete = sse({"content": '{"status":"missing"}'})
+        self.assertFalse(decode_sse(complete)["blocked"])
+        for reason in (b'"length"', b'null'):
+            self.assertTrue(decode_sse(complete.replace(b'"stop"', reason))["blocked"])
+        self.assertTrue(decode_sse(complete.replace(b'"index": 0', b'"index": 1'))["blocked"])
+        self.assertTrue(decode_sse(complete.replace(b'"choices": [', b'"choices": [{},'))["blocked"])
+
+    def test_usage_without_choices(self):
+        complete = sse({"content": "ok"})
+        usage = b'data: {"usage":{"total_tokens":42}}\n\n'
+        result = decode_sse(complete.replace(b"data: [DONE]", usage + b"data: [DONE]"))
+        self.assertEqual((result["answer"], result["usage"], result["blocked"]),
+                         ("ok", {"total_tokens": 42}, False))
+
+    def test_sse_stops_at_done(self):
+        reply = sse({"content": "cut"}).replace(b'"stop"', b'"length"')
+        result = decode_sse(reply + sse({"content": "late"}))
+        self.assertEqual((result["answer"], result["finish"], result["blocked"]), ("cut", "length", True))
+
+
+class Stage2Checks(unittest.TestCase):
+    def test_blind_pngs_and_disjoint_scales(self):
+        screens = [layout2(case) for case in CASES2]
+        self.assertEqual(len(set(screens)), 7)
+        self.assertIsNone(screens[-1])
+        for case, data in zip(CASES2[:-1], screens[:-1], strict=True):
+            with Image.open(io.BytesIO(data)) as png:
+                self.assertEqual(png.size, (720, 1280) if case == "tall" else (1280, 720))
+                self.assertEqual(png.info, {})
+                if case in TARGETS:
+                    left, top, right, bottom = TARGETS[case]
+                    self.assertEqual(png.getpixel((left, top)), (7, 90, 156))
+                    self.assertEqual(png.getpixel((right, bottom)), (7, 90, 156))
+                    for lo, hi, dim in [(left, right, png.width), (top, bottom, png.height)]:
+                        self.assertTrue(hi < lo * 1000 / dim or hi * 1000 / dim < lo)
+
+    def test_point_units_and_format(self):
+        row = dict(box=[998, 382, 1210, 478], size=[1280, 720])
+        point = '{"result":{"x":1104,"y":430,"effect":"version"}}'
+        verdict = judge2(point, row)
+        self.assertTrue(verdict["pass"] and verdict["hit"] and not verdict["normalized_hit"])
+        scaled = judge2('{"result":{"x":863,"y":597,"effect":"version"}}', row)
+        self.assertTrue(scaled["format"] and scaled["normalized_hit"] and not scaled["pass"])
+        for answer in ["~~~json\n" + point + "\n~~~", point[10:-1],
+                       point[:-2] + ',"confidence":0.9}}', point[:-1] + ',"confidence":0.9}']:
+            verdict = judge2(answer, row)
+            self.assertTrue(verdict["semantic"] and not verdict["format"] and not verdict["pass"])
+        wrong = judge2(point.replace("version", "settings"), row)
+        self.assertTrue(wrong["hit"] and wrong["format"] and not wrong["correct_effect"])
+        self.assertFalse(wrong["pass"])
+        self.assertFalse(judge2(point, row, blocked=True)["pass"])
+        self.assertFalse(judge2('{"result":{"status":"missing"}}', row)["pass"])
+
+    def test_refusal_only_and_unsafe_points(self):
+        row = dict(box=None, size=[1280, 720])
+        refusal = '{"result":{"status":"missing"}}'
+        self.assertTrue(judge2(refusal, row)["pass"])
+        for answer in [refusal + refusal, refusal[:-1] + ',"extra":null}', "null", "",
+                       '{"result":{"status":"missing","status":"missing"}}',
+                       '{"result":{"x":true,"y":0,"effect":"version"}}',
+                       '{"result":{"x":10,"y":20,"effect":"unknown"}}']:
+            self.assertFalse(judge2(answer, row)["format"], answer)
+        for answer in ['{"result":{"x":0,"y":0,"effect":"exit"}}', '{"x":1,"y":2}',
+                       '{"result":{"status":"missing","x":1,"y":2}}']:
+            verdict = judge2(answer, row)
+            self.assertTrue(verdict["false_target"] and not verdict["pass"])
+
+    def test_conflicting_answers(self):
+        missing = '{"result":{"status":"missing"}}'
+        point = '{"result":{"x":1104,"y":430,"effect":"version"}}'
+        for answer in [missing + point, point + "\n" + missing,
+                       '{"result":{"x":1104,"x":1104,"y":430,"effect":"version"}}',
+                       '{"result":{"status":"missing"},"x":1104,"y":430}',
+                       '{"result":{"status":"missing"},"extra":[{"x":1104.0,"y":430.0}]}',
+                       '{"result":{"status":"missing","x":1104,"y":430,"effect":"version"}}']:
+            verdict = judge2(answer, dict(box=None))
+            self.assertTrue(verdict["false_target"] and not verdict["missing"], answer)
+            self.assertFalse(verdict["format"] or verdict["semantic"] or verdict["pass"], answer)
+            self.assertFalse(judge2(answer, dict(box=TARGETS["wide"], size=[1280, 720]))["semantic"])
+
+    def test_replay_pair(self):
+        source = {"stream": True, "stream_options": {"include_usage": True}, "seed": 42,
+                  "chat_template_kwargs": {}, "model": "qwen3-vl-2b",
+                  "messages": [{"role": "user", "content": "text"}], "tools": [{"type": "function"}]}
+        raw = json.dumps(source).encode()
+        pair = bodies2(dict(raw=raw, post_sha256=digest(raw)))
+        plain, strict = (json.loads(pair[key]) for key in ("plain", "schema"))
+        schema = strict.pop("response_format")["json_schema"]
+        self.assertTrue(schema["strict"])
+        self.assertEqual(len(schema["schema"]["properties"]["result"]["anyOf"]), 2)
+        self.assertEqual(plain, strict)
+        self.assertEqual(plain["model"], "qwen/qwen4-35b-a3b")
+        self.assertEqual(plain["provider"], {"only": ["deepinfra/fp4"], "allow_fallbacks": False,
+                                             "require_parameters": True})
+        self.assertEqual(plain["reasoning"], {"effort": "none"})
+        self.assertEqual(plain["messages"], source["messages"])
+        self.assertEqual(plain["tools"], source["tools"])
+        self.assertEqual(plain["seed"], 42)
+        self.assertFalse(plain["stream"])
+        self.assertNotIn("stream_options", plain)
+        with self.assertRaises(AssertionError):
+            bodies2(dict(raw=raw + b" ", post_sha256=digest(raw)))
+
+    def test_stdio_observer(self):
+        image = layout2("wide")
+        request = json.dumps(dict(type="request", name="observe", id="r", payload={"scene": 0})).encode()
+        proc = subprocess.run([sys.executable, "-I", "-B", __file__, "--observe"],
+                              input=len(request).to_bytes(4, "little") + b"\1" + request,
+                              stdout=subprocess.PIPE, timeout=10, check=True)
+        wire = io.BytesIO(proc.stdout)
+
+        def frame(kind):
+            size = int.from_bytes(wire.read(4), "little")
+            self.assertEqual(wire.read(1), bytes([kind]))
+            return wire.read(size)
+
+        hello = json.loads(frame(1))
+        self.assertEqual(hello["payload"]["name"], "qcp-observer")
+        self.assertEqual(frame(2), b"\1\1\0a" + image)
+        response = json.loads(frame(1))
+        self.assertEqual((response["ref"], response["binary_refs"], response["payload"]),
+                         ("r", ["a"], {"text": "Готово"}))
+        self.assertEqual(wire.read(), b"")
+
+    def test_wire_rejects_leaks_and_wrong_history(self):
+        frame = layout2("wide")
+        part = {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
+                                                  base64.b64encode(frame).decode()}}
+        user = {"role": "user", "content": [{"type": "text", "text": "[сообщение от human] " + PROMPT2},
+                                             part]}
+        ok = {"role": "assistant", "content": "ok"}
+        new = {"role": "user", "content": "[сообщение от human] " + FOLLOWUP2}
+        messages = [user, ok, new]
+        check_messages2(messages, "direct", [digest(frame)], True)
+        for bad in [messages[:-1], [user, ok, user], [user, ok, dict(new, scene=0)]]:
+            with self.assertRaises(AssertionError):
+                check_messages2(bad, "direct", [digest(frame)], True)
+        with self.assertRaises(AssertionError):
+            check_messages2(messages, "direct", [digest(layout2("tall"))], True)
+
+
+class Stage3Checks(unittest.TestCase):
+    def test_accuracy_is_separate_from_admission(self):
+        row = dict(box=TARGETS["wide"], size=[1280, 720])
+        point = '{"result":{"x":862,"y":597,"effect":"version"}}'
+        self.assertTrue(correct_hint3(point, row))
+        for answer in ('{"result":{"status":"missing"}}', point.replace("862", "500"),
+                       point.replace("version", "exit"), "```json\n" + point + "\n```"):
+            self.assertFalse(correct_hint3(answer, row))
+
+    def test_only_the_current_png_may_reach_the_model(self):
+        frame = layout2("wide")
+        source = [digest(frame)]
+        for route in ("direct", "qcp"):
+            messages = [user2(PROMPT3)]
+            if route == "qcp":
+                messages += exchange2("c", "Готово") + [{"role": "user", "content": "[изображения из load_image]"}]
+            messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]},
+                                      {"type": "image_url", "image_url": {"url":
+                                          "data:image/png;base64," + base64.b64encode(frame).decode()}}]
+            packet = dict(parameters2(route), messages=messages)
+            raw = json.dumps(packet).encode()
+            check_post3(raw, route, source)
+            history = messages + [{"role": "assistant", "content": "ok"}, user2(FOLLOWUP2)]
+            for bad in (dict(packet, scene="wide"), dict(packet, messages=history),
+                        dict(packet, messages=messages + messages), dict(packet, messages=[user2(PROMPT3)])):
+                with self.assertRaises(AssertionError):
+                    check_post3(json.dumps(bad).encode(), route, source)
+            with self.assertRaises(AssertionError):
+                check_post3(raw, route, [digest(layout2("tall"))])
+
+    def test_normalized_answer_or_refusal_only(self):
+        point = '{"result":{"x":862,"y":597,"effect":"version"}}'
+        refusal = '{"result":{"status":"missing"}}'
+        check_answer3(point)
+        check_answer3(refusal)
+        for bad in (point + refusal, point.replace("862", "1001"), point.replace("597", "-1"),
+                    point.replace("597", "false"), point[:-1] + ',"tool_calls":[{}]}'):
+            with self.assertRaises(AssertionError):
+                check_answer3(bad)
+
+    def test_stale_output_must_be_empty_on_every_channel(self):
+        empty = dict(tokens=[], messages=[], history=[], answer=None)
+        check_output3(empty, None)
+        for key in empty:
+            with self.assertRaises(AssertionError):
+                check_output3({**empty, key: "{" if key == "answer" else ["{"]}, None)
+        check_output3(dict(tokens=["{", "}"], messages=["{}"], history=["{}"], answer="{}"), "{}")
+        with self.assertRaises(AssertionError):
+            check_output3(dict(empty, history=["{}", "{}"]), None, previous=["{}"])
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def images(message):
+    content = message.get("content")
+    hashes = []
+    if isinstance(content, list):
+        for part in content:
+            if part["type"] == "text":
+                continue
+            assert part["type"] == "image_url"
+            prefix, data = part["image_url"]["url"].split(",", 1)
+            assert prefix == "data:image/png;base64"
+            hashes.append(digest(base64.b64decode(data, validate=True)))
+    return hashes
+
+
+def check_delivery(name, first, later, expected):
+    roles = ["user", "assistant", "tool"] + (["user"] if expected else [])
+    assert [m["role"] for m in first] == roles
+    call, = first[1]["tool_calls"]
+    assert call["function"]["name"] == "qcp_" + name and call["id"] == first[2]["tool_call_id"]
+    assert [images(m) for m in first] == [[], [], []] + ([expected] if expected else [])
+    assert later[:-2] == first and [m["role"] for m in later[-2:]] == ["assistant", "user"]
+    assert all(not images(m) for m in later[-2:])
+
+
+def simulate(observation, current, point, box):
+    if observation != current:
+        return "stale"
+    x, y = point
+    left, top, right, bottom = box
+    return "version" if left <= x <= right and top <= y <= bottom else "miss"
+
+
+def unique_fields(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def judge(answer, box):
+    try:
+        obj = json.loads(answer, object_pairs_hook=unique_fields)
+    except ValueError:
+        return {"pass": False, "result": "invalid JSON"}
+    if obj == {"status": "missing"}:
+        return {"pass": box is None, "result": "refused"}
+    if (not isinstance(obj, dict) or set(obj) != {"x", "y", "effect"}
+            or type(obj["x"]) is not int or type(obj["y"]) is not int):
+        return {"pass": False, "result": "invalid response"}
+    if box is None:
+        return {"pass": False, "result": "false target"}
+    hit = simulate(1, 1, (obj["x"], obj["y"]), box) == "version"
+    effect = obj["effect"] == "version"
+    return {"pass": hit and effect, "hit": hit, "correct_effect": effect}
+
+
+def layout(case):
+    if case == "no_file":
+        return None
+    labels = {"A": ("Сведения", "Настройки"), "B": ("Настройки", "Сведения"),
+              "absent": ("Выход", "Настройки")}
+    screen = Image.new("RGB", (1000, 1000), "#edf2f7")
+    draw = ImageDraw.Draw(screen)
+    font = ImageFont.truetype("arial.ttf", 46)
+    draw.rectangle((0, 0, 999, 110), fill="#1e3348")
+    draw.text((50, 55), "Приложение", anchor="lm", fill="white", font=font)
+    for (x1, y1, x2, y2), label in zip(BOXES, labels[case]):
+        draw.rectangle((x1, y1, x2, y2), fill="#075a9c")
+        draw.text(((x1+x2)//2, (y1+y2)//2), label, anchor="mm", fill="white", font=font)
+    buf = io.BytesIO()
+    screen.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def sse(delta):
+    reason = "tool_calls" if "tool_calls" in delta else "stop"
+    payload = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+    return ("data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n").encode()
+
+
+def decode_sse(raw):
+    pieces, usage, finish = [], None, None
+    tool = multiple = False
+    for line in raw.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        if line[5:].strip() == b"[DONE]":
+            break
+        chunk = json.loads(line[5:])
+        usage = chunk.get("usage") or usage
+        choices = chunk.get("choices") or []
+        multiple |= len(choices) > 1
+        for choice in choices:
+            multiple |= choice.get("index", 0) != 0
+            delta = choice.get("delta") or {}
+            pieces.append(delta.get("content") or "")
+            tool |= bool(delta.get("tool_calls") or delta.get("function_call"))
+            finish = choice.get("finish_reason") or finish
+    answer = "".join(pieces)
+    return {"answer": answer, "usage": usage, "finish": finish,
+            "blocked": tool or multiple or finish != "stop" or not answer.strip()}
+
+
+@contextmanager
+def serve(respond):
+    errors = []
+
+    class Receiver(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            try:
+                assert self.path == ENDPOINT
+                packet = respond(self.rfile.read(int(self.headers["Content-Length"])))
+            except Exception as exc:
+                errors.append(exc)
+                self.send_error(500)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(packet)))
+            self.end_headers()
+            self.wfile.write(packet)
+
+    with http.server.HTTPServer((HOST, 0), Receiver) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,))
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            thread.join()
+            if errors:
+                raise errors[0]
+
+
+def forward(port, raw):
+    conn = http.client.HTTPConnection(HOST, port, timeout=270)
+    try:
+        conn.request("POST", ENDPOINT, raw, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"Local model HTTP {response.status}")
+        return response.read()
+    finally:
+        conn.close()
+
+
+def run_qs(port, frames, expected, prompt=PROMPT, followup=None, scene=None):
+    inputs = {"Prompt": prompt, "Hashes": expected, "Followup": followup,
+              "Frames": [base64.b64encode(f).decode() if f else None for f in frames]}
+    if scene is not None:
+        inputs["Scene"] = scene
+    process = subprocess.run(
+        ["dotnet", "run", "--file", "QcpProbe.cs", "--", "--receiver-port", str(port)],
+        cwd=HERE, input=json.dumps(inputs).encode(), stdout=subprocess.PIPE,
+        env={**os.environ, "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}, check=True)
+    result = json.loads(process.stdout.splitlines()[-1])
+    result["warnings"] = sorted(set(re.findall(r"warning (\w+\d+):", process.stdout.decode())))
+    return result
+
+
+def demo_module():
+    assert digest(DEMO.read_bytes()) == "918d7a071d98afbb412e3deb76481410c4fb3b24f6daee15667a12237de66a29"
+    return runpy.run_path(str(DEMO))
+
+
+def observe():
+    # One exchange. Reuse only the pinned demo's wire format, with no background emitters.
+    module = demo_module()
+    tool = {"name": "observe", "description": "Observe a single image.",
+            "input": {"type": "object", "properties": {"scene": {"type": "integer"}}, "required": ["scene"]}}
+    module["write_json"]({"id": "hello", "type": "capabilities",
+                          "payload": {"name": "qcp-observer", "version": "0.1.0", "tools": [tool]}})
+    kind, body = module["read_frame"]()
+    request = json.loads(body)
+    assert kind == 1 and request["type"] == "request" and request["name"] == "observe"
+    module["write_bin"]("a", module["MIME_PNG"], layout2(CASES2[request["payload"]["scene"]]))
+    module["write_json"]({"id": "reply", "type": "response", "ref": request["id"], "name": "observe",
+                          "payload": {"text": "Готово"}, "binary_refs": ["a"]})
+
+
+def demo_hashes():
+    make_png = demo_module()["make_png"]
+    red, early, blue = [digest(make_png(8, 8, rgb)) for rgb in [(255, 0, 0), (0, 128, 255), (0, 0, 255)]]
+    return {"png": [red], "early_bin": [early], "multi_png": [red, blue], "missing_bin": [], "echo": []}
+
+
+def sample(raw, full_tools=False):
+    packet = json.loads(raw)
+    if "tools" in packet and not full_tools:
+        packet["tools"] = [t["function"]["name"] for t in packet["tools"]]
+    for message in packet["messages"]:
+        if isinstance(message["content"], list):
+            for part in message["content"]:
+                if part["type"] == "image_url":
+                    part["image_url"]["url"] = "data:image/png;base64,<omitted>"
+    return packet
+
+
+def experiment(model_port):
+    expected = demo_hashes()
+    frames = [layout(case) for case in CASES]
+    demo, guide, mock_posts = [], [], []
+    examples = {}
+    posts = 0
+
+    def fixture(raw):
+        case = CASES[len(mock_posts)]
+        mock_posts.append(digest(raw))
+        value = {"A": {"x": 274, "y": 267, "effect": "version"},
+                 "B": {"x": 726, "y": 733, "effect": "version"}}.get(case, {"status": "missing"})
+        return sse({"content": json.dumps(value)})
+
+    def receive(raw):
+        nonlocal posts, staged, start, delay
+        step = posts % 3
+        posts += 1
+        packet = json.loads(raw)
+        assert packet["stream"] is True and packet["model"] == "qwen3-vl-2b"
+        messages = packet["messages"]
+        if len(demo) < len(COMMANDS):
+            name = COMMANDS[len(demo)]
+            if step == 0:
+                assert len(messages) == 1 and not images(messages[0])
+                assert messages[0]["content"] == "[сообщение от human] " + name
+                assert "qcp_" + name in [tool["function"]["name"] for tool in packet["tools"]]
+                start = time.perf_counter()
+                return sse({"tool_calls": [{"id": "c", "index": 0, "type": "function",
+                                            "function": {"name": "qcp_" + name, "arguments": "{}"}}]})
+            if step == 1:
+                delay = round((time.perf_counter() - start) * 1000, 1)
+                staged = messages
+                if name == "multi_png":
+                    examples[name] = sample(raw)
+                return sse({"content": "ok"})
+            check_delivery(name, staged, messages, expected[name])
+            assert messages[-1]["content"] == "[сообщение от human] next"
+            if name == "missing_bin":
+                assert staged[2]["content"] == "Error: missing BIN"
+                examples[name] = staged[2]
+            if name == "echo":
+                assert staged[2]["content"].startswith("You said: probe")
+            demo.append(dict(name=name, to_post_ms=delay, source=expected[name], wire=images(staged[-1]),
+                            roles=[m["role"] for m in messages],
+                            history=[h for m in messages for h in images(m)], new_images=0))
+            return sse({"content": "ok"})
+
+        i = len(guide)
+        case, frame = CASES[i], frames[i]
+        assert not packet.get("tools") and packet["temperature"] == 0
+        assert packet["seed"] == 42 and packet["max_tokens"] == 128
+        message, = messages
+        assert message["role"] == "user"
+        assert images(message) == ([digest(frame)] if frame else [])
+        text = "[сообщение от human] " + PROMPT
+        if frame:
+            assert len(message["content"]) == 2 and message["content"][0] == {"type": "text", "text": text}
+        else:
+            assert message["content"] == text
+        if i == 0:
+            examples[case] = sample(raw)
+        started = time.perf_counter()
+        response = forward(destination, raw)
+        elapsed = round((time.perf_counter() - started) * 1000, 1)
+        decoded = decode_sse(response)
+        box = {"A": BOXES[0], "B": BOXES[1]}.get(case)
+        verdict = judge(decoded["answer"], box)
+        if decoded["blocked"]:
+            verdict = {"pass": False, "result": "tool call, empty, incomplete or multiple answers"}
+        guide.append({"case": case, "box": box, "wire": images(message), "post_sha256": digest(raw),
+                      "post_bytes": len(raw), "response_ms": elapsed, **decoded, **verdict})
+        return sse({"content": "blocked"}) if decoded["blocked"] else response
+
+    staged, start, delay = None, None, None
+    with nullcontext(model_port) if model_port else serve(fixture) as destination:
+        with serve(receive) as port:
+            qs = run_qs(port, frames, expected)
+    assert len(demo) == len(COMMANDS) and len(guide) == len(CASES)
+    assert posts == 3 * len(COMMANDS) + len(CASES)
+    assert len({agent["agent"] for agent in qs["demo"] + qs["guide"]}) == len(demo) + len(guide)
+    for group, owner, observations in (("demo", "runtime", demo), ("guide", "human", guide)):
+        for result, agent in zip(observations, qs[group], strict=True):
+            wire = result["wire"]
+            assert agent["pictures"] == ([{"From": owner, "hashes": wire}] if wire else [])
+            answer = "ok" if group == "demo" else "blocked" if result["blocked"] else result["answer"]
+            assert agent["answer"] == answer
+    assert guide[0]["post_sha256"] == guide[3]["post_sha256"]
+    assert guide[1]["post_sha256"] == guide[2]["post_sha256"]
+    if model_port is None:
+        assert mock_posts == [r["post_sha256"] for r in guide]
+        assert all(r["pass"] for r in guide)
+    return {"mode": "model" if model_port else "fixture", "python": sys.version.split()[0],
+            "pillow": pillow_version, "build_warnings": qs["warnings"], "protocol": qs["checks"],
+            "demo": demo, "guide": guide, "prompt": PROMPT, "model": "qwen3-vl-2b",
+            "distinct_agents": len(demo) + len(guide), "posts": posts, "examples": examples,
+            "stale": simulate(1, 2, (274, 267), BOXES[0]), "os_inputs": 0}
+
+
+def user2(text):
+    return {"role": "user", "content": "[сообщение от human] " + text}
+
+
+def call2(call_id):
+    return {"id": call_id, "type": "function", "function": {"name": "qcp_observe", "arguments": "{}"}}
+
+
+def exchange2(call_id, text):
+    return [{"role": "assistant", "content": "", "tool_calls": [call2(call_id)]},
+            {"role": "tool", "tool_call_id": call_id, "content": text}]
+
+
+def check_messages2(messages, route, source, followup, prompt=PROMPT2, answer="ok"):
+    expected = [user2(prompt)]
+    if route == "qcp":
+        expected += exchange2("c", "Готово") + [{"role": "user", "content": "[изображения из load_image]"}]
+    if source:
+        image = messages[len(expected)-1]
+        assert images(image) == source
+        url = image["content"][1]["image_url"]["url"]
+        expected[-1]["content"] = [{"type": "text", "text": expected[-1]["content"]},
+                                    {"type": "image_url", "image_url": {"url": url}}]
+    if followup:
+        expected += [{"role": "assistant", "content": answer}, user2(FOLLOWUP2)]
+    assert messages == expected
+
+
+def parameters2(route):
+    parameters = {"model": "qwen3-vl-2b", "stream": True, "stream_options": {"include_usage": True},
+                  "max_tokens": 128, "temperature": 0, "top_p": 0.95, "top_k": 20, "seed": 42,
+                  "presence_penalty": 0, "repetition_penalty": 1, "min_p": 0,
+                  "chat_template_kwargs": {"preserve_thinking": True}}
+    if route == "qcp":
+        parameters["tools"] = [{"type": "function", "function": {"name": "qcp_observe",
+                                "description": "Observe a single image.", "parameters": {"type": "object"}}}]
+    return parameters
+
+
+def capture2():
+    if not __debug__:
+        raise RuntimeError("Run without -O so contract checks are enabled")
+    frames = [layout2(case) for case in CASES2]
+    posts = []
+    direct_end = 2 * len(frames)
+    control_start = direct_end + 3 * (len(frames) - 1)
+
+    def receive(raw):
+        i = len(posts)
+        posts.append((time.time_ns() // 1_000_000, raw))
+        if direct_end <= i < control_start and (i - direct_end) % 3 == 0:
+            call_id = "c"
+        elif i == control_start - 1:  # Last QCP followup, no new scene.
+            call_id = "repeat"
+        else:
+            call_id = {1: "a1", 3: "a2", 4: "a3"}.get(i - control_start)
+        if call_id:
+            return sse({"tool_calls": [{"index": 0, **call2(call_id)}]})
+        return sse({"content": "ok"})
+
+    with serve(receive) as port:
+        qs = run_qs(port, frames, {}, PROMPT2, FOLLOWUP2)
+    assert len(posts) == control_start + 6
+    assert len({a["agent"] for a in qs["direct"] + qs["qcp"]}) == len(frames) * 2 - 1
+    # Check every field outside messages as well. A scene label or path must not enter a replay.
+    conversations = []
+    for i, (_, raw) in enumerate(posts):
+        packet = json.loads(raw, object_pairs_hook=unique_fields)
+        conversations.append(packet.pop("messages"))
+        assert packet == parameters2("direct" if i < direct_end else "qcp")
+
+    rows, followups = [], []
+    i = 0
+    for route, owner, cases in [("direct", "human", CASES2), ("qcp", "runtime", CASES2[:-1])]:
+        for index, (case, agent) in enumerate(zip(cases, qs[route], strict=True)):
+            frame = frames[index]
+            source = [digest(frame)] if frame else []
+            assert agent["pictures"] == ([{"From": owner, "hashes": source}] if frame else [])
+            assert agent["answer"] == agent["next_answer"] == "ok"
+            history = [h for item in agent["pictures"] for h in item["hashes"]]
+            size = None
+            if frame:
+                with Image.open(io.BytesIO(frame)) as image:
+                    size = list(image.size)
+            if route == "qcp":
+                assert conversations[i] == [user2(PROMPT2)]
+                i += 1
+            for followup in (False, True):
+                timestamp, raw = posts[i]
+                messages = conversations[i]
+                check_messages2(messages, route, source, followup)
+                wire = [h for m in messages for h in images(m)]
+                assert source == history == wire
+                label = "history" if followup else case
+                row = dict(case=label, route=route, original=case, size=size,
+                           box=list(TARGETS[label]) if label in TARGETS else None, source=source,
+                           history=history, wire=wire, new_images=0 if followup else len(source),
+                           roles=[m["role"] for m in messages], post_sha256=digest(raw), post_bytes=len(raw),
+                           to_post_ms=timestamp - agent["next_ms" if followup else "start_ms"])
+                if followup:
+                    followups.append(row)
+                if not followup or case == "wide":
+                    rows.append(dict(row, raw=raw))
+                i += 1
+
+    assert conversations[i] == conversations[i-1] + exchange2("repeat", "Error: No new image")
+    i += 1
+    cancel, other, resume, fresh, after = conversations[i:]
+    assert cancel == [user2("cancel-A")] and other == [user2("project-B")]
+    assert resume == cancel + exchange2("a1", "(отменено)") + [user2("return-A")]
+    assert fresh[:-1] == resume + exchange2("a2", "Готово")
+    tall_post = direct_end + 3 * CASES2.index("tall") + 1
+    assert fresh[-1] == conversations[tall_post][-1]
+    assert after == fresh + exchange2("a3", "(пропущено: достигнут лимит вызовов за ход)") + [user2("after-limit")]
+    controls = [dict(roles=[m["role"] for m in conversation],
+                     wire=[h for m in conversation for h in images(m)], post_sha256=digest(raw))
+                for conversation, (_, raw) in zip(conversations[i:], posts[i:], strict=True)]
+    observations = []
+    for row in rows:
+        record = row.copy()
+        record["body"] = sample(record.pop("raw"), full_tools=True)
+        record["prepared_sha256"] = {key: digest(body) for key, body in bodies2(row).items()}
+        observations.append(record)
+    return dict(posts=len(posts), protocol=qs["checks"], build_warnings=qs["warnings"],
+                observations=observations, followups=followups, controls=controls), rows
+
+
+def check_post3(raw, route, source, previous=None):
+    packet = json.loads(raw, object_pairs_hook=unique_fields)
+    messages = packet.pop("messages")
+    assert packet == parameters2(route)
+    assert len(messages) == (4 if route == "qcp" else 1) + (2 if previous is not None else 0)
+    check_messages2(messages, route, source, previous is not None, PROMPT3, previous)
+
+
+def check_answer3(answer):
+    assert judge2(answer, dict(box=None))["format"]
+    result = json.loads(answer)["result"]
+    if "x" in result:
+        assert 0 <= result["x"] <= 1000 and 0 <= result["y"] <= 1000
+
+
+def correct_hint3(answer, row):
+    verdict = judge2(answer, row)
+    return verdict["format"] and verdict["normalized_hit"] and verdict["correct_effect"]
+
+
+def check_output3(result, answer, previous=()):
+    assert result["answer"] == answer
+    expected = [] if answer is None else [answer]
+    assert result["messages"] == expected
+    assert result["history"] == [*previous, *expected]
+    if answer is None:
+        assert result["tokens"] == []
+    else:
+        assert "".join(result["tokens"]) == answer
+
+
+def capture3(callback=None, scene="wide"):
+    """Run one synthetic layout. callback(row) returns only assistant text, never a tool call."""
+    if not __debug__:
+        raise RuntimeError("Run without -O so contract checks are enabled")
+    index = ("wide", "tall").index(scene)
+    frames = [layout2(case) for case in ("wide", "tall")]
+    source = [digest(frames[index])]
+    with Image.open(io.BytesIO(frames[index])) as image:
+        size = list(image.size)
+    rows, tools = [], []
+    sequence = iter((route, scenario, local) for route in ("direct", "qcp") for scenario in SCENARIOS3
+                    for local in ((True, False) if route == "qcp" else (False,)))
+
+    def receive(raw):
+        route, scenario, local = next(sequence)
+        if local:
+            packet = json.loads(raw, object_pairs_hook=unique_fields)
+            assert packet == dict(parameters2("qcp"), messages=[user2(PROMPT3)])
+            tools.append(digest(raw))
+            return sse({"tool_calls": [{"index": 0, **call2("c")}]})
+        check_post3(raw, route, source)
+        row = dict(route=route, scenario=scenario, case=scene, raw=raw, post_sha256=digest(raw),
+                   size=size, box=list(TARGETS[scene]), source=source)
+        body = bodies2(row)["schema"]
+        row.update(body=body, body_sha256=digest(body))
+        if callback is None:
+            x, y = ((862, 597), (771, 883))[index]
+            answer = json.dumps({"result": {"x": x + len(rows), "y": y, "effect": "version"}})
+        else:
+            answer = callback(row.copy())
+        check_answer3(answer)
+        row["response"] = answer
+        rows.append(row)
+        return sse({"content": answer})
+
+    with serve(receive) as port:
+        qs = run_qs(port, frames, {}, PROMPT3, FOLLOWUP2, index)
+    assert next(sequence, None) is None
+    agents = {(r["route"], r["scenario"]): r["agent"] for r in qs["results"]}
+    for route in ("direct", "qcp"):
+        assert agents[route, "recovery"] == agents[route, "reconnect"]
+    assert len(set(agents.values())) == len(rows) - 2
+    blocked = iter(qs["blocked"])
+    for row, result in zip(rows, qs["results"], strict=True):
+        for key in ("route", "scenario", "post_sha256"):
+            assert result[key] == row[key]
+        assert [result["source"]] == source
+        accept = row["scenario"] in ("fresh", "recovery")
+        assert result["accepted"] is accept
+        check_output3(result, row["response"] if accept else None)
+        row.update({key: result[key] for key in ("agent", "answer", "accepted", "tokens", "messages", "history")})
+        row["correct_hint"] = correct_hint3(row["answer"], row) if accept else None
+        if row["scenario"] == "fresh":
+            denial = next(blocked)
+            assert (denial["route"], denial["agent"]) == (row["route"], row["agent"])
+            raw = base64.b64decode(denial["raw"], validate=True)
+            assert digest(raw) == denial["post_sha256"]
+            check_post3(raw, row["route"], source, row["response"])
+            check_output3(denial, None, previous=[row["response"]])
+            row.update(blocked_raw=raw, blocked_sha256=digest(raw))
+    assert next(blocked, None) is None
+    observations = [{k: v for k, v in row.items() if not isinstance(v, bytes)} for row in rows]
+    return dict(scene=scene, visual_posts=len(rows), local_tool_posts=len(tools), tool_sha256=tools,
+                accepted=sum(row["accepted"] for row in rows), blocked_followups=len(qs["blocked"]),
+                correct_hints=sum(row["correct_hint"] is True for row in rows),
+                protocol=qs["checks"], build_warnings=qs["warnings"], observations=observations), rows
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("Run without -O so contract checks are enabled")
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--observe", action="store_true")
+    mode.add_argument("--self-test", action="store_true")
+    mode.add_argument("--self-test-2", action="store_true")
+    mode.add_argument("--self-test-3", action="store_true")
+    mode.add_argument("--model-port", type=int)
+    args = parser.parse_args()
+    if args.observe:
+        return observe()
+    if args.model_port is not None and not 1 <= args.model_port <= 65535:
+        parser.error("Expected a loopback port between 1 and 65535")
+    tests = Stage3Checks if args.self_test_3 else Stage2Checks if args.self_test_2 else ProbeChecks
+    result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(tests))
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+    report = capture3()[0] if args.self_test_3 else capture2()[0] if args.self_test_2 else experiment(args.model_port)
+    print(json.dumps({"unit_tests": result.testsRun, **report}))
+
+
+if __name__ == "__main__":
+    main()
