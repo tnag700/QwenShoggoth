@@ -85,7 +85,7 @@ def layout2(case):
     return buf.getvalue()
 
 
-def layout32(scene):
+def layout32(scene, elements=None):
     """Render a logical window, crop, scale and pad. All rectangles are half-open."""
     if scene < 18:
         position, zoom = divmod(scene, 2)
@@ -114,6 +114,8 @@ def layout32(scene):
 
     def button(bounds, label, size=20, disabled=False):
         x1, y1, x2, y2 = bounds
+        if elements is not None:
+            elements.append(dict(id=len(elements), name=label, bounds=list(bounds), enabled=not disabled, occluded=False))
         draw.rectangle((x1, y1, x2-1, y2-1), fill="#d2d7dd" if disabled else "#075a9c")
         draw.text(((x1+x2)//2, (y1+y2)//2), label, anchor="mm", font=ImageFont.truetype("arial.ttf", size),
                   fill="#8e979f" if disabled else "white")
@@ -125,7 +127,11 @@ def layout32(scene):
     if target:
         button(target, "Сведения", font, case == "disabled")
     if case == "occluded":
-        draw.rectangle((684, 304, 935, 415), fill="white", outline="#1e3348", width=4)
+        left, top, right, bottom = 684, 304, 936, 416
+        draw.rectangle((left, top, right-1, bottom-1), fill="white", outline="#1e3348", width=4)
+        for element in elements or ():
+            l, t, r, b = element["bounds"]
+            element["occluded"] = l < right and r > left and t < bottom and b > top
         draw.text((810, 360), "Подождите…", anchor="mm", fill="#1e3348", font=ImageFont.truetype("arial.ttf", 20))
 
     region = window.crop(crop)
@@ -832,6 +838,75 @@ class Stage32Checks(unittest.TestCase):
             with self.subTest(y=y, label=label):
                 self.assertEqual(unique_button36(row, answer, lambda _: words), expected)
 
+    def test_observation41(self):
+        gate = Hint41()
+        for scene in range(24):
+            row, token = layout32(scene), gate.begin("A")
+            png, data = observation41(scene, token)
+            self.assertEqual(png, row["png"])
+            self.assertEqual(set(data), {"id", "snapshot_sha", "geometry", "elements"})
+            self.assertEqual((data["id"], data["geometry"]), (token, row["geometry"]))
+            elements = data["elements"]
+            self.assertEqual(len({e["id"] for e in elements}), 2 if scene == 18 else 3)
+            for e in elements:
+                self.assertEqual(set(e), {"id", "name", "bounds", "enabled", "occluded"})
+            # Aim at the drawn target even when unusable, or at Settings if it is out of frame.
+            bounds = [408, 178, 552, 222] if scene in (18, 23) else row["target"]
+            answer = mock32(dict(row, box=bounds))
+            expected = None
+            if row["box"]:
+                target, = [e for e in elements if e["bounds"] == bounds]
+                expected = (target["id"], judge32(answer, row)["point"])
+            self.assertEqual(gate.accept("A", token, png, data, answer, row["geometry"]), expected, row["case"])
+
+    def test_foreign_elements41(self):
+        gate = Hint41()
+        token = gate.begin("A")
+        png, empty = observation41(18, token)
+        _, previous = observation41(8, "old")
+        self.assertEqual(empty["geometry"], previous["geometry"])
+        mixed = dict(empty, elements=previous["elements"])
+        answer = '{"result":{"x":485,"y":488,"effect":"version"}}'
+        self.assertIsNone(gate.accept("A", token, png, mixed, answer, empty["geometry"]))
+
+    def test_freshness41(self):
+        gate, row = Hint41(), layout32(0)
+        old = gate.begin("A")
+        png, stale = observation41(0, old)
+        answer, geometry = mock32(row), row["geometry"]
+        settings = '{"result":{"x":500,"y":333,"effect":"settings"}}'
+        gate.begin("B")
+        token = gate.begin("A")
+        _, data = observation41(0, token)
+        self.assertNotEqual(token, old)
+        self.assertIsNone(gate.accept("A", old, png, stale, answer, geometry))
+        args = ("A", token, png, data, settings, geometry, ("Настройки", "settings"))
+        button = next(e for e in data["elements"] if e["name"] == "Настройки")
+        self.assertEqual(gate.accept(*args), (button["id"], [480, 199.8]))
+        self.assertIsNone(gate.accept(*args))
+        for i, bad in ((0, "B"), (1, old), (2, layout32(1)["png"]), (3, stale), (5, dict(geometry, Scale=125)),
+                       (4, settings.replace("settings", "version")), (4, answer.replace("version", "exit"))):
+            token = gate.begin("A")
+            args = ["A", token, png, observation41(0, token)[1], answer, geometry]
+            args[i] = bad
+            self.assertIsNone(gate.accept(*args), i)
+
+    def test_observer_reply41(self):
+        from unittest.mock import patch
+
+        request = dict(type="request", name="observe", id="r", payload={"scene": 0})
+        replies, bins = [], []
+        module = dict(read_frame=lambda: (1, json.dumps(request).encode()), write_json=replies.append,
+                      MIME_PNG=1, write_bin=lambda *args: bins.append(args))
+        with patch.object(sys, "argv", [__file__, "--observe-4-1"]), patch.dict(globals(), demo_module=lambda: module):
+            main()
+        hello, reply = replies
+        self.assertEqual(hello["type"], "capabilities")
+        self.assertEqual((reply["ref"], reply["binary_refs"]), ("r", ["a"]))
+        png, data = observation41(0, "r")
+        self.assertEqual(bins, [("a", 1, png)])
+        self.assertEqual(json.loads(reply["payload"]["text"]), data)
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -1010,7 +1085,7 @@ def demo_module():
     return runpy.run_path(str(DEMO))
 
 
-def observe(matrix=False):
+def observe(matrix=False, structured=False):
     # One exchange. Reuse only the pinned demo's wire format, with no background emitters.
     module = demo_module()
     tool = {"name": "observe", "description": "Observe a single image.",
@@ -1021,10 +1096,15 @@ def observe(matrix=False):
     request = json.loads(body)
     assert kind == 1 and request["type"] == "request" and request["name"] == "observe"
     scene = request["payload"]["scene"]
-    png = layout32(scene)["png"] if matrix else layout2(CASES2[scene])
+    if structured:
+        png, data = observation41(scene, request["id"])
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    else:
+        png = layout32(scene)["png"] if matrix else layout2(CASES2[scene])
+        text = "Готово"
     module["write_bin"]("a", module["MIME_PNG"], png)
     module["write_json"]({"id": "reply", "type": "response", "ref": request["id"], "name": "observe",
-                          "payload": {"text": "Готово"}, "binary_refs": ["a"]})
+                          "payload": {"text": text}, "binary_refs": ["a"]})
 
 
 def demo_hashes():
@@ -1656,6 +1736,55 @@ def unique_button36(row, answer, recognize):
     return first["point"]
 
 
+def snapshot41(png, token, geometry, elements):
+    """Detect mixed parts of trusted observations, including identical window geometry."""
+    parts = [token, digest(png), geometry, elements]
+    return digest(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode())
+
+
+def observation41(scene, token):
+    """Expose the window's controls in drawing order, without the evaluator's target."""
+    elements = []
+    row = layout32(scene, elements)
+    png, geometry = row["png"], row["geometry"]
+    return png, dict(id=token, snapshot_sha=snapshot41(png, token, geometry, elements),
+                     geometry=geometry, elements=elements)
+
+
+class Hint41:
+    """Offline, single-threaded. Begin a fresh request on every window change."""
+    current = None
+
+    def begin(self, window):
+        token = os.urandom(16).hex()
+        self.current = (window, token)
+        return token
+
+    def accept(self, window, token, png, data, answer, geometry, goal=("Сведения", "version")):
+        if self.current is None or token != self.current[1]:
+            return None
+        owner, _ = self.current
+        self.current = None
+        if (window != owner or data["id"] != token or data["geometry"] != geometry
+                or data["snapshot_sha"] != snapshot41(png, token, geometry, data["elements"])):
+            return None
+        size = Image.open(io.BytesIO(png)).size
+        point = judge32(answer, dict(size=size, geometry=geometry, box=None))["point"]
+        name, effect = goal
+        if point is None or json.loads(answer)["result"]["effect"] != effect:
+            return None
+        matches = [e for e in data["elements"] if e["name"].casefold() == name.casefold()]
+        if len(matches) != 1 or not matches[0]["enabled"] or matches[0]["occluded"]:
+            return None
+        element = matches[0]
+        l, t, r, b = element["bounds"]
+        left, top, right, bottom = geometry["Crop"]
+        x, y = point
+        if left <= l <= x < r <= right and top <= t <= y < b <= bottom:
+            return element["id"], point
+        return None
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run without -O so contract checks are enabled")
@@ -1663,14 +1792,15 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--observe", action="store_true")
     mode.add_argument("--observe-3-2", action="store_true")
+    mode.add_argument("--observe-4-1", action="store_true")
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--self-test-2", action="store_true")
     mode.add_argument("--self-test-3", action="store_true")
     mode.add_argument("--self-test-3-2", action="store_true")
     mode.add_argument("--model-port", type=int)
     args = parser.parse_args()
-    if args.observe or args.observe_3_2:
-        return observe(args.observe_3_2)
+    if args.observe or args.observe_3_2 or args.observe_4_1:
+        return observe(args.observe_3_2, args.observe_4_1)
     if args.model_port is not None and not 1 <= args.model_port <= 65535:
         parser.error("Expected a loopback port between 1 and 65535")
     tests = Stage3Checks if args.self_test_3 else Stage2Checks if args.self_test_2 else ProbeChecks
