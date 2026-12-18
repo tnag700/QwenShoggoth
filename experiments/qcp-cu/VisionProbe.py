@@ -604,6 +604,23 @@ class Stage32Checks(unittest.TestCase):
             self.assertEqual(json.loads(variants[scene, "A"]), split)
             self.assertEqual(json.loads(variants[scene, "C"]), full)
 
+    def test_crop34(self):
+        def point(x, y, effect="version"):
+            return json.dumps({"result": dict(x=x, y=y, effect=effect)})
+        row, first = layout32(9), point(125, 500)
+        def observe(png, rect):
+            self.assertEqual(rect, (24, 149, 824, 649))
+            expected = Image.open(io.BytesIO(row["png"])).crop(rect).resize((1200, 750), Image.Resampling.LANCZOS)
+            self.assertEqual(Image.open(io.BytesIO(png)).copy(), expected)
+            return point(175, 534)
+        self.assertEqual(crop34(row, first, observe), [108.8, 306.4])
+        for bad in (self.refusal, "{}", point(0, 500), point(125, 500, "exit")):
+            self.assertIsNone(crop34(row, bad, None))
+        for bad in (self.refusal, point(170, 535), point(176, 534), point(170, 500, "exit")):
+            self.assertIsNone(crop34(row, first, lambda *_: bad))
+        for bad in (point(1000, 999), point(999, 1000)):
+            self.assertIsNone(crop34(layout32(0), point(999, 999), lambda *_: bad))
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -1217,6 +1234,29 @@ def matrix33(rows):
                 del packet["tools"]
             variants[scene, key] = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode()
     return variants
+
+
+def crop34(row, answer, observe):
+    first = judge32(answer, dict(row, box=None))
+    if not first["correct_effect"] or first["outside"]:
+        return None
+    g, point = row["geometry"], json.loads(answer)["result"]
+    (width, height), (l, t, r, b) = row["size"], g["Padding"]
+    px, py = point["x"] * width, point["y"] * height
+    w, h = math.ceil((width-l-r)*2/3), math.ceil((height-t-b)*2/3)
+    x = max(l, min(width-r-w, round(px/1000 - w/2)))
+    y = max(t, min(height-b-h, round(py/1000 - h/2)))
+    rect, buf = (x, y, x+w, y+h), io.BytesIO()
+    image = Image.open(io.BytesIO(row["png"])).crop(rect)
+    image.resize((round(w*1.5), round(h*1.5)), Image.Resampling.LANCZOS).save(buf, format="PNG")
+    reply = observe(buf.getvalue(), rect)
+    second = judge32(reply, dict(size=(w, h), geometry=dict(g, Padding=[0]*4), box=None))
+    if not second["correct_effect"] or second["outside"]:
+        return None
+    # Compare in thousandths of an original PNG pixel to keep the strict cutoff exact.
+    point = json.loads(reply)["result"]
+    dx, dy = x*1000 + point["x"]*w - px, y*1000 + point["y"]*h - py
+    return first["point"] if dx*dx + dy*dy < (14 * g["Scale"] * 10)**2 else None
 
 
 def main():
