@@ -697,6 +697,51 @@ class Stage32Checks(unittest.TestCase):
         for y in (13749, 53750):
             self.assertFalse(same_button35(png, pad, (30000, 20000), (40000, y)))
 
+    def test_unique_button36(self):
+        def frame(scene):
+            row = layout32(scene)
+            return {k: row[k] for k in ("png", "geometry", "size")}
+
+        row = frame(9)
+        answer = '{"result":{"x":450,"y":500,"effect":"version"}}'
+        label = ("СВЕДЕНИЯ", (540, 375, 710, 406))
+        settings = ("Настройки", (550, 252, 700, 269))
+        neighbors = [settings, ("Выход", (580, 500, 660, 525))]
+        calls = []
+
+        def recognize(png):
+            calls.append(png)
+            return neighbors + [label]
+
+        for bad in ("{}", self.refusal, answer.replace("450", "0"), answer.replace("version", "exit")):
+            self.assertIsNone(unique_button36(row, bad, recognize))
+        self.assertEqual(calls, [])
+        self.assertEqual(unique_button36(row, answer, recognize), [441.6, 306.4])
+        self.assertEqual(calls, [row["png"]])
+        for y in ("333", "800"):  # Settings and background
+            self.assertIsNone(unique_button36(row, answer.replace('"y":500', '"y":' + y), recognize))
+        for words in ([], [("Сведенин", label[1])], [("Сведения!", label[1])],
+                      [label, ("ещё", (550, 410, 580, 420))],
+                      [label, ("Сведения", settings[1])], [label, ("Сведения", (1000, 600, 1100, 620))],
+                      [("Сведения", (516, 375, 710, 406))], [("Сведения", (540, 375, 732, 406))]):
+            self.assertIsNone(unique_button36(row, answer, lambda _: neighbors + words), words)
+        edge = '{"result":{"x":50,"y":40,"effect":"version"}}'
+        labels = [("Сведения", (8, 8, 96, 36)), ("Настройки", (435, 190, 525, 210)),
+                  ("Выход", (450, 390, 510, 410))]
+        self.assertEqual(unique_button36(frame(0), edge, lambda _: labels), [48, 24])
+        clipped = [("Сведения", (810, 306, 905, 325)), ("Настройки", (455, 205, 555, 225)),
+                   ("Выход", (470, 405, 535, 425))]
+        self.assertIsNone(unique_button36(frame(22), answer.replace("450", "880"), lambda _: clipped))
+
+    def test_unread_duplicate36(self):
+        source = layout32(19)
+        row = {k: source[k] for k in ("png", "geometry", "size")}
+        answer = '{"result":{"x":488,"y":333,"effect":"version"}}'
+        words = [("Сведения", (570, 256, 670, 275)), ("Выход", (580, 500, 660, 525))]
+        for label in (None, "Сведенин", "ВЫХОД", "Настройки"):
+            extra = [(label, (1020, 382, 1130, 404))] if label else []
+            self.assertIsNone(unique_button36(row, answer, lambda _: words + extra))
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -1351,14 +1396,13 @@ def crop34(row, answer, observe):
 
 def same_button35(png, padding, first, second):
     """Offline geometry only. Look for an isolated, high-contrast rectangular button."""
+    return button_region35(button_mask35(png, padding), padding, first, second) is not None
+
+
+def button_mask35(png, padding):
     image = Image.open(io.BytesIO(png))
     left, top, right, bottom = padding
     content = image.crop((left, top, image.width-right, image.height-bottom)).convert("L")
-    x0, x1 = sorted(x//1000-left for x, _ in (first, second))
-    y0, y1 = sorted(y//1000-top for _, y in (first, second))
-    if not (0 <= x0 <= x1 < content.width and 0 <= y0 <= y1 < content.height):
-        return False
-
     # Infer the background from the frame even when buttons cover most of the image.
     w, h = content.size
     edges = ((0, 0, w, 1), (0, h-1, w, h), (0, 0, 1, h), (w-1, 0, w, h))
@@ -1366,7 +1410,18 @@ def same_button35(png, padding, first, second):
     background = histogram.index(max(histogram))
     # Keep partial pixels along antialiased edges.
     contrast = content.point(lambda value: abs(value-background))
-    mask = contrast.point(lambda delta: 255 if delta >= 32 else 0)
+    return contrast, contrast.point(lambda delta: 255 if delta >= 32 else 0)
+
+
+def button_region35(images, padding, first, second):
+    """Return the matching rectangle in unpadded pixels, or None."""
+    contrast, mask = images
+    w, h = mask.size
+    left, top = padding[:2]
+    x0, x1 = sorted(x//1000-left for x, _ in (first, second))
+    y0, y1 = sorted(y//1000-top for _, y in (first, second))
+    if not (0 <= x0 <= x1 < w and 0 <= y0 <= y1 < h):
+        return None
     ink = mask.load()
 
     def inset(x, y, dx, dy):
@@ -1414,8 +1469,60 @@ def same_button35(png, padding, first, second):
             continue
         xmin, xmax = (l+left)*1000 + inset(l, my, 1, 0), (r+left)*1000 - dx
         ymin, ymax = (t+top)*1000 + inset(mx, t, 0, 1), (b+top)*1000 - dy
-        return all(xmin <= x < xmax and ymin <= y < ymax for x, y in (first, second))
-    return False
+        if all(xmin <= x < xmax and ymin <= y < ymax for x, y in (first, second)):
+            return l, t, r, b
+        return None
+    return None
+
+
+def unique_button36(row, answer, recognize):
+    """Offline only. Require one recognized label and keep the original window point."""
+    first = judge32(answer, dict(row, box=None))
+    if not first["correct_effect"] or first["outside"]:
+        return None
+
+    png, padding = row["png"], row["geometry"]["Padding"]
+    words = recognize(png)
+    labels = [box for text, box in words if text.casefold() == "сведения"]
+    if len(labels) != 1:
+        return None
+    point = json.loads(answer)["result"]
+    pixel = project34((0, 0, *row["size"]), point["x"], point["y"])
+    images = button_mask35(png, padding)
+    l, t, r, b = labels[0]
+    target = button_region35(images, padding, pixel, (l*1000, t*1000))
+    if not target or target != button_region35(images, padding, pixel, (r*1000-1, b*1000-1)):
+        return None
+
+    def caption(region):
+        ink = images[1].crop(region).point(lambda value: 255-value)
+        return ink.crop(ink.getbbox()).resize((32, 12), Image.Resampling.BOX).tobytes()
+
+    # Account for the other buttons in the probe's closed set of actions.
+    reference = caption(target)
+    remaining = images[1].copy()
+    remaining.paste(0, target)
+    available = {"настройки", "выход"}
+    for text, box in words:
+        name = text.casefold()
+        if name == "сведения":
+            continue
+        center = project34(box, 500, 500)
+        region = button_region35(images, padding, center, center)
+        if region is None:
+            continue
+        if region == target or name not in available:
+            return None
+        # Veto a visual duplicate even if OCR supplied a different valid name.
+        difference = sum(abs(a-b) for a, b in zip(reference, caption(region)))
+        if difference <= 0.1 * 255 * len(reference):
+            return None
+        available.remove(name)
+        remaining.paste(0, region)
+    # An unaccounted solid tile can be a button whose label OCR missed.
+    if remaining.reduce(8).getextrema()[1] == 255:
+        return None
+    return first["point"]
 
 
 def main():
