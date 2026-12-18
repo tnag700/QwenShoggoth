@@ -19,7 +19,7 @@ import unittest
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, __version__ as pillow_version
+from PIL import Image, ImageChops, ImageDraw, ImageFont, __version__ as pillow_version
 
 HERE = Path(__file__).resolve().parent
 DEMO = HERE.parent.parent / "qcp_test_server.py"
@@ -719,6 +719,53 @@ class Stage32Checks(unittest.TestCase):
         for x in (8, 34):
             ImageDraw.Draw(image).rectangle((x, 8, x+24, 23), fill="navy")
         self.assertFalse(same_button35(scaled(image), pad, (25000, 20000), (55000, 20000)))
+
+    def test_narrow_gaps38(self):
+        for bg, fill in (("white", "navy"), ("#202737", "#f1c75b")):
+            for gap in (1, 2, 3):
+                for end in range(32, 36):  # All four pixel phases at 125%.
+                    image = Image.new("RGB", (64, 32), bg)
+                    image.paste(fill, (8, 8, end, 24))
+                    image.paste(fill, (end+gap, 8, 60, 24))
+                    right, left = end*1250, (end+gap)*1250
+                    for vertical in (False, True):
+                        frame = image.transpose(Image.Transpose.TRANSPOSE) if vertical else image
+                        buf = io.BytesIO()
+                        frame.resize((40, 80) if vertical else (80, 40), Image.Resampling.LANCZOS).save(buf, "PNG")
+
+                        def point(x):
+                            return (20000, x) if vertical else (x, 20000)
+
+                        for a, b, same in ((25000, right-1, True), (25000, right, False),
+                                           (60000, left, True), (60000, left-1, False),
+                                           (right-1, right-1, True), (left, left, True),
+                                           (25000, (right+left)//2, False), (25000, 60000, False)):
+                            with self.subTest(bg=bg, gap=gap, end=end, vertical=vertical, a=a, b=b):
+                                self.assertEqual(same_button35(buf.getvalue(), (0,)*4, point(a), point(b)), same)
+
+        # A stroke two pixels inside the second button must not expand it into the gap.
+        image = Image.new("RGB", (64, 32), "white")
+        image.paste("navy", (8, 8, 33, 24))
+        image.paste("navy", (34, 8, 60, 24))
+        image = image.resize((80, 40), Image.Resampling.LANCZOS)
+        image.putpixel((44, 20), (255,)*3)
+        buf = io.BytesIO()
+        image.save(buf, "PNG")
+        self.assertFalse(same_button35(buf.getvalue(), (0,)*4, (42250, 20000), (60000, 20000)))
+        self.assertTrue(same_button35(buf.getvalue(), (0,)*4, (42500, 20000), (60000, 20000)))
+
+        # A single stroke outside the edge can mimic the profile on one scanline.
+        image = Image.new("RGB", (96, 64), "white")
+        image.paste("navy", (8, 8, 32, 40))
+        for x, gray in enumerate((218, 162, 15), 32):
+            image.putpixel((x, 24), (gray,)*3)
+        buf = io.BytesIO()
+        image.save(buf, "PNG")
+        self.assertFalse(same_button35(buf.getvalue(), (0,)*4, (20000, 24000), (32000, 24000)))
+        image.paste((224,)*3, (32, 9, 33, 39))
+        buf = io.BytesIO()
+        image.save(buf, "PNG")
+        self.assertFalse(same_button35(buf.getvalue(), (0,)*4, (20000, 24000), (32000, 24000)))
 
     def test_unique_button36(self):
         def frame(scene):
@@ -1456,12 +1503,24 @@ def button_mask35(png, padding):
     background = histogram.index(max(histogram))
     # Keep partial pixels along antialiased edges.
     contrast = content.point(lambda value: abs(value-background))
-    return contrast, contrast.point(lambda delta: 255 if delta >= BUTTON_CONTRAST35 else 0)
+    mask = contrast.point(lambda delta: 255 if delta >= BUTTON_CONTRAST35 else 0)
+
+    # Keep the original mask for captions. In the geometry mask, a gap has
+    # at most 1/5 of the weaker contrast two pixels away on either side.
+    def flanks(dx, dy):
+        a = contrast.crop((dx, dy, w+dx, h+dy))
+        b = contrast.crop((-dx, -dy, w-dx, h-dy))
+        return ImageChops.darker(a, b)
+
+    reference = ImageChops.lighter(flanks(2, 0), flanks(0, 2))
+    relief = ImageChops.subtract(contrast, reference.point(lambda value: value // 5))
+    separated = relief.point(lambda value: 255 if value else 0)
+    return contrast, mask, ImageChops.darker(mask, separated)
 
 
 def button_region35(images, padding, first, second):
     """Return the matching rectangle in unpadded pixels, or None."""
-    contrast, mask = images
+    contrast, _, mask = images
     w, h = mask.size
     left, top = padding[:2]
     x0, x1 = sorted(x//1000-left for x, _ in (first, second))
@@ -1472,8 +1531,20 @@ def button_region35(images, padding, first, second):
 
     def inset(x, y, dx, dy):
         # At 125% each logical pixel spans five quarters. Skip the first inner halo.
-        edge = contrast.getpixel((x, y))
-        fill = contrast.getpixel((x+2*dx, y+2*dy))
+        # A letter or stroke can cross the middle scanline. Use the most
+        # frequent contrast along each strip, excluding the corners.
+        def level(offset):
+            u, v = x + offset*dx, y + offset*dy
+            strip = (u, t+1, u+1, b-1) if dx else (l+1, v, r-1, v+1)
+            histogram = contrast.crop(strip).histogram()
+            return histogram.index(max(histogram))
+
+        edge, fill = level(0), level(2)
+        # A quarter-wide edge may share a one-pixel gap with a half-wide edge.
+        if fill and 0 <= x-3*dx < w and 0 <= y-3*dy < h:
+            if (round(4 * level(-1) / fill) == 1 and round(4 * level(-2) / fill) == 2
+                    and round(4 * level(-3) / fill) >= 4):
+                return -250
         return (4 - round(4 * edge / max(edge, fill))) * 250
 
     def exterior(x, y):
@@ -1491,16 +1562,21 @@ def button_region35(images, padding, first, second):
 
     # Project two rows/columns together: a fractional corner may vanish on the
     # outer edge, while a letter may interrupt the inner one.
-    for t in range(min(y0, h-2), 0, -1):
-        if ink[x0, t-1] or not (ink[x0, t] or ink[x0, t+1]):
+    # The point can lie in a quarter pixel removed by the gap mask.
+    start = (min(first[1], second[1])+250)//1000 - top
+    for t in range(min(start, h-2), 0, -1):
+        anchor = x0
+        if not (ink[anchor, t] or ink[anchor, t+1]):
+            anchor += 1 if min(first[0], second[0]) % 1000 >= 750 else -1
+        if not 0 <= anchor < w or ink[anchor, t-1] or not (ink[anchor, t] or ink[anchor, t+1]):
             continue
         row = bytes(mask.crop((0, t, w, t+2)).getprojection()[0])
-        l, r = row.rfind(b"\0", 0, x0) + 1, row.find(b"\0", x0)
-        if not 0 < l <= x0 <= x1 < r or r-l < 3:
+        l, r = row.rfind(b"\0", 0, anchor) + 1, row.find(b"\0", anchor)
+        if not 0 < l <= anchor < r or x1 > r or r-l < 3:
             continue
         column = bytes(mask.crop((l, 0, l+2, h)).getprojection()[1])
         b = column.find(b"\0", t)
-        if b <= y1 or b-t < 3:
+        if b < y1 or b-t < 3:
             continue
         # A resampled gap may stay above the mask threshold but interrupt a solid side.
         sides = ((l+1, t, r-1, t+1), (l+1, b-1, r-1, b),
@@ -1517,13 +1593,13 @@ def button_region35(images, padding, first, second):
         mx, my = (l+r)//2, (t+b)//2
         dl, dr = inset(l, my, 1, 0), inset(r-1, my, -1, 0)
         dt, db = inset(mx, t, 0, 1), inset(mx, b-1, 0, -1)
-        if any(not ink[x, y] and not (dx and dy)
+        if any(not ink[x, y] and not (dx > 0 and dy > 0)
                for x, dx in ((l, dl), (r-1, dr)) for y, dy in ((t, dt), (b-1, db))):
             continue
         xmin, xmax = (l+left)*1000 + dl, (r+left)*1000 - dr
         ymin, ymax = (t+top)*1000 + dt, (b+top)*1000 - db
         if all(xmin <= x < xmax and ymin <= y < ymax for x, y in (first, second)):
-            return l, t, r, b
+            return l - (dl < 0), t - (dt < 0), r + (dr < 0), b + (db < 0)
         return None
     return None
 
