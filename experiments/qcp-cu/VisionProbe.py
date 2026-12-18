@@ -581,6 +581,29 @@ class Stage32Checks(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 check_post3(json.dumps(bad).encode(), "direct", source, prompt=PROMPT32)
 
+    def test_matrix33(self):
+        rows = []
+        for scene in range(24):
+            url = "data:image/png;base64," + base64.b64encode(layout32(scene)["png"]).decode()
+            image = {"type": "image_url", "image_url": {"url": url}}
+            for route, text in (("direct", user2(PROMPT32)["content"]), ("qcp", "[изображения из load_image]")):
+                history = [user2(PROMPT32), *exchange2("c", "Готово")] if route == "qcp" else []
+                frame = {"role": "user", "content": [{"type": "text", "text": text}, image]}
+                raw = json.dumps(dict(parameters2(route), messages=history + [frame])).encode()
+                body = bodies2(dict(raw=raw, post_sha256=digest(raw)))["schema"]
+                rows.append(dict(scene=scene, route=route, body=body, box=self.row["box"]))
+        variants = matrix33(rows)
+        self.assertEqual(len(variants), 50)
+        for scene in (2, 3, 6, 8, 9, 10, 14, 15, 19, 22):
+            self.assertEqual(variants[scene, "direct"], rows[2 * scene]["body"])
+            self.assertEqual(variants[scene, "D"], rows[2 * scene + 1]["body"])
+            full = json.loads(variants[scene, "D"])
+            split = dict(full, messages=[full["messages"][0], full["messages"][-1]])
+            self.assertEqual(json.loads(variants[scene, "B"]), split)
+            del split["tools"], full["tools"]
+            self.assertEqual(json.loads(variants[scene, "A"]), split)
+            self.assertEqual(json.loads(variants[scene, "C"]), full)
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -1180,6 +1203,22 @@ def capture32(callback=None):
                 protocol=qs["checks"], build_warnings=qs["warnings"], observations=observations), rows
 
 
+def matrix33(rows):
+    bodies = {(r["scene"], r["route"]): r["body"] for r in rows}
+    variants = {}
+    for scene in (2, 3, 6, 8, 9, 10, 14, 15, 19, 22):
+        variants[scene, "direct"] = bodies[scene, "direct"]
+        variants[scene, "D"] = bodies[scene, "qcp"]
+        for key in "ABC":
+            packet = json.loads(bodies[scene, "qcp"])
+            if key in "AB":
+                del packet["messages"][1:3]
+            if key in "AC":
+                del packet["tools"]
+            variants[scene, key] = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode()
+    return variants
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run without -O so contract checks are enabled")
@@ -1216,6 +1255,7 @@ def main():
                 assert verdict["format"] == verdict["outside"] == (key == (2, "qcp"))
                 assert row["response"] == invalid[key] and row["response_sha256"] == digest(invalid[key].encode())
                 check_output3(row, None)
+        assert len(set(matrix33(rows).values())) == 50
     else:
         report = capture3()[0] if args.self_test_3 else capture2()[0] if args.self_test_2 else experiment(args.model_port)
     print(json.dumps({"unit_tests": result.testsRun, **report}))
