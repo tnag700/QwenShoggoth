@@ -669,6 +669,15 @@ class Stage32Checks(unittest.TestCase):
         self.assertFalse(same_button35(png, pad, (75000, 15000), (75000, 15000)))
         self.assertTrue(same_button35(png, pad, (10000, 47000), (140999, 90999)))
 
+        for letter in ((14, 11, 25, 20), (11, 12, 25, 19)):
+            image = Image.new("RGB", (40, 32), "white")
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((10, 10, 29, 21), fill="navy")
+            draw.rectangle(letter, outline="white")
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            self.assertTrue(same_button35(buf.getvalue(), pad, (12000, 10000), (28000, 10000)))
+
     def test_scaled_edges35(self):
         def scaled(image):
             buf = io.BytesIO()
@@ -696,6 +705,20 @@ class Stage32Checks(unittest.TestCase):
         self.assertTrue(same_button35(png, pad, (30000, 13750), (40000, 53749)))
         for y in (13749, 53750):
             self.assertFalse(same_button35(png, pad, (30000, 20000), (40000, y)))
+
+        # All four corners fall below the mask threshold at 125%.
+        image = Image.new("RGB", (96, 64), "#edf2f7")
+        ImageDraw.Draw(image).rectangle((10, 11, 69, 44), fill="#075a9c")
+        png = scaled(image)
+        self.assertTrue(same_button35(png, pad, (12500, 13750), (87499, 56249)))
+        for pt in ((12499, 13750), (12500, 13749), (87500, 56249), (87499, 56250)):
+            self.assertFalse(same_button35(png, pad, (50000, 30000), pt))
+
+        # A one-pixel gap can remain above the mask threshold after resampling.
+        image = Image.new("RGB", (96, 64), "white")
+        for x in (8, 34):
+            ImageDraw.Draw(image).rectangle((x, 8, x+24, 23), fill="navy")
+        self.assertFalse(same_button35(scaled(image), pad, (25000, 20000), (55000, 20000)))
 
     def test_unique_button36(self):
         def frame(scene):
@@ -744,6 +767,23 @@ class Stage32Checks(unittest.TestCase):
         for label in (None, "Сведенин", "ВЫХОД", "Настройки"):
             extra = [(label, (1020, 382, 1130, 404))] if label else []
             self.assertIsNone(unique_button36(row, answer, lambda _: words + extra))
+
+    def test_fractional_captions37(self):
+        answer = '{"result":{"x":500,"y":250,"effect":"version"}}'
+        words = [("Сведения", (50, 38, 175, 62)), ("Выход", (73, 136, 152, 162))]
+        geometry = dict(Window=[180, 160], Crop=[0, 0, 180, 160], Padding=[0]*4, Scale=125)
+        font = ImageFont.truetype("arial.ttf", 20)
+        for y, label, expected in ((95, "Выход", [90, 40]), (93, "Выход", [90, 40]), (93, "Сведения", None)):
+            image = Image.new("RGB", (180, 160), "#edf2f7")
+            draw = ImageDraw.Draw(image)
+            for top, text in ((15, "Сведения"), (y, label)):
+                draw.rectangle((14, top, 165, top+49), fill="#075a9c")
+                draw.text((90, top+25), text, anchor="mm", font=font, fill="white")
+            buf = io.BytesIO()
+            image.resize((225, 200), Image.Resampling.LANCZOS).save(buf, format="PNG")
+            row = dict(png=buf.getvalue(), size=[225, 200], geometry=geometry)
+            with self.subTest(y=y, label=label):
+                self.assertEqual(unique_button36(row, answer, lambda _: words), expected)
 
 
 def digest(data):
@@ -1402,6 +1442,9 @@ def same_button35(png, padding, first, second):
     return button_region35(button_mask35(png, padding), padding, first, second) is not None
 
 
+BUTTON_CONTRAST35 = 32
+
+
 def button_mask35(png, padding):
     image = Image.open(io.BytesIO(png))
     left, top, right, bottom = padding
@@ -1413,7 +1456,7 @@ def button_mask35(png, padding):
     background = histogram.index(max(histogram))
     # Keep partial pixels along antialiased edges.
     contrast = content.point(lambda value: abs(value-background))
-    return contrast, contrast.point(lambda delta: 255 if delta >= 32 else 0)
+    return contrast, contrast.point(lambda delta: 255 if delta >= BUTTON_CONTRAST35 else 0)
 
 
 def button_region35(images, padding, first, second):
@@ -1446,18 +1489,24 @@ def button_region35(images, padding, first, second):
             pending.extend(((x, y-1), (x, y+1), (x+1, y), (x-1, y)))
         return False
 
-    # Scan past label strokes to a solid top edge. Follow its left edge to the first gap.
-    for t in range(y0, 0, -1):
-        if not ink[x0, t] or ink[x0, t-1]:
+    # Project two rows/columns together: a fractional corner may vanish on the
+    # outer edge, while a letter may interrupt the inner one.
+    for t in range(min(y0, h-2), 0, -1):
+        if ink[x0, t-1] or not (ink[x0, t] or ink[x0, t+1]):
             continue
-        row = mask.crop((0, t, w, t+1)).tobytes()
+        row = bytes(mask.crop((0, t, w, t+2)).getprojection()[0])
         l, r = row.rfind(b"\0", 0, x0) + 1, row.find(b"\0", x0)
         if not 0 < l <= x0 <= x1 < r or r-l < 3:
             continue
-        b = mask.crop((l, 0, l+1, h)).tobytes().find(b"\0", t)
+        column = bytes(mask.crop((l, 0, l+2, h)).getprojection()[1])
+        b = column.find(b"\0", t)
         if b <= y1 or b-t < 3:
             continue
-        if not all(ink[r-1, y] for y in range(t, b-1)) or not all(ink[x, b-1] for x in range(l, r-1)):
+        # A resampled gap may stay above the mask threshold but interrupt a solid side.
+        sides = ((l+1, t, r-1, t+1), (l+1, b-1, r-1, b),
+                 (l, t+1, l+1, b-1), (r-1, t+1, r, b-1))
+        extrema = (contrast.crop(side).getextrema() for side in sides)
+        if any(lo < BUTTON_CONTRAST35 or hi-lo >= BUTTON_CONTRAST35 for lo, hi in extrema):
             continue
         # Require a filled rectangle and an uninterrupted blank pixel around it.
         area = mask.crop((l, t, r, b)).histogram()[255]
@@ -1466,12 +1515,13 @@ def button_region35(images, padding, first, second):
         if not exterior(l-1, t-1):
             continue
         mx, my = (l+r)//2, (t+b)//2
-        dx, dy = inset(r-1, my, -1, 0), inset(mx, b-1, 0, -1)
-        # Two partially covered edges can meet below the contrast threshold.
-        if not ink[r-1, b-1] and not (dx and dy):
+        dl, dr = inset(l, my, 1, 0), inset(r-1, my, -1, 0)
+        dt, db = inset(mx, t, 0, 1), inset(mx, b-1, 0, -1)
+        if any(not ink[x, y] and not (dx and dy)
+               for x, dx in ((l, dl), (r-1, dr)) for y, dy in ((t, dt), (b-1, db))):
             continue
-        xmin, xmax = (l+left)*1000 + inset(l, my, 1, 0), (r+left)*1000 - dx
-        ymin, ymax = (t+top)*1000 + inset(mx, t, 0, 1), (b+top)*1000 - dy
+        xmin, xmax = (l+left)*1000 + dl, (r+left)*1000 - dr
+        ymin, ymax = (t+top)*1000 + dt, (b+top)*1000 - db
         if all(xmin <= x < xmax and ymin <= y < ymax for x, y in (first, second)):
             return l, t, r, b
         return None
@@ -1498,7 +1548,9 @@ def unique_button36(row, answer, recognize):
         return None
 
     def caption(region):
-        ink = images[1].crop(region).point(lambda value: 255-value)
+        # Missing corner pixels are not part of the letters.
+        l, t, r, b = region
+        ink = images[1].crop((l+1, t+1, r-1, b-1)).point(lambda value: 255-value)
         return ink.crop(ink.getbbox()).resize((32, 12), Image.Resampling.BOX).tobytes()
 
     # Account for the other buttons in the probe's closed set of actions.
