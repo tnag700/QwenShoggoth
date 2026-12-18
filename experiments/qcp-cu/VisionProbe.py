@@ -19,7 +19,7 @@ import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-if __name__ != "__main__" or sys.argv[1:] not in (["--observe-4-6"], ["--windows-4-6"]):
+if __name__ != "__main__" or sys.argv[1:] not in (["--observe-4-6"], ["--observe-4-7"], ["--windows-4-6"]):
     from PIL import Image, ImageChops, ImageDraw, ImageFont, __version__ as pillow_version
 
 HERE = Path(__file__).resolve().parent
@@ -1981,19 +1981,28 @@ def windows46():
             gui.SetActiveWindow(hwnd)
             gui.SetFocus(hwnd)
             gui.PumpWaitingMessages()
-            if gui.GetActiveWindow() != hwnd or gui.GetFocus() != hwnd:
+            active = gui.GetActiveWindow()
+            if active != hwnd or gui.GetFocus() != hwnd:
                 raise RuntimeError("Synthetic window activation failed")
+            return active
 
-        activate(windows["A"])
+        active = activate(windows["A"])
+        owner = 0
         print(json.dumps([name, threading.get_native_id(), windows]), flush=True)
         for line in sys.stdin:
             sequence = line.strip()
+            if sequence == "owner":
+                print(owner, flush=True)
+                continue
             if sequence not in TRIALS46.values():
                 raise ValueError("Unknown window sequence")
             actual = []
             for label in sequence:
-                activate(windows[label])
-                actual.append(gui.GetWindowText(gui.GetActiveWindow()))
+                current = activate(windows[label])
+                if current != active:
+                    owner += 1
+                    active = current
+                actual.append(gui.GetWindowText(current))
             # End of this synthetic batch, independent of both measured streams.
             c.windll.user32.NotifyWinEvent(wc.EVENT_OBJECT_NAMECHANGE, c.c_void_p(gui.GetActiveWindow()), 0, 0)
             print("".join(actual), flush=True)
@@ -2037,7 +2046,7 @@ def serve46(stamp, trial):
         print(json.dumps(response), flush=True)
 
 
-def watch46(child, stack):
+def watch46(child, stack, with_owner):
     import ctypes as c
     import ctypes.wintypes as w
     import uuid
@@ -2102,7 +2111,11 @@ def watch46(child, stack):
 
     def stamp(raw=False):
         window = read()
-        return dict(session=session, window=window, generation=generation, valid=raw or window == active)
+        data = dict(session=session, window=window, generation=generation, valid=raw or window == active)
+        if with_owner:
+            print("owner", file=child.stdin, flush=True)
+            data["owner"] = int(reply())
+        return data
 
     def trial(mode, sequence):
         nonlocal session, active, generation
@@ -2133,7 +2146,7 @@ def watch46(child, stack):
             print(json.dumps({"jsonrpc": "2.0", "method": "notifications/cu_window",
                               "params": {"generation": generation}}), flush=True)
         confirmed = stamp()
-        # A silent loss of BOTH streams on A -> B -> A still admits the stale stamp.
+        # BOTH streams can miss A -> B -> A. Only the consumer compares owner.
         if mode == "gap" or events != focused or not confirmed["valid"]:
             confirmed["valid"] = False
             session, active, generation = uuid.uuid4().hex, confirmed["window"], 0
@@ -2142,13 +2155,13 @@ def watch46(child, stack):
     serve46(stamp, trial)
 
 
-def observe46():
+def observe46(with_owner):
     with subprocess.Popen([sys.executable, "-I", "-B", "-u", __file__, "--windows-4-6"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                           creationflags=subprocess.CREATE_NO_WINDOW) as child:
         try:
             with ExitStack() as stack:
-                watch46(child, stack)
+                watch46(child, stack, with_owner)
         finally:
             child.stdin.close()
             try:
@@ -2167,6 +2180,7 @@ def main():
     mode.add_argument("--observe-3-2", action="store_true")
     mode.add_argument("--observe-4-1", action="store_true")
     mode.add_argument("--observe-4-6", action="store_true")
+    mode.add_argument("--observe-4-7", action="store_true")
     mode.add_argument("--windows-4-6", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--self-test-2", action="store_true")
@@ -2174,8 +2188,8 @@ def main():
     mode.add_argument("--self-test-3-2", action="store_true")
     mode.add_argument("--model-port", type=int)
     args = parser.parse_args()
-    if args.observe_4_6:
-        return observe46()
+    if args.observe_4_6 or args.observe_4_7:
+        return observe46(args.observe_4_7)
     if args.windows_4_6:
         return windows46()
     if not __debug__:
