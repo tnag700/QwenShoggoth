@@ -176,9 +176,9 @@ else
                        контроль; полный список — в «Настройках ноды». *@
                     <div class="popup-group">
                         <button class="btn btn-xs ws-server-pin-btn"
-                                title="Выберите сервер для чата. «Авто» возвращает настройки профиля или общие приоритеты. Кнопка питания разрешает или запрещает выбор сервера во всех чатах. Смена выбора не прерывает текущую генерацию."
+                                title="Выберите сервер для чата. Пустой список наследует настройки профиля или общие приоритеты. Кнопка питания разрешает или запрещает выбор сервера во всех чатах. Смена выбора не прерывает текущую генерацию."
                                 @onclick="() => ToggleServerMenu(id)">
-                            🖥 @(session.Agent.ServerPreference is { Count: > 0 } headPref ? ServerDisplay.ById(Slots, headPref[0]) : "авто")
+                            🖥 @(session.Agent.ServerPreference is { Count: > 0 } headPref ? ServerDisplay.ById(Slots, headPref[0]) : "наследовать")
                             <span class="caret">▾</span>
                         </button>
                         @if (ui.ServerMenuOpen)
@@ -398,6 +398,7 @@ else
                             </div>
                         }
 
+                        <ServerSelectionSummary Selection="Supervisor.SelectionFor(session)" LastRoute="@session.LastServerRoute" Compact="true" />
                         <div class="agent-send">
                             @* MULTIMODAL (волна 2 + слияние кнопок 2026-12-17):
                                📎 — единая кнопка вложений ЛЮБОГО типа (мультивыбор).
@@ -434,7 +435,7 @@ else
                                       placeholder="Сообщение агенту (Enter — отправить, Shift+Enter — перенос строки)" />
                             <button class="btn btn-primary" title="@(ui.Uploads > 0 ? "Загружаются вложения… — дождитесь окончания загрузки." : "Отправить сообщение агенту (Enter). Сообщение попадёт в inbox и разбудит агента — будет обработано на ближайшем ходе.")"
                                     aria-label="Отправить сообщение агенту"
-                                    disabled="@(ui.Uploads > 0)"
+                                    disabled="@(ui.Uploads > 0 || Supervisor.SelectionFor(session).Blocked)"
                                     @onclick="() => Send(session)">@(ui.Uploads > 0 ? "…" : "➤")</button>
                             <button class="btn btn-continue" title="Продолжить: после сообщения ассистента — модель продолжит текст с места остановки; после вашего сообщения или результата тулза — обычный ход."
                                     aria-label="Продолжить генерацию"
@@ -479,8 +480,8 @@ else
                    SlotPriority="@(SettingsSession?.Agent.SlotPriority ?? 0)"
                    ServerPreference="@(SettingsSession?.Agent.ServerPreference)"
                    SoftServerPreference="@(SettingsSession?.Agent.SoftServerPreference ?? false)"
-                   ProfileServerPreference="@(SettingsSession?.Profile.ServerPreference ?? [])"
-                   GlobalServerPreference="@Supervisor.ServerPreference.AllowedEndpoints"
+                   RoutingProfile="@(SettingsSession is { } activeSession ? Supervisor.ProfileForSelection(activeSession) : null)"
+                   GlobalPreference="Supervisor.ServerPreference"
                    CurrentParentId="@SettingsSession?.Agent.SpawnedBy?.Value"
                    Parents="@ParentOptions()"
                    GenerationInProgress="@AnyAgentRunning()"
@@ -1351,7 +1352,7 @@ else
     {
         var key = session.Agent.Id.Value;
         // #101: не отправляем, пока идут загрузки вложений этого агента.
-        if (Ui(key).Uploads > 0)
+        if (Ui(key).Uploads > 0 || Supervisor.SelectionFor(session).Blocked)
         {
             return;
         }

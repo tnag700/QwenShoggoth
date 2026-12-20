@@ -366,7 +366,7 @@ public sealed class SpawnAgentTool : ITool
         schema["properties"]!["gateway_model"] = new JsonObject
         {
             ["type"] = "string",
-            ["description"] = "Optional exact model ID from the gateway catalog. Prefer this model using normal server pinning and failover. Omit for profile defaults and automatic routing.",
+            ["description"] = "Optional exact model ID from the gateway catalog. Prefer this model using normal server pinning and failover. Omit to inherit server preferences. Automatic routing requires explicit permission.",
         };
         return definition with { ParametersJsonSchema = schema.ToJsonString() };
     }

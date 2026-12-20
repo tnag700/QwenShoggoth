@@ -717,6 +717,11 @@
                                 </div>
                             }
 
+                            @if (node.Session is { } routingSession)
+                            {
+                                <ServerSelectionSummary Selection="Supervisor.SelectionFor(routingSession)"
+                                                        LastRoute="@routingSession.LastServerRoute" Compact="true" />
+                            }
                             <div class="ws-node-footer" @onclick:stopPropagation="true">
                                 <textarea data-autogrow data-draft-key="@DraftKey(node.Id)"
                                           data-paste-agent="@node.Id"
@@ -759,7 +764,7 @@
                                    остановки хода жила в хедере ноды, перенесена в
                                    композер —disabled вне Running. *@
                                 <button class="btn btn-primary" title="@(ui.Uploads > 0 ? "Загружаются вложения… — дождитесь окончания загрузки." : "Отправить сообщение агенту (Enter). Сообщение попадёт в inbox и разбудит агента — будет обработано на ближайшем ходе.")"
-                                        disabled="@(ui.Uploads > 0)"
+                                        disabled="@(ui.Uploads > 0 || node.Session is null || Supervisor.SelectionFor(node.Session).Blocked)"
                                         @onclick="() => SendAsync(node.Id)">@(ui.Uploads > 0 ? "…" : "➤")</button>
                                 <button class="btn btn-continue" title="Продолжить: после сообщения ассистента — модель продолжит текст с места остановки; после вашего сообщения или результата тулза — обычный ход."
                                         disabled="@(!CanContinue(node))"
@@ -796,9 +801,7 @@
            workspace.js:syncPrioritiesPanels; здесь — только начальный
            left/top из AutoX/AutoY. Открывается/закрывается виджетом в
            шапке ноды (крестика нет). ServerPicker тот же, что в
-           «Серверы → Прочее» (Ordered, все три состояния: авто / мягкий
-           порядок / жёсткий белый список). Пояснение механики — опционально:
-           [?] в шапке панели переключает блок «Сейчас: …» + цепочка. *@
+           «Серверы → Прочее». Подсказка показывает правило наследования. *@
         @foreach (var node in Nodes)
         {
             if (node.Session is { } prioSession && Ui(node.Id).PrioritiesOpen)
@@ -818,7 +821,7 @@
                                @onchange="e => SetSlotPriorityQuick(node.Id, e)" />
                     </label>
                     @* Чекбокса «оверрайдить» нет: список ноды сам решает —
-                       непустой побеждает, пустой («авто» на уровне ноды)
+                       непустой побеждает, пустой
                        наследует профиль, затем глобал. *@
                     <ServerPicker Mode="ServerPickerMode.Ordered"
                                   Endpoints="Slots.RoutedEndpoints"
@@ -829,43 +832,13 @@
                                   OnSoftModeChanged="soft => SetSoftPreferenceQuick(node.Id, soft)"
                                   AllowDisabled="false"
                                   OnForget="ForgetServer" />
+                    <ServerSelectionSummary Selection="Supervisor.SelectionFor(prioSession)" />
                     @if (Ui(node.Id).PrioritiesExtraOpen)
                     {
-                        @if (prioSession.Agent.ServerPreference is not { Count: > 0 }
-                             && prioSession.Profile.ServerPreference is { Count: > 0 })
-                        {
-                            <small class="muted">
-                                Сейчас: «авто» на уровне ноды — наследует приоритеты профиля «@prioSession.Profile.Name».
-                            </small>
-                        }
-                        else if (prioSession.Agent.ServerPreference is not { Count: > 0 })
-                        {
-                            <small class="muted">
-                                Сейчас: «авто» — действуют глобальные приоритеты.
-                            </small>
-                        }
-                        else if (prioSession.Agent.SoftServerPreference)
-                        {
-                            <small class="muted">
-                                Сейчас: мягкий список ноды (@prioSession.Agent.ServerPreference.Count) —
-                                перечисленные первыми, остальные после, по свободным слотам.
-                            </small>
-                        }
-                        else
-                        {
-                            <small class="muted">
-                                Сейчас: жёсткий список ноды (@prioSession.Agent.ServerPreference.Count) —
-                                если ни один сервер списка не доступен, нода ждёт, на авто не падает.
-                            </small>
-                        }
                         <small class="muted ws-priorities-chain">
-                            Цепочка: нода → профиль → глобал → авто.
-                            Профиль: @(prioSession.Profile.ServerPreference is { Count: > 0 } pp
-                                ? string.Join(" → ", pp) + (prioSession.Profile.SoftServerPreference ? " (мягкий)" : "")
-                                : "авто") ·
-                            Глобал: @(Supervisor.ServerPreference.AllowedEndpoints is { Count: > 0 } gg
-                                ? string.Join(" → ", gg) + (Supervisor.ServerPreference.SoftGlobal ? " (мягкий)" : "")
-                                : "авто")
+                            Первый непустой список определяет порядок и мягкость. Сначала нода,
+                            затем профиль «@prioSession.Profile.Name», затем общие настройки.
+                            Приоритет в очереди применяется после выбора сервера.
                         </small>
                     }
                 </div>
@@ -902,8 +875,8 @@
                    SlotPriority="@(SettingsNode?.Session?.Agent.SlotPriority ?? 0)"
                    ServerPreference="@(SettingsNode?.Session?.Agent.ServerPreference)"
                    SoftServerPreference="@(SettingsNode?.Session?.Agent.SoftServerPreference ?? false)"
-                   ProfileServerPreference="@(SettingsNode?.Session?.Profile.ServerPreference ?? [])"
-                   GlobalServerPreference="@Supervisor.ServerPreference.AllowedEndpoints"
+                   RoutingProfile="@(SettingsNode?.Session is { } activeSession ? Supervisor.ProfileForSelection(activeSession) : null)"
+                   GlobalPreference="Supervisor.ServerPreference"
                    CurrentParentId="@SettingsNode?.Session?.Agent.SpawnedBy?.Value"
                    Parents="@ParentOptions()"
                    GenerationInProgress="@AnyAgentRunning()"
@@ -2442,7 +2415,7 @@
         var id = new AgentId(agentId);
 
         // Агент мог быть убит между рендером и кликом.
-        if (Supervisor.FindSession(id) is null)
+        if (Supervisor.FindSession(id) is not { } target || Supervisor.SelectionFor(target).Blocked)
         {
             return;
         }
@@ -2578,8 +2551,7 @@
 
     // — Быстрый виджет приоритетов (хедер ноды): каждое изменение применяется
     // сразу через AgentSupervisor (персист + SessionsChanged), панель остаётся
-    // открытой. Непустой список ноды побеждает, пустой («авто» на уровне
-    // ноды) наследует профиль, затем глобал. —
+    // открытой. Непустой список ноды побеждает, пустой наследует профиль, затем общие настройки. —
 
     /// <summary>Число приоритета — только @onchange (Enter/blur), не на каждую цифру.</summary>
     private void SetSlotPriorityQuick(string agentId, ChangeEventArgs e)
@@ -2607,7 +2579,7 @@
         }
     }
 
-    /// <summary>Переключение «авто, порядок из списка» (мягкий список ноды).</summary>
+    /// <summary>Изменить мягкость списка ноды без сброса порядка.</summary>
     private void SetSoftPreferenceQuick(string agentId, bool soft)
     {
         var session = Supervisor.FindSession(new AgentId(agentId));

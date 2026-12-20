@@ -189,7 +189,7 @@ public class BackgroundJobTests : IDisposable
         types.Register(type);
         var runner = new BackgroundJobRunner(queue, types,
             new BackgroundJobOptions { Concurrency = 1, RetryCooldownSeconds = 0, MaxAttempts = 3 },
-            slots, new FileEventLog(Store()));
+            slots, new FileEventLog(Store())) { ServerPreference = { AllowAutoSelection = true } };
         await RunUntilTerminalAsync(runner, job.Id, CancellationToken.None);
         Assert.Equal(0, persisted);
         Assert.Equal(1, handler.Posts);
@@ -197,6 +197,48 @@ public class BackgroundJobTests : IDisposable
         if (rejected) Assert.Null(job.DispatchingStep);
         Assert.Null(type.AppliedOutput);
         Assert.Null(new BackgroundJobQueue(store).TryDequeue());
+    }
+
+    [Fact]
+    public async Task Runner_EmptyListWaitsWithoutAttemptThenInheritsGlobal()
+    {
+        var llm = new ScriptedLlmClient().EnqueueText("ok");
+        var options = new BackgroundJobOptions();
+        var slots = new SlotManager([new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1" }], _ => llm);
+        var registry = new BackgroundJobTypeRegistry();
+        registry.Register(new RecordingJobType());
+        var queue = new BackgroundJobQueue(new JsonBackgroundJobStore(Store()));
+        var runner = new BackgroundJobRunner(queue, registry, options, slots, new FileEventLog(Store()));
+        var job = runner.Enqueue("test", "{}", [new BackgroundJobStep { Instruction = "i" }]);
+        using var cts = new CancellationTokenSource();
+        var blocked = runner.RunAsync(cts.Token);
+        cts.Cancel();
+        await blocked;
+        Assert.Equal(BackgroundJobStatus.Queued, job.Status);
+        Assert.Equal(0, job.Attempts);
+        Assert.Empty(llm.Requests);
+        runner.ServerPreference.AllowedEndpoints = ["test"];
+        await RunUntilTerminalAsync(runner, job.Id, CancellationToken.None);
+        Assert.Equal(BackgroundJobStatus.Done, job.Status);
+        Assert.Single(llm.Requests);
+        Assert.False(runner.ServerPreference.ResolveBackground(["other"]).Permits("test"));
+    }
+
+    [Fact]
+    public async Task Runner_RevokedAfterFirstStep_DoesNotReplayPreviousWork()
+    {
+        var llm = new ScriptedLlmClient().EnqueueText("first").EnqueueText("unexpected");
+        var type = new RecordingJobType();
+        var (runner, cts) = CreateRunner(llm, type, options => options.RetryCooldownSeconds = 0);
+        type.OnBuildPrompt = step =>
+        {
+            if (step == 1) runner.ServerPreference.AllowAutoSelection = false;
+        };
+        var job = runner.Enqueue("test", "{}", [new() { Instruction = "1" }, new() { Instruction = "2" }]);
+        await RunUntilTerminalAsync(runner, job.Id, cts.Token);
+        Assert.Equal(BackgroundJobStatus.Failed, job.Status);
+        Assert.Single(llm.Requests);
+        Assert.Null(type.AppliedOutput);
     }
 
     [Fact]
@@ -408,7 +450,7 @@ public class BackgroundJobTests : IDisposable
         registry.Register(type);
         var queue = new BackgroundJobQueue(new JsonBackgroundJobStore(Store()));
         var runner = new BackgroundJobRunner(
-            queue, registry, options, slots, new FileEventLog(Store()));
+            queue, registry, options, slots, new FileEventLog(Store())) { ServerPreference = { AllowAutoSelection = true } };
         return (runner, new CancellationTokenSource());
     }
 
@@ -456,6 +498,7 @@ public class BackgroundJobTests : IDisposable
         public string DisplayName => "Тест";
 
         public List<string> Prompts { get; } = [];
+        public Action<int>? OnBuildPrompt { get; set; }
 
         public string? AppliedOutput { get; private set; }
 
@@ -466,6 +509,7 @@ public class BackgroundJobTests : IDisposable
             string previousOutput,
             BackgroundJobTypeOptions options)
         {
+            OnBuildPrompt?.Invoke(stepIndex);
             Prompts.Add($"[{stepIndex}] {step.Instruction} prev={previousOutput}");
             return $"prompt-{stepIndex}";
         }

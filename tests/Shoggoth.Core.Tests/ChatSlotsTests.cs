@@ -48,6 +48,66 @@ public class ChatSlotsTests : IDisposable
             _ => _llm);
     }
 
+    [Fact]
+    public async Task EmptyConfiguration_AfterClearingLastServer_DoesNotGenerate()
+    {
+        var supervisor = CreateSupervisor();
+        supervisor.ServerPreference = new();
+        var id = supervisor.Spawn("worker", "W", serverPreference: ["test"]);
+        supervisor.SetServerPreference(id, []);
+        _llm.EnqueueText("unexpected");
+
+        var outcome = await supervisor.RunTurnAsync(id);
+
+        Assert.Empty(_llm.Requests);
+        Assert.Contains("Выберите сервер", outcome.Error);
+    }
+
+    [Fact]
+    public async Task SelectionInheritsOnlyTheFirstNonemptyListAndItsSoftFlag()
+    {
+        var supervisor = CreateSupervisor();
+        var global = new ServerPreferenceOptions { AllowedEndpoints = ["test"], SoftGlobal = true };
+        supervisor.ServerPreference = global;
+        var id = supervisor.Spawn("worker", "W", serverPreference: ["bad"]);
+        var session = supervisor.GetSession(id);
+        session.Profile.ServerPreference.Add("test2");
+        Assert.Equal(ServerListSource.Node, supervisor.SelectionFor(session).Source);
+        supervisor.SetServerPreference(id, []);
+        Assert.Equal(ServerListSource.Profile, supervisor.SelectionFor(session).Source);
+        global.AllowAutoSelection = true;
+        Assert.False(supervisor.SelectionFor(session).ExpandList);
+        session.Profile.ServerPreference.Clear();
+        Assert.Equal(ServerListSource.Global, supervisor.SelectionFor(session).Source);
+        Assert.True(supervisor.SelectionFor(session).ExpandList);
+        global.AllowAutoSelection = false;
+        Assert.False(supervisor.SelectionFor(session).ExpandList);
+        _llm.EnqueueText("ok");
+        await supervisor.RunTurnAsync(id);
+        Assert.Single(_llm.Requests);
+        Assert.Contains("test (напрямую)", session.LastServerRoute);
+    }
+
+    [Fact]
+    public async Task SavedProfileUnblocksIdleChatBeforeTheNextTurn()
+    {
+        var supervisor = CreateSupervisor();
+        supervisor.ServerPreference = new();
+        var id = supervisor.Spawn("worker", "W");
+        var session = supervisor.GetSession(id);
+        Assert.True(supervisor.SelectionFor(session).Blocked);
+
+        supervisor.RegisterProfile(new AgentProfile
+        {
+            Id = "worker", Name = "Worker", SystemPrompt = "test", ServerPreference = ["test2"]
+        });
+
+        Assert.Equal(["test2"], supervisor.SelectionFor(session).Listed);
+        _llm.EnqueueText("ok");
+        Assert.Null((await supervisor.RunTurnAsync(id)).Error);
+        Assert.Equal("test2", session.LastServerId);
+    }
+
     private AgentSupervisor CreateSupervisor()
     {
         var supervisor = new AgentSupervisor(_tools, _events, _kanban, _slots, _agentStore);

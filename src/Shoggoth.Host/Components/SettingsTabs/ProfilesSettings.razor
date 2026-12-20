@@ -64,7 +64,7 @@
                         <option value="Director">Директор</option>
                     </select>
                 </label>
-                <div class="field" title="Приоритеты серверов профиля (SERVER_PREFERENCE): упорядоченный список, порядок = приоритет. Пусто — авто (глобальные настройки). Нода может оверрайдить список у себя.">
+                <div class="field" title="Приоритеты серверов профиля (SERVER_PREFERENCE): упорядоченный список, порядок = приоритет. Пустой список наследует общие настройки. Нода может оверрайдить список у себя.">
                     Приоритеты серверов профиля
                     <ServerPicker Mode="ServerPickerMode.Ordered"
                                   Endpoints="Slots.RoutedEndpoints"
@@ -75,6 +75,7 @@
                                   OnSoftModeChanged="v => ProfileFormSoftServerPreference = v"
                                   OnForget="OnForget"
                                   AllowDisabled="false" />
+                    <ServerSelectionSummary Selection="Supervisor.ServerPreference.Resolve(profile: ProfileFormServerPreference, profileSoft: ProfileFormSoftServerPreference)" />
                 </div>
                 <label title="Цвет профиля (#rrggbb): рамки сообщений и шапки нод этого типа. Пусто — цвет роли по умолчанию.">
                     Цвет профиля (пикер или hex; пусто = цвет роли по умолчанию)

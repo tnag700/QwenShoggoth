@@ -766,6 +766,113 @@ public sealed class AutoRoutingTests
     }
 
     [Fact]
+    public void SoftExpansionRequiresPermissionForBusyAndUnavailableGateways()
+    {
+        var direct = new ServerEndpoint { Id = "c", BaseUrl = "http://direct/v1" };
+        var slots = new SlotManager([direct], _ => throw new InvalidOperationException("preview only"), failureThreshold: 1);
+        slots.SyncGateway([(Endpoint("b"), 0), (Endpoint("a"), 0)],
+            Snapshot(Device(1, "a") with { Available = false }, Device(2, "b") with { Available = false }));
+        var options = new ServerPreferenceOptions { AllowedEndpoints = ["b", "a"], SoftGlobal = true };
+        string? Pick(bool skipBusy)
+        {
+            var selection = options.Resolve();
+            return slots.TryResolveFromPreference(selection.Listed, skipBusy: skipBusy, soft: selection.ExpandList)?.Id;
+        }
+
+        Assert.Equal("b", Pick(false));
+        Assert.Null(Pick(true));
+        Assert.Equal(["b", "a"], slots.CandidateIds(options.Resolve()));
+        options.AllowAutoSelection = true;
+        Assert.Equal(["b", "a", "c"], slots.CandidateIds(options.Resolve()));
+        Assert.Equal("c", Pick(true));
+        options.SoftGlobal = false;
+        Assert.Null(Pick(true));
+        slots.ReportFailure("b");
+        Assert.Equal("a", Pick(false));
+        slots.ReportFailure("a");
+        Assert.Null(Pick(false));
+        options.SoftGlobal = true;
+        Assert.Equal("c", Pick(false));
+        options.AllowAutoSelection = false;
+        Assert.Null(Pick(false));
+    }
+
+    [Fact]
+    public async Task AddressedRetry_ReportsTheActualReplacementDevice()
+    {
+        var receiver = new Receiver { Reply = n => n == 1
+            ? Response(HttpStatusCode.Conflict, Busy) : Response(HttpStatusCode.OK, Done) };
+        var slots = Setup(receiver);
+        var options = new ServerPreferenceOptions { AllowedEndpoints = ["a"] };
+        slots.RefreshRequested += () => slots.SyncGateway([(Endpoint(), 1)],
+            Snapshot(Device(2, "a")) with { Started = DateTimeOffset.UtcNow.AddMilliseconds(1) });
+        var routes = new List<string>();
+        var lease = slots.AcquireTurnLeaseFromPreference(options.AllowedEndpoints, 0);
+        var turn = new MigratingTurnClient(slots, lease, () => options.Resolve(), 0, "agent")
+            { ReportRoute = routes.Add, RetryPolicy = new(RetryModes.Bounded, 1, 10, 10, 1) };
+        try
+        {
+            await Drain(turn);
+            Assert.Equal(2, routes.Count);
+            Assert.Equal(2, receiver.Paths.Count);
+            for (var i = 0; i < routes.Count; i++)
+            {
+                var slotId = (i + 1).ToString("x12");
+                Assert.Contains(slotId, routes[i]);
+                Assert.Equal($"/p/a/v1/slots/{slotId}/chat/completions", receiver.Paths[i]);
+            }
+        }
+        finally { turn.CurrentLease.Release(); }
+    }
+
+    [Fact]
+    public async Task PermissionRevokedAfterRejectedDispatch_PreventsSecondPost()
+    {
+        var receiver = new Receiver { Reply = _ => Response(HttpStatusCode.Conflict, Busy) };
+        var slots = Setup(receiver);
+        var options = new ServerPreferenceOptions { AllowAutoSelection = true };
+        slots.RefreshRequested += () =>
+        {
+            options.AllowAutoSelection = false;
+            slots.SyncGateway([(Endpoint(), 1)],
+                Snapshot(Device(2, "a")) with { Started = DateTimeOffset.UtcNow.AddMilliseconds(1) });
+        };
+        var lease = slots.AcquireTurnLeaseFromPreference(null, 0);
+        var turn = new MigratingTurnClient(slots, lease, () => options.Resolve(), 0, "agent")
+            { RetryPolicy = new(RetryModes.Bounded, 1, 10, 10, 1) };
+        try
+        {
+            await Assert.ThrowsAsync<ServerListUnavailableException>(() => Drain(turn));
+            Assert.Equal(["/p/a/v1/slots/000000000001/chat/completions"], receiver.Paths);
+        }
+        finally { turn.CurrentLease.Release(); }
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+    }
+
+    [Fact]
+    public async Task SoftFallbackCannotKeepUnlistedLeaseWhenAutoIsDisabled()
+    {
+        var receiver = new Receiver { Reply = _ => Response(HttpStatusCode.OK, Done) };
+        var slots = Setup(receiver);
+        var options = new ServerPreferenceOptions { AllowAutoSelection = true, SoftGlobal = true, AllowedEndpoints = ["b"] };
+        var lease = slots.AcquireTurnLeaseFromPreference(options.AllowedEndpoints, 0, soft: true);
+        var routes = new List<string>();
+        var turn = new MigratingTurnClient(slots, lease, () => options.Resolve(), 0, "agent") { ReportRoute = routes.Add };
+        try
+        {
+            await Drain(turn);
+            Assert.Contains("000000000001", Assert.Single(routes));
+            options.AllowAutoSelection = false;
+            await Assert.ThrowsAsync<ServerListUnavailableException>(() => Drain(turn));
+            options.AllowedEndpoints.Clear();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(turn));
+            Assert.Single(receiver.Paths);
+        }
+        finally { turn.CurrentLease.Release(); }
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+    }
+
+    [Fact]
     public void PreferenceRespectsOwnerDevicePool()
     {
         var receiver = new Receiver { Reply = _ => Response(HttpStatusCode.OK, Done) };

@@ -579,7 +579,10 @@ ProjectContainer Factory(
     backgroundTypes.Register(new KanbanBeautifyJobType(kanban, descriptions));
     backgroundTypes.Register(new ProjectNameJobType(() => projectsHolder, agents));
     var backgroundRunner = new BackgroundJobRunner(
-        backgroundQueue, backgroundTypes, backgroundOptions, slots, events);
+        backgroundQueue, backgroundTypes, backgroundOptions, slots, events)
+    {
+        ServerPreference = serverPreferenceOptions,
+    };
     // NOTIFICATIONS: job.done / job.failed — в глобальную панель уведомлений.
     backgroundRunner.Notifications = notifications;
 

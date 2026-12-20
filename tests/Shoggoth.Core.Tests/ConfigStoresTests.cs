@@ -40,6 +40,29 @@ public class ConfigStoresTests : IDisposable
     }
 
     [Fact]
+    public void ServerPreferenceStore_RequiresExplicitPermissionWithoutLosingSoftOrder()
+    {
+        var path = Path.Combine(_dir, "server-preference.json");
+        Assert.True(ServerPreferenceStore.Load(path).Resolve().Blocked);
+        File.WriteAllText(path, """{"allowedEndpoints":["b","a"],"softGlobal":true}""");
+        var options = ServerPreferenceStore.Load(path);
+        Assert.True(options.Resolve().Soft);
+        Assert.False(options.Resolve().Permits("c"));
+        foreach (var allow in new[] { true, false })
+        {
+            options.AllowAutoSelection = allow;
+            ServerPreferenceStore.Save(path, options);
+            options = ServerPreferenceStore.Load(path);
+            Assert.Equal(["b", "a"], options.Resolve().Listed);
+            Assert.Equal(allow, options.Resolve().Permits("c"));
+        }
+
+        options.AllowedEndpoints.Clear();
+        ServerPreferenceStore.Save(path, options);
+        Assert.True(ServerPreferenceStore.Load(path).Resolve().Blocked);
+    }
+
+    [Fact]
     public void ServerPreferenceStore_RoundTrip_PreservesSoftGlobal()
     {
         var path = Path.Combine(_dir, "server-preference.json");

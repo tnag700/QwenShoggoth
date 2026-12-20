@@ -26,8 +26,7 @@ namespace Shoggoth.Core.Slots;
 public sealed class MigratingTurnClient : ILlmClient
 {
     private readonly SlotManager _slots;
-    private readonly Func<IReadOnlyList<string>?> _preferenceProvider;
-    private readonly Func<bool> _softProvider;
+    private readonly Func<ServerSelection> _selectionProvider;
     private readonly int _slotPriority;
     private readonly string? _agentId;
     private SlotManager.TurnSlotLease _lease;
@@ -39,14 +38,27 @@ public sealed class MigratingTurnClient : ILlmClient
         int slotPriority,
         string? agentId,
         Func<bool>? softProvider = null)
+        : this(slots, initialLease, () =>
+        {
+            var listed = preferenceProvider();
+            // Старый API AcquireTurnLease(pin) уже выбрал допустимую замену для недоступного пина.
+            // Это отдельный контракт от явного списка, передаваемого супервайзером.
+            if (listed is [var pin] && pin == initialLease.RequestedPin && pin != initialLease.ServerId)
+                listed = [pin, initialLease.ServerId];
+            return new ServerSelection(ServerListSource.Node, listed, softProvider?.Invoke() ?? false, true);
+        }, slotPriority, agentId) { }
+
+    internal MigratingTurnClient(SlotManager slots, SlotManager.TurnSlotLease initialLease,
+        Func<ServerSelection> selectionProvider, int slotPriority, string? agentId)
     {
         _slots = slots;
         _lease = initialLease;
-        _preferenceProvider = preferenceProvider;
-        _softProvider = softProvider ?? (() => false);
+        _selectionProvider = selectionProvider;
         _slotPriority = slotPriority;
         _agentId = agentId;
         initialLease.SetRetryBudget(Retries);
+        // Компакция может обратиться к клиенту аренды до первого шага генерации.
+        initialLease.SelectionProvider = selectionProvider;
     }
 
     internal TurnRetryBudget Retries { get; } = new();
@@ -60,6 +72,7 @@ public sealed class MigratingTurnClient : ILlmClient
 
     public string? SessionReasoningEffort { get; init; }
     internal Func<GenerationObservation>? BeginGeneration { get; init; }
+    internal Action<string>? ReportRoute { get; init; }
 
     /// <summary>
     /// Аренда, которую ход держит СЕЙЧАС (после миграции — новая). Ход
@@ -72,7 +85,16 @@ public sealed class MigratingTurnClient : ILlmClient
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         using var observation = BeginGeneration?.Invoke();
-        var lease = MigrateIfNeeded();
+        var selection = _selectionProvider();
+        selection.EnsureAllowed();
+        var reasons = new List<string>();
+        var lease = MigrateIfNeeded(selection, reasons);
+        lease.ReportRoute = route =>
+        {
+            var reason = selection.Listed is null ? "автовыбор из доступного пула"
+                : reasons.Count == 0 ? "сохранён разрешённый сервер хода" : string.Join(" · ", reasons);
+            ReportRoute?.Invoke($"{route} — {reason}");
+        };
 
         // Модель/зрение — из endpoint'а аренды: до миграции они совпадают с
         // исходными (пересоздавать запрос незачем), после — подменяем.
@@ -99,11 +121,11 @@ public sealed class MigratingTurnClient : ILlmClient
     /// Если цель приоритетов сменилась (юзер поправил список в UI) ИЛИ текущий
     /// endpoint выпал из списка/выключен вручную (SERVER_TOGGLE) — мигрировать:
     /// взять новую аренду слота на целевом endpoint'е, освободить старую.
-    /// Пустой результат выбора посреди хода сохраняет текущую аренду.
+    /// Оставаться на старой аренде можно лишь пока она разрешена.
     /// </summary>
-    private SlotManager.TurnSlotLease MigrateIfNeeded()
+    private SlotManager.TurnSlotLease MigrateIfNeeded(ServerSelection selection, List<string> reasons)
     {
-        var preference = _preferenceProvider();
+        var preference = selection.Listed;
 
         // AUTO (пусто) — не мигрируем (см. класс): текущий endpoint действителен
         // для хода, занятость переоценивается при разрешении следующего хода.
@@ -115,18 +137,17 @@ public sealed class MigratingTurnClient : ILlmClient
         var old = _lease;
         try
         {
-            _lease = old.ForPreference(preference, _slotPriority, _agentId, _softProvider());
+            _lease = old.ForPreference(preference, _slotPriority, _agentId, selection.ExpandList, reasons);
             if (_lease == old) return old;
             _lease.SetRetryBudget(Retries);
+            _lease.SelectionProvider = _selectionProvider;
         }
-        catch (Exception ex) when (ex is InvalidOperationException or ServerListUnavailableException)
+        catch (InvalidOperationException) when (selection.ExpandList || preference.Contains(old.ServerId))
         {
-            // Не удалось создать клиента для новой аренды — остаёмся на старой.
-            return _lease;
+            reasons.Add("новый клиент недоступен, сохранён разрешённый сервер");
+            return old;
         }
 
-        // Старую аренду освобождаем после успешной замены: если новая не
-        // взялась — ход продолжает работать на старом endpoint'е.
         old.Release();
         OnMigrated?.Invoke(_lease.Endpoint);
         return _lease;

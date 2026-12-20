@@ -310,6 +310,32 @@ public class RetryPolicyTests : IDisposable
         return (slots, endpoint);
     }
 
+    private sealed class LostConnection : HttpMessageHandler
+    {
+        public int Posts { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Posts++;
+            throw new HttpRequestException("Соединение потеряно");
+        }
+    }
+
+    [Fact]
+    public async Task DirectConnectionLoss_RevokedPermissionBlocksNetworkRetry()
+    {
+        using var handler = new LostConnection();
+        using var client = new Shoggoth.Infrastructure.Llm.OpenAiLlmClient("https://direct.invalid/v1", handler);
+        var retrying = new RetryingLlmClient(client, baseDelay: TimeSpan.Zero);
+        var request = new LlmRequest { Messages = [], RetryAllowed = () => handler.Posts == 0 };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in retrying.StreamAsync(request)) { }
+        });
+        Assert.Contains("Сетевой повтор отменён", error.Message);
+        Assert.Equal(1, handler.Posts);
+    }
+
     private AgentSupervisor CreateSupervisor(
         ILlmClient llm, Action<HostRuntimeOptions>? configure, HostRuntimeOptions? existing = null)
     {

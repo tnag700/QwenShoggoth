@@ -1,3 +1,4 @@
+@inject ServerPreferenceOptions ServerPref
 @inject ConfigPaths Paths
 @inject BackgroundJobOptions BackgroundOptions
 @inject SlotManager Slots
@@ -34,13 +35,14 @@
             <label title="Выключенный тип: джобы этого типа не берутся из очереди (копятся до включения).">
                 <input type="checkbox" @bind="typeOptions.Enabled" /> Включено
             </label>
-            <div class="field" title="Серверы (вкладка «Серверы»), которым разрешено брать джобы этого типа. Пусто — любой доступный. Сервера, которых больше нет, показаны как «сироты»: крестик справа навсегда забывает такой сервер из всех списков и пинов.">
-                Разрешённые серверы (пусто = любой доступный)
+            <div class="field" title="Серверы (вкладка «Серверы»), которым разрешено брать джобы этого типа. Пустой список наследует общие настройки. Сервера, которых больше нет, показаны как «сироты»: крестик справа навсегда забывает такой сервер из всех списков и пинов.">
+                Разрешённые серверы (пустой список наследует общие настройки)
                 <ServerPicker Mode="ServerPickerMode.Ordered"
                               Endpoints="Slots.RoutedEndpoints"
                               Selected="GetAllowedEndpoints(type.Id)"
                               OnSelectionChanged="ids => SetAllowedEndpoints(type.Id, ids)"
                               OnForget="OnForget" />
+                <ServerSelectionSummary Selection="ServerPref.ResolveBackground(GetAllowedEndpoints(type.Id))" />
             </div>
             <label class="field" title="Системная инструкция: что за операция выполняется. Подставляется в system-сообщение каждого шага джобы. Пусто — без system-сообщения.">
                 Системная инструкция (что за операция)

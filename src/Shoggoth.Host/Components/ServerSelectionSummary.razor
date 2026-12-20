@@ -1,0 +1,49 @@
+@inject SlotManager Slots
+
+@if (Selection.Blocked)
+{
+    <div class="server-selection" role="status">@ServerSelection.Hint</div>
+}
+else
+{
+    <details class="server-selection" open="@(!Compact)">
+        <summary>@Source · @Policy</summary>
+        @if (Selection.Soft && !Selection.AllowAutoSelection)
+        {
+            <div>Мягкий список сохранится, но другие серверы можно использовать только при включённом автовыборе.</div>
+        }
+        <div class="muted" title="Порядок до проверки требований запроса. Слоты ещё не зарезервированы.">Порядок проверки · @Candidates()</div>
+    </details>
+}
+@if (LastRoute is not null)
+{
+    <details class="server-selection">
+        <summary>Последняя попытка отправки</summary>
+        <div>@LastRoute</div>
+    </details>
+}
+
+@code {
+    [Parameter, EditorRequired] public ServerSelection Selection { get; set; } = default!;
+    [Parameter] public string? LastRoute { get; set; }
+    [Parameter] public bool Compact { get; set; }
+
+    private string Source => Selection.Source switch
+    {
+        ServerListSource.Node => "Нода",
+        ServerListSource.Profile => "Профиль",
+        ServerListSource.Global => "Общие настройки",
+        ServerListSource.Background => "Фоновая задача",
+        _ => "Автовыбор",
+    };
+
+    private string Policy => Selection.Source == ServerListSource.None ? "сначала напрямую, затем через шлюз"
+        : Selection.ExpandList ? "сначала список, затем остальные серверы"
+        : "только из списка";
+
+    private string Candidates()
+    {
+        var ids = Slots.CandidateIds(Selection);
+        return ids.Count > 0 ? string.Join(" → ", ids.Select(id => ServerDisplay.ById(Slots, id))) : "нет доступных серверов";
+    }
+}
