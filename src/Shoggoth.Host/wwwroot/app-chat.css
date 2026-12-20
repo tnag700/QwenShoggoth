@@ -563,6 +563,16 @@ h3 { font-size: 14px; margin: 16px 0 8px; color: var(--muted); }
 
 /* Выпадашка приоритетов серверов (ServerPicker) в чате и на карточке /agents. */
 .server-menu { min-width: 280px; }
+.server-selection {
+    font-size: 12px;
+    padding: 3px 8px;
+    overflow-wrap: anywhere;
+    max-height: 8em;
+    overflow-y: auto;
+    flex-shrink: 0;
+}
+.server-selection summary { cursor: pointer; color: var(--muted); }
+.server-selection[role="status"] { color: var(--warn, #d99a43); }
 
 /* Иконка питания (вкл/выкл сервера) — inline SVG из спрапта, красится
    currentColor'ом кнопки (muted → text при hover). */

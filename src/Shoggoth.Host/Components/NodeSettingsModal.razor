@@ -65,7 +65,7 @@
             <div class="field">
                 <label>Приоритеты серверов</label>
                 @* Чекбокса «оверрайдить» нет: непустой список ноды побеждает,
-                   пустой («авто» на уровне ноды) наследует профиль, затем глобал. *@
+                   пустой наследует профиль, затем общие настройки. *@
                 <ServerPicker Mode="ServerPickerMode.Ordered"
                               Endpoints="Slots.RoutedEndpoints"
                               Selected="_serverPreference"
@@ -75,26 +75,7 @@
                               OnSoftModeChanged="v => _softServerPreference = v"
                               AllowDisabled="false"
                               OnForget="ForgetServer" />
-                <small class="muted">
-                    Пустой список — «авто» на уровне ноды: действует профиль, затем глобал.
-                    @if (_softServerPreference && _serverPreference.Count > 0)
-                    {
-                        <text>Мягкий список: перечисленные пробуются первыми, остальные — после, по свободным слотам.</text>
-                    }
-                    else
-                    {
-                        <text>Если ни один сервер списка не доступен — нода ждёт, на авто не падает.</text>
-                    }
-                </small>
-                <small class="muted" style="display:block;margin-top:4px;">
-                    Цепочка: нода → профиль → глобал → авто.
-                    Профиль: @(ProfileServerPreference.Count > 0
-                        ? string.Join(" → ", ProfileServerPreference)
-                        : "авто") ·
-                    Глобал: @(GlobalServerPreference.Count > 0
-                        ? string.Join(" → ", GlobalServerPreference)
-                        : "авто")
-                </small>
+                <ServerSelectionSummary Selection="GlobalPreference.Resolve(_serverPreference, _softServerPreference, RoutingProfile?.ServerPreference, RoutingProfile?.SoftServerPreference ?? false)" />
             </div>
 
             <div class="field">
@@ -164,14 +145,11 @@
     /// <summary>Текущий оверрайд приоритетов серверов ноды (null — наследовать профиль).</summary>
     [Parameter] public IReadOnlyList<string>? ServerPreference { get; set; }
 
-    /// <summary>Мягкий ли оверрайд (<c>«авто, порядок из списка»</c>).</summary>
+    /// <summary>Сохранённая мягкость списка ноды.</summary>
     [Parameter] public bool SoftServerPreference { get; set; }
 
-    /// <summary>Список приоритетов профиля — для read-only цепочки.</summary>
-    [Parameter] public IReadOnlyList<string> ProfileServerPreference { get; set; } = [];
-
-    /// <summary>Глобальный список приоритетов — для read-only цепочки.</summary>
-    [Parameter] public IReadOnlyList<string> GlobalServerPreference { get; set; } = [];
+    [Parameter] public AgentProfile? RoutingProfile { get; set; }
+    [Parameter, EditorRequired] public ServerPreferenceOptions GlobalPreference { get; set; } = default!;
 
     /// <summary>Текущий родитель (null — корень).</summary>
     [Parameter] public string? CurrentParentId { get; set; }

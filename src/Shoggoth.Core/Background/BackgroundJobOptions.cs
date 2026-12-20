@@ -49,7 +49,7 @@ public sealed class BackgroundJobTypeOptions
 
     /// <summary>
     /// Id endpoint'ов (config/servers.json), которым разрешено брать джобы этого типа.
-    /// Пусто — любой доступный endpoint. Пример: Gemma4 для русского текста.
+    /// Пусто — глобальный список и разрешение на автовыбор. Пример: Gemma4 для русского текста.
     /// </summary>
     public List<string> AllowedEndpoints { get; set; } = [];
 

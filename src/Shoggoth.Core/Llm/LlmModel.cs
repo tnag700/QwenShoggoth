@@ -13,6 +13,10 @@ public sealed record LlmRequest
     [System.Text.Json.Serialization.JsonIgnore]
     internal GenerationObservation? Observation { get; init; }
 
+    /// <summary>Проверка разрешения на повтор после сетевой паузы. Адресные запросы проверяет ExactSlot.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal Func<bool>? RetryAllowed { get; init; }
+
     public required IReadOnlyList<ChatMessage> Messages { get; init; }
 
     [System.Text.Json.Serialization.JsonIgnore]

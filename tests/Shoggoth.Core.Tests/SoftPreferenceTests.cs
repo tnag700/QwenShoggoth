@@ -6,13 +6,49 @@ using Xunit;
 namespace Shoggoth.Core.Tests;
 
 /// <summary>
-/// Мягкий глобальный список (SERVER_PREFERENCE, SoftGlobal): перечисленные
-/// пробуются первыми, но список не ограничивает выбор — если ни один из
-/// перечисленных недоступен, резолв уходит в пул остальных, а не ждёт.
-/// Жёсткий список (дефолт и списки ноды/профиля) при этом ждёт (null).
+/// Проверки порядка и ограничений серверов. На уровне SlotManager soft означает уже разрешённое расширение списка.
 /// </summary>
 public class SoftPreferenceTests
 {
+    [Fact]
+    public void DirectBeforeCompatibilityGateway_InAutoSoftTailAndBackground()
+    {
+        var slots = new SlotManager(
+            [
+                new ServerEndpoint { Id = "a", BaseUrl = "http://a/v1", GatewayManaged = true },
+                new ServerEndpoint { Id = "c", BaseUrl = "http://c/v1" },
+            ], _ => new ScriptedLlmClient());
+        Assert.Equal("c", slots.ResolveEndpoint(null).Id);
+        Assert.Equal("c", slots.ResolveEndpointFromPreference(null).Id);
+        Assert.Equal("c", slots.ResolveEndpointFromPreference(["missing"], soft: true).Id);
+        Assert.Equal("c", slots.TryResolveFromAllowed([], 0)?.Endpoint.Id);
+        Assert.Equal("a", slots.ResolveEndpointFromPreference(["a"], soft: true).Id);
+    }
+
+    [Fact]
+    public async Task RevokedLease_DoesNotSendCompactionTextOrGeneration()
+    {
+        var llm = new ScriptedLlmClient();
+        var slots = new SlotManager([new ServerEndpoint { Id = "a", BaseUrl = "http://a/v1" }], _ => llm);
+        var options = new ServerPreferenceOptions { AllowedEndpoints = ["a"] };
+        var lease = slots.AcquireTurnLeaseFromPreference(options.AllowedEndpoints, 0);
+        var turn = new MigratingTurnClient(slots, lease, () => options.Resolve(), 0, "agent");
+        try
+        {
+            options.AllowedEndpoints.Clear();
+            var client = turn.CurrentLease.Client;
+            Assert.Null(await ((ITokenCounter)client).CountTokensAsync("private history"));
+            await Assert.ThrowsAsync<ServerListUnavailableException>(async () =>
+            {
+                await foreach (var _ in client.StreamAsync(new LlmRequest { Messages = [] })) { }
+            });
+            Assert.Empty(llm.CountedTexts);
+            Assert.Empty(llm.Requests);
+        }
+        finally { turn.CurrentLease.Release(); }
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+    }
+
     private static SlotManager CreateManager() =>
         new(
             [

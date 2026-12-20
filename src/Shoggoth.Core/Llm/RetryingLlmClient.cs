@@ -83,6 +83,8 @@ public sealed class RetryingLlmClient : ILlmClient, ITokenCounter
                     cancellationToken);
             }
             finally { request.Observation?.RetryPaused(Stopwatch.GetElapsedTime(started)); }
+            if (request.RetryAllowed?.Invoke() == false)
+                throw new InvalidOperationException("Сервер больше не разрешён. Сетевой повтор отменён.");
             request.Observation?.NetworkRetried();
         }
     }

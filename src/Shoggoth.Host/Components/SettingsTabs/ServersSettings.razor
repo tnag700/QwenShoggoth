@@ -178,14 +178,15 @@
     {
         <div class="panel">
             <h2>Порядок серверов (глобально)</h2>
+            <label>
+                <input type="checkbox" @bind="_allowAutoSelection" />
+                Разрешить автовыбор серверов
+            </label>
             <p class="muted">
-                Хвост цепочки «нода → профиль → глобал → авто» (SERVER_PREFERENCE).
-                Каждый список по умолчанию жёсткий: только перечисленные, иначе
-                ожидание. Состояние «авто, порядок из списка» делает его мягким:
-                перечисленные пробуются первыми, остальные — после, по свободным
-                слотам, и агенты не ждут. Мягкость — свойство уровня списка
-                (нода, профиль, глобал), действует на все серверы — и прямые,
-                и гейтвеевые.
+                Приоритет имеет первый непустой список ноды, профиля или общих настроек.
+                Фоновые задачи без своего списка наследуют общие настройки.
+                Автовыбор разрешает использовать весь пул при пустом списке и выходить за пределы мягкого списка.
+                Порядок серверов и приоритет в очереди на слот сохраняются.
             </p>
             <ServerPicker Mode="ServerPickerMode.Ordered"
                           Endpoints="Slots.RoutedEndpoints"
@@ -193,24 +194,10 @@
                           OnSelectionChanged="ids => _globalServerPreference = ids"
                           OnForget="ForgetGlobalOrphan"
                           AllowDisabled="false"
-                          AllowAuto="true"
                           AllowSoft="true"
                           SoftMode="_globalSoft"
                           OnSoftModeChanged="v => _globalSoft = v" />
-            <p class="muted">
-                @if (_globalServerPreference.Count == 0)
-                {
-                    <text>Сейчас: авто — выбор только по свободным слотам.</text>
-                }
-                else if (_globalSoft)
-                {
-                    <text>Сейчас: мягкий порядок (@_globalServerPreference.Count) — остальные после, по свободным слотам.</text>
-                }
-                else
-                {
-                    <text>Сейчас: жёсткий список (@_globalServerPreference.Count) — если ни один не доступен, агенты ждут.</text>
-                }
-            </p>
+            <ServerSelectionSummary Selection="DraftPreference().Resolve()" />
             <div class="toolbar">
                 <button class="btn btn-primary" @onclick="SaveGlobalServerPreference">Сохранить</button>
             </div>
@@ -320,6 +307,7 @@
     {
         _globalServerPreference = [.. ServerPref.AllowedEndpoints];
         _globalSoft = ServerPref.SoftGlobal;
+        _allowAutoSelection = ServerPref.AllowAutoSelection;
         // Серверная настройка рантайма (мутабельный синглтон HostRuntimeOptions).
         SavePrompts = HostOptions.SavePrompts;
         LlmIdleTimeout = HostOptions.LlmStreamIdleTimeoutSeconds;
@@ -534,13 +522,20 @@
     private IReadOnlyList<string> _globalServerPreference = [];
     private bool _globalSoft;
 
-    private async Task SaveGlobalServerPreference()
+    private bool _allowAutoSelection;
+
+    private ServerPreferenceOptions DraftPreference() => new()
     {
-        ServerPref.AllowedEndpoints = [.. _globalServerPreference];
-        // Мягкость без списка бессмысленна: не сохраняем «липкий» флаг при
-        // пустом списке (иначе он воскреснет при добавлении первого сервера).
-        ServerPref.SoftGlobal = _globalSoft && _globalServerPreference.Count > 0;
-        ServerPreferenceStore.Save(Paths.ServerPreferenceFile, ServerPref);
+        AllowedEndpoints = [.. _globalServerPreference],
+        SoftGlobal = _globalSoft && _globalServerPreference.Count > 0,
+        AllowAutoSelection = _allowAutoSelection,
+    };
+
+    private void SaveGlobalServerPreference()
+    {
+        var draft = DraftPreference();
+        ServerPreferenceStore.Save(Paths.ServerPreferenceFile, draft);
+        ServerPref.Apply(draft);
     }
 
     /// <summary>Позиция Id в глобальном списке (1-based) или null, если вне списка.</summary>

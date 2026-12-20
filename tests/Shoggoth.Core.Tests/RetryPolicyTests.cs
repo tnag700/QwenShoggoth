@@ -299,6 +299,21 @@ public class RetryPolicyTests : IDisposable
         Assert.False(supervisor.GetSession(id).WaitingForSlot);
     }
 
+    [Fact]
+    public async Task DirectConnectionLoss_RevokedPermissionBlocksNetworkRetry()
+    {
+        using var handler = new GatewayFailure(GatewayFailure.ConnectionLost, "");
+        using var client = new Shoggoth.Infrastructure.Llm.OpenAiLlmClient("https://direct.invalid/v1", handler);
+        var retrying = new RetryingLlmClient(client, baseDelay: TimeSpan.Zero);
+        var request = new LlmRequest { Messages = [], RetryAllowed = () => handler.Posts == 0 };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in retrying.StreamAsync(request)) { }
+        });
+        Assert.Contains("Сетевой повтор отменён", error.Message);
+        Assert.Equal(1, handler.Posts);
+    }
+
     private static (SlotManager, ServerEndpoint) CompatibilityGateway(ILlmClient client)
     {
         var endpoint = new ServerEndpoint
