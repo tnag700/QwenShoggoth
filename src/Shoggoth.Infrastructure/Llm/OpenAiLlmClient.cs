@@ -70,9 +70,53 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
         _attachmentResolver = attachmentResolver;
     }
 
-    public async IAsyncEnumerable<LlmChunk> StreamAsync(
+    public IAsyncEnumerable<LlmChunk> StreamAsync(
         LlmRequest request,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
+    {
+        if (_gateway && request.Assignment is null)
+            return StreamPooledGatewayAsync(request, cancellationToken);
+
+        return StreamCoreAsync(request, cancellationToken);
+    }
+
+    // В общем пуле новый POST создаёт новое задание даже при обрыве до первого чанка.
+    // Сообщаем об этом до сетевых повторов и повторов хода. Для адресной отправки
+    // исход определяет SlotManager по маркеру ExactSlot и подтверждённому отказу.
+    private async IAsyncEnumerable<LlmChunk> StreamPooledGatewayAsync(
+        LlmRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await using var stream = StreamCoreAsync(request, cancellationToken).GetAsyncEnumerator();
+        while (true)
+        {
+            bool moved;
+            try
+            {
+                moved = await stream.MoveNextAsync();
+            }
+            catch (Exception ex) when (IsUnknownGatewayOutcome(ex, cancellationToken))
+            {
+                throw new UnknownGenerationException(ex);
+            }
+            if (!moved) yield break;
+            yield return stream.Current;
+        }
+    }
+
+    private static bool IsUnknownGatewayOutcome(Exception error, CancellationToken token) =>
+        error switch
+        {
+            LlmStreamErrorException => false, // Явная ошибка движка уже содержит диагностику.
+            OperationCanceledException => !token.IsCancellationRequested,
+            LlmHttpStatusException status => status.StatusCode is 408 or >= 500,
+            HttpRequestException or IOException or LlmStreamTruncatedException or LlmStreamTimeoutException => true,
+            _ => false,
+        };
+
+    private async IAsyncEnumerable<LlmChunk> StreamCoreAsync(
+        LlmRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var assignment = request.Assignment;
         if (assignment is not null && !_gateway)

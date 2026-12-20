@@ -1803,7 +1803,7 @@ public sealed class AgentSupervisor
                         session, linkedCts.Token, migrator);
                     trace.OverflowRetried();
                 }
-                catch (Exception ex) when (!migrator.CurrentLease.Endpoint.ExactRouting && IsRetryableTurnError(ex)
+                catch (Exception ex) when (IsRetryableTurnError(ex, migrator.CurrentLease.Endpoint)
                     && migrator.Retries.CanRetry
                     && !linkedCts.IsCancellationRequested)
                 {
@@ -1997,15 +1997,19 @@ public sealed class AgentSupervisor
     // — Политика ошибок хода (DIRECTOR_PROTOCOL волна 4, issue #48) —————————
 
     /// <summary>
-    /// Повторяемая ли ошибка хода: серверная (5xx/408/429 —
-    /// <see cref="LlmHttpStatusException"/> с <c>IsClientError=false</c>, вина
-    /// сервера, а не запроса; connection-сбои уже ретраит RetryingLlmClient до
-    /// первого чанка; 4xx — вина клиента, повтор бессмысленен) либо таймаут
-    /// ожидания слота (endpoint насыщенный, ход до модели не дошёл — issue #48).
+    /// Адресные повторы выполняет диспетчер слотов. В общем пуле шлюза
+    /// только all_slots_busy подтверждает отказ до назначения. Обычный 429
+    /// может прийти уже от движка. Локальный тайм-аут слота предшествует POST.
     /// </summary>
-    private static bool IsRetryableTurnError(Exception ex) =>
-        ex is SlotWaitTimeoutException
-            or LlmHttpStatusException { IsClientError: false };
+    private static bool IsRetryableTurnError(Exception ex, ServerEndpoint endpoint)
+    {
+        if (endpoint.ExactRouting) return false;
+        if (ex is SlotWaitTimeoutException) return true;
+        if (ex is not LlmHttpStatusException status) return false;
+        return endpoint.GatewayManaged
+            ? status is { StatusCode: 429, GatewayBusyRetryAfter: not null }
+            : !status.IsClientError;
+    }
 
     /// <summary>
     /// Персистентность разговора на конце хода (аудит: append-only история).
