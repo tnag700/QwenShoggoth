@@ -288,7 +288,7 @@ public sealed partial class SlotManager
                                     or LlmStreamTimeoutException or LlmStreamTruncatedException
                                     or OperationCanceledException or LlmHttpStatusException { StatusCode: >= 500 or 408 })
                                     _manager.ReportFailure(_serverId);
-                                throw new UnknownGenerationException(ex);
+                                throw new UnknownGenerationException(ex, token);
                             }
                             if (!moved)
                             {

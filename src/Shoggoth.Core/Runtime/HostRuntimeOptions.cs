@@ -29,6 +29,12 @@ public sealed class HostRuntimeOptions
 
     public int LlmStreamIdleTimeoutSeconds { get; set; } = DefaultLlmStreamIdleTimeoutSeconds;
 
+    // До заголовков шлюз может ждать в очереди 75 с и выполнять задание 600 с,
+    // включая холодный старт модели. Оставляем 45 с на передачу и ответ.
+    public const int DefaultGatewayHeadersTimeoutSeconds = 720;
+
+    public int GatewayHeadersTimeoutSeconds { get; set; } = DefaultGatewayHeadersTimeoutSeconds;
+
     /// <summary>
     /// Глобальный потолок итераций агентного цикла за ход
     /// (AgentLoop.MaxIterations): одна итерация = один вызов LLM + исполнение
@@ -140,6 +146,11 @@ public sealed class HostRuntimeOptions
         if (LlmStreamIdleTimeoutSeconds is 0 or < -1)
         {
             LlmStreamIdleTimeoutSeconds = defaults.LlmStreamIdleTimeoutSeconds;
+        }
+
+        if (GatewayHeadersTimeoutSeconds is < 1 or > 86_400)
+        {
+            GatewayHeadersTimeoutSeconds = DefaultGatewayHeadersTimeoutSeconds;
         }
 
         // Потолок ходов: -1 («без лимита») или положительное; 0 и мусор глубже -1

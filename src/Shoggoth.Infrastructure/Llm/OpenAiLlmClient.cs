@@ -51,7 +51,15 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
                                 : new HttpClient(handler, disposeHandler: false);
         _disposeHttp = handler is null;
         _http.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
-        if (timeout.HasValue)
+        // ResponseHeadersRead ограничивает отправку и ожидание заголовков.
+        // Внешний токен хода действует на всех этапах, включая чтение SSE.
+        if (gateway)
+        {
+            var headersTimeout = timeout ?? TimeSpan.FromSeconds(HostRuntimeOptions.DefaultGatewayHeadersTimeoutSeconds);
+            if (headersTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
+            _http.Timeout = headersTimeout;
+        }
+        else if (timeout.HasValue)
         {
             _http.Timeout = timeout.Value;
         }
@@ -140,6 +148,10 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
             : await _http.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
+            // Статуса достаточно для диагностики, тело ошибки может зависнуть.
+            if (_gateway && response.StatusCode == System.Net.HttpStatusCode.GatewayTimeout)
+                throw new LlmHttpStatusException(504, "Шлюз вернул HTTP 504.");
+
             // Тело ошибки сервера — ценная диагностика (400 с описанием проблемы
             // запроса); без него остаётся только «StatusCode: 400».
             var body = await response.Content.ReadAsStringAsync(cancellationToken);

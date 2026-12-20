@@ -1592,7 +1592,7 @@ public sealed class AgentSupervisor
         // хода: finally освобождает/удерживает migrator.CurrentLease.
         MigratingTurnClient? migrator = null;
         var holdLease = false;
-        string? compactionWarning = null;
+        string? turnWarning = null;
 
         // Отмена хода (P1): внешний токен + внутренний CTS для CancelTurn.
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1848,7 +1848,7 @@ public sealed class AgentSupervisor
             // (дедлок до SlotWaitTimeout).
             if (await _compactionCoordinator.MaybeCompactWithOutcomeAsync(session, linkedCts.Token, migrator)
                 == CompactionOutcome.Unknown)
-                compactionWarning = AgentCompactionCoordinator.UnknownSummary;
+                turnWarning = AgentCompactionCoordinator.UnknownSummary;
 
             // Чистовой текст = отчёт начальству (DIRECTOR_PROTOCOL, волна 1):
             // маршрутизируем финальный текст спавнеру. Пустой текст не rout-ится
@@ -1872,6 +1872,14 @@ public sealed class AgentSupervisor
                 // отмена) — слот освобождается в finally.
                 holdLease = route == FinalTextRoute.AnsweredHuman;
             }
+        }
+        catch (UnknownGenerationException ex) when (ex.InnerException is OperationCanceledException
+            && linkedCts.IsCancellationRequested)
+        {
+            // В журнале ход отменён, но для пользователя сохраняем предупреждение
+            // о возможном выполнении уже отправленного задания.
+            outcome.Canceled = true;
+            turnWarning = ex.Message;
         }
         catch (OperationCanceledException) when (!linkedCts.IsCancellationRequested)
         {
@@ -1936,7 +1944,7 @@ public sealed class AgentSupervisor
                 // показывает бейдж. Пара Error+At пишется под тем же локом, что
                 // и переход состояния, чтобы читатель под локом видел согласованную
                 // четвёрку (аудит: иначе рассинхрон Error/At между потоками).
-                if ((outcome.Error ?? compactionWarning) is { } diagnostic)
+                if ((outcome.Error ?? turnWarning) is { } diagnostic)
                 {
                     session.LastError = diagnostic;
                     session.LastErrorAt = DateTimeOffset.UtcNow;

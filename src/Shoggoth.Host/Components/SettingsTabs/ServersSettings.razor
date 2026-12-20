@@ -231,7 +231,12 @@
                 <input type="number" class="@SettingsFormHelpers.InvalidClass(SettingsFormHelpers.IsUnlimitedCap(MaxTurns))"
                        @bind="MaxTurns" @bind:after="PersistMaxTurns" />
             </label>
-            <label title="Сколько секунд LLM-стрим может молчать, прежде чем соединение оборвётся (зависший SSE-стрим не должен вечно держать слот). -1 = без таймаута (ждать сколько нужно; отмена хода всё равно убивает запрос). Действует на новые генерации: закэшированные клиенты подменяются.">
+            <label title="От отправки запроса до HTTP-заголовков. Включает очередь на шлюзе и холодную загрузку модели. Отмена хода прерывает ожидание раньше.">
+                Ожидание заголовков шлюза, с (1–86400)
+                <input type="number" min="1" max="86400" class="@SettingsFormHelpers.InvalidClass(GatewayHeadersTimeout is >= 1 and <= 86400)"
+                       @bind="GatewayHeadersTimeout" @bind:after="PersistGatewayHeadersTimeout" />
+            </label>
+            <label title="После получения HTTP-заголовков ограничивает ожидание очередной строки SSE, включая первую. Значение -1 отключает только этот таймер.">
                 Idle-таймаут LLM-стрима, с (-1 = без таймаута)
                 <input type="number" class="@SettingsFormHelpers.InvalidClass(SettingsFormHelpers.IsUnlimitedCap(LlmIdleTimeout))"
                        @bind="LlmIdleTimeout" @bind:after="PersistLlmIdleTimeout" />
@@ -318,6 +323,7 @@
         // Серверная настройка рантайма (мутабельный синглтон HostRuntimeOptions).
         SavePrompts = HostOptions.SavePrompts;
         LlmIdleTimeout = HostOptions.LlmStreamIdleTimeoutSeconds;
+        GatewayHeadersTimeout = HostOptions.GatewayHeadersTimeoutSeconds;
         MaxTurns = HostOptions.MaxTurns;
         RetryMode = RetryModes.Normalize(HostOptions.RetryMode);
         RetryMaxAttempts = HostOptions.RetryMaxAttempts;
@@ -546,6 +552,7 @@
 
     private bool SavePrompts;
     private int LlmIdleTimeout;
+    private int GatewayHeadersTimeout;
     private int MaxTurns;
 
     // Политика ретраев хода (issue #48): серверные настройки рантайма
@@ -571,6 +578,20 @@
         await OnStatus.InvokeAsync(SavePrompts
             ? "Сохранение промптов включено (действует на новые сообщения)."
             : "Сохранение промптов выключено.");
+    }
+
+    private async Task PersistGatewayHeadersTimeout()
+    {
+        if (GatewayHeadersTimeout is < 1 or > 86_400)
+        {
+            GatewayHeadersTimeout = HostOptions.GatewayHeadersTimeoutSeconds;
+            await OnStatus.InvokeAsync("Укажите срок ожидания заголовков шлюза от 1 до 86400 секунд.");
+            return;
+        }
+
+        HostOptions.GatewayHeadersTimeoutSeconds = GatewayHeadersTimeout;
+        HostSettingsStore.Save(Paths.SettingsFile, HostOptions);
+        await OnStatus.InvokeAsync($"Новые запросы будут ждать заголовки шлюза до {GatewayHeadersTimeout} с.");
     }
 
     private async Task PersistLlmIdleTimeout()
