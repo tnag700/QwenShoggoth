@@ -35,6 +35,12 @@
         public List<TaskDescriptionVersion> Visible =>
             Versions.Where(v => !v.Hidden).ToList();
 
+        public void ShowVersion(string versionId)
+        {
+            var index = Visible.FindIndex(v => v.Id == versionId);
+            if (index >= 0) ViewIndex = index;
+        }
+
         public TaskDescriptionVersion? Viewed =>
             Visible.Count > 0 && ViewIndex >= 0 && ViewIndex < Visible.Count
                 ? Visible[ViewIndex]
@@ -233,21 +239,61 @@ else
                             }
 
                             <div class="card-beautify">
+                                @if (job?.Status == BackgroundJobStatus.Unknown)
+                                {
+                                    var result = st.Versions.FirstOrDefault(v => v.JobId == job.Id);
+                                    @if (result is null)
+                                    {
+                                        <div class="beautify-result" role="status">
+                                            <strong>Нет новой версии</strong>
+                                            Если текст выше всё ещё нужно изменить, введите инструкцию и нажмите «Бьютифай» ещё раз.
+                                        </div>
+                                    }
+                                    else if (result.Id == card.DescriptionVersionId)
+                                    {
+                                        <div class="beautify-result applied" role="status">
+                                            <strong>Описание обновлено</strong>
+                                        </div>
+                                    }
+                                    else
+                                    {
+                                        <div class="beautify-result saved" role="status">
+                                            <strong>Вариант сохранён</strong>
+                                            @if (result.Hidden)
+                                            {
+                                                <span>Этот вариант скрыт из истории.</span>
+                                            }
+                                            else if (st.Viewed?.Id == result.Id && !st.Editing)
+                                            {
+                                                <span>Вы смотрите этот вариант. Чтобы применить его, нажмите «сделать текущей».</span>
+                                            }
+                                            else
+                                            {
+                                                <span>Сейчас у карточки другое описание.</span>
+                                                @if (st.Editing)
+                                                {
+                                                    <span>Завершите правку, чтобы посмотреть вариант.</span>
+                                                }
+                                                else
+                                                {
+                                                    <button type="button" class="btn btn-xs"
+                                                            @onclick="() => st.ShowVersion(result.Id)">Показать вариант</button>
+                                                }
+                                            }
+                                        </div>
+                                    }
+                                }
                                 <textarea rows="2" @bind="st.BeautifyInstruction"
-                                          placeholder="Инструкция для бьютифая…"></textarea>
+                                          placeholder="Что изменить в описании?"></textarea>
                                 <div class="card-beautify-row">
                                     <button class="btn" @onclick="@(() => EditCard(card.Id, () => Beautify(card.Id, false)))">
                                         ✨ Бьютифай
                                     </button>
-                                    @if (job is not null)
+                                    @if (job is not null && job.Status != BackgroundJobStatus.Unknown)
                                     {
                                         <BackgroundJobBadge Job="job" />
                                     }
                                 </div>
-                                @if (job?.Status == BackgroundJobStatus.Unknown)
-                                {
-                                    <span class="muted">Проверьте версии описания перед повторным запуском. Автоматического повтора не будет.</span>
-                                }
                                 @if (st.BeautifyMessage is not null)
                                 {
                                     <span class="muted">@st.BeautifyMessage</span>

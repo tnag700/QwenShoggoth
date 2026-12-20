@@ -287,11 +287,11 @@ public sealed class BackgroundJobRunner
                 if (chunk.Kind == LlmChunkKind.ContentDelta) text.Append(chunk.Text);
             }
         }
-        catch (Exception ex) when (!endpoint.ExactRouting && !received
-                                   && ex is not (UnknownGenerationException or OperationCanceledException))
+        catch (LlmHttpStatusException ex) when (!endpoint.ExactRouting && !received
+            && ex is { StatusCode: 429, GatewayBusyRetryAfter: not null })
         {
-            // Для адресных запросов маркер снимает только подтверждённый отказ до назначения.
-            // Прямые вызовы без ответа сохраняют прежнюю политику повторов.
+            // Только подтверждённый all_slots_busy. Обычный HTTP 429 может вернуть
+            // сам движок, а при потере связи отсутствие чанков ничего не доказывает.
             markDispatch(false);
             throw;
         }

@@ -554,6 +554,25 @@ textarea { resize: vertical; min-height: 60px; }
     flex-wrap: wrap;
 }
 
+.beautify-result {
+    --tone: #eac07e;
+    display: grid;
+    gap: 5px;
+    padding: 7px 8px;
+    margin-bottom: 5px;
+    border-left: 2px solid var(--tone);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--tone) 7%, var(--panel));
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.35;
+}
+.beautify-result.saved { --tone: #9dc6ff; }
+.beautify-result.applied { --tone: #86dba1; }
+.beautify-result strong { color: var(--tone); font-weight: 600; }
+.beautify-result .btn { justify-self: start; color: var(--tone); border-color: var(--accent); }
+.card-beautify textarea::placeholder { color: var(--muted); }
+
 .badge-run { color: var(--warn); }
 
 .badge {

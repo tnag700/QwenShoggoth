@@ -32,8 +32,9 @@ public sealed class RetryingLlmClient : ILlmClient, ITokenCounter
         LlmRequest request,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        // Единственное решение о повторном назначении принимает диспетчер физических слотов.
-        if (request.Assignment is not null)
+        // Адресными повторами управляет диспетчер слотов. У фоновой задачи
+        // после записи маркера даже обрыв до первого чанка не разрешает второй POST.
+        if (request.Assignment is not null || request.KeepDispatchUntilStepSaved)
         {
             await foreach (var chunk in _inner.StreamAsync(request, cancellationToken)) yield return chunk;
             yield break;

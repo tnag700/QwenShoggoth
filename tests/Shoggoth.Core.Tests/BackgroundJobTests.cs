@@ -139,13 +139,19 @@ public class BackgroundJobTests : IDisposable
 
     // ── Раннер ─────────────────────────────────────────────────────────────
 
-    private sealed class InterruptAfterPost(Action onPost, bool rejected = false, bool success = false) : HttpMessageHandler
+    private sealed class InterruptAfterPost(Action onPost, bool rejected = false, bool success = false,
+        string? rateLimitBody = null) : HttpMessageHandler
     {
         public int Posts { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             Posts++;
             onPost();
+            if (rateLimitBody is not null)
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests)
+                {
+                    Content = new StringContent(rateLimitBody)
+                });
             if (success)
                 return Task.FromResult(new HttpResponseMessage { Content = new StringContent("data: [DONE]\n\n") });
             if (rejected)
@@ -217,6 +223,40 @@ public class BackgroundJobTests : IDisposable
             Assert.Null(type.AppliedOutput);
         }
         Assert.Null(new BackgroundJobQueue(store).TryDequeue());
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(true, "{\"error\":{\"message\":\"engine_busy\"}}")]
+    [InlineData(true, "{\"accepted\":true,\"error\":{\"message\":\"all_slots_busy\"}}")]
+    public async Task UnconfirmedOutcomeBeforeFirstChunkCannotReplayBackgroundPost(bool gateway, string? rateLimitBody)
+    {
+        var store = new JsonBackgroundJobStore(Store());
+        var queue = new BackgroundJobQueue(store);
+        var job = queue.Enqueue("test", "{}", [new BackgroundJobStep()]);
+        using var handler = new InterruptAfterPost(() => { }, rateLimitBody: rateLimitBody);
+        var endpoint = new ServerEndpoint { Id = "a", Model = "m", GatewayManaged = gateway,
+            BaseUrl = "https://server.invalid/v1" };
+        using var client = new OpenAiLlmClient(endpoint.BaseUrl, handler, gateway: gateway);
+        var slots = new SlotManager(gateway ? [] : [endpoint],
+            _ => new RetryingLlmClient(client, baseDelay: TimeSpan.Zero), failureThreshold: 100);
+        if (gateway) slots.SyncGateway([(endpoint, 1)]);
+        var types = new BackgroundJobTypeRegistry();
+        var type = new RecordingJobType();
+        types.Register(type);
+        var options = new BackgroundJobOptions { Concurrency = 1, RetryCooldownSeconds = 0, MaxAttempts = 2 };
+        options.GetOrAddType("test").AllowedEndpoints = [endpoint.Id];
+        var runner = new BackgroundJobRunner(queue, types, options, slots, new FileEventLog(Store()));
+
+        await RunUntilTerminalAsync(runner, job.Id, CancellationToken.None);
+
+        Assert.Equal(1, handler.Posts);
+        Assert.Equal(BackgroundJobStatus.Unknown, job.Status);
+        Assert.Equal(0, job.DispatchingStep);
+        Assert.Empty(type.ApplyCalls);
+        Assert.Null(new BackgroundJobQueue(store).TryDequeue());
+        Assert.Equal(0, slots.GetGate(endpoint.Id)!.Active);
     }
 
     [Fact]
@@ -671,7 +711,11 @@ public class BackgroundJobTests : IDisposable
             _calls++;
             if (_calls <= _failuresBeforeSuccess)
             {
-                throw new InvalidOperationException("временный сбой");
+                // Исполнитель явно подтвердил отказ в приёме, поэтому повтор безопасен.
+                throw new LlmHttpStatusException(429, "Все слоты заняты.")
+                {
+                    GatewayBusyRetryAfter = TimeSpan.Zero
+                };
             }
 
             return TextAsync();
