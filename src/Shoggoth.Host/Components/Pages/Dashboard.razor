@@ -205,6 +205,7 @@ else
                 <th>Id</th>
                 <th>Тип</th>
                 <th>Статус</th>
+                <th>Готово шагов</th>
                 <th>Попытки</th>
                 <th>Ошибка</th>
             </tr>
@@ -215,7 +216,17 @@ else
                 <tr>
                     <td><code>@job.Id</code></td>
                     <td>@job.Type</td>
-                    <td><span class="badge">@job.Status</span></td>
+                    <td>
+                        @if (job.Status == BackgroundJobStatus.Unknown)
+                        {
+                            <span class="badge badge-down">Нужна ручная проверка</span>
+                        }
+                        else
+                        {
+                            <span class="badge">@job.Status</span>
+                        }
+                    </td>
+                    <td>@(job.CompletedSteps?.ToString() ?? "—") / @job.Steps.Count</td>
                     <td>@job.Attempts</td>
                     <td class="muted">@(job.LastError ?? "—")</td>
                 </tr>

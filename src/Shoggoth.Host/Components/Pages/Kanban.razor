@@ -697,7 +697,7 @@ else
         BackgroundJobStatus.Running => "выполняется",
         BackgroundJobStatus.Done => "готово",
         BackgroundJobStatus.Failed => "ошибка",
-        BackgroundJobStatus.Unknown => "исход неизвестен",
+        BackgroundJobStatus.Unknown => "нужна ручная проверка",
         _ => job.Status.ToString(),
     };
 

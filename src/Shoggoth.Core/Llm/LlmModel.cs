@@ -25,6 +25,10 @@ public sealed record LlmRequest
     [System.Text.Json.Serialization.JsonIgnore]
     public Action<bool>? MarkDispatch { get; init; }
 
+    /// <summary>При успехе фоновая очередь сама снимет маркер вместе с записью номера шага.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool KeepDispatchUntilStepSaved { get; init; }
+
     // Суммаризация использует служебный резерв текущего хода.
     internal bool IsCompaction { get; init; }
 

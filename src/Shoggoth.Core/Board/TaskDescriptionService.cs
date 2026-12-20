@@ -113,6 +113,11 @@ public sealed class TaskDescriptionService
                     .FirstOrDefault(v => v.JobId == jobId && v.TaskId == taskId);
                 if (existing is not null)
                 {
+                    // Версия могла сохраниться до сбоя записи карточки. Повторный выбор допустим
+                    // только на исходной ревизии. После успеха или ручной правки ревизия уже другая.
+                    if (expectedRevision.HasValue && existing.SourceRevision == expectedRevision && existing.Text == text &&
+                        _kanban.SetDescription(taskId, existing.Text, existing.Id, actor, expectedRevision) is not null)
+                        EmitVersioned(existing);
                     return existing;
                 }
             }
@@ -127,6 +132,7 @@ public sealed class TaskDescriptionService
                 Text = text,
                 Source = source,
                 JobId = jobId,
+                SourceRevision = expectedRevision,
                 ParentId = expectedRevision.HasValue ? sourceVersionId : card.DescriptionVersionId,
                 Author = author ?? actor,
             };

@@ -176,6 +176,63 @@ public class TaskDescriptionVersioningTests : IDisposable
     }
 
     [Fact]
+    public async Task StopAfterApply_BeforeComplete_DoesNotReapplyOrGenerate()
+    {
+        var card = CreateCard("original");
+        var type = CreateBeautifyType();
+        var store = new JsonBackgroundJobStore(_store);
+        var queue = new BackgroundJobQueue(store);
+        var job = queue.Enqueue(type.Id, CreateJob(card.Id, "polish").PayloadJson, [new(), new()]);
+        Assert.Same(job, queue.TryDequeue());
+        type.BuildPrompt(job, 0, job.Steps[0], "", new());
+        for (var step = 0; step < 2; step++)
+        {
+            queue.MarkDispatch(job.Id, step, true);
+            queue.CompleteStep(job.Id, step);
+        }
+        await type.ApplyAsync(job, "answer", "server-a");
+
+        var restarted = new BackgroundJobQueue(store);
+        Assert.Null(restarted.TryDequeue());
+        Assert.Equal(BackgroundJobStatus.Unknown, Assert.Single(restarted.List()).Status);
+        Assert.Contains("применение", restarted.Get(job.Id)!.LastError);
+        Assert.DoesNotContain("answer", _store.ReadText("background/jobs.json"));
+        Assert.Equal(card.Revision + 1, _kanban.Find(card.Id)!.Revision);
+        Assert.Equal(job.Id, Assert.Single(_descriptions.List(card.Id)).JobId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApplyRetry_AfterVersionWrite_RespectsOriginalRevision(bool humanEdit)
+    {
+        var card = CreateCard("original");
+        var type = CreateBeautifyType();
+        var job = CreateJob(card.Id, "polish");
+        type.BuildPrompt(job, 0, job.Steps[0], "", new());
+        // Сбой между записью версии и обновлением карточки.
+        var store = new JsonTaskDescriptionStore(_store);
+        store.Save(new TaskDescriptionVersion
+        {
+            Id = "dv-0001", TaskId = card.Id, JobId = job.Id, SourceRevision = card.Revision,
+            Text = "answer", Source = DescriptionVersionSource.Beautify, Author = "server-a",
+        });
+        if (humanEdit) _kanban.SetDescription(card.Id, "manual", null, "human");
+        var service = new TaskDescriptionService(store, _kanban, new FileEventLog(_store));
+        var retry = new KanbanBeautifyJobType(_kanban, service);
+        await retry.ApplyAsync(job, "answer", "server-a");
+        await retry.ApplyAsync(job, "answer", "server-a");
+        // Даже повторная сборка промпта с уже новой ревизией не разрешает затереть ручное изменение.
+        retry.BuildPrompt(job, 0, job.Steps[0], "", new());
+        await retry.ApplyAsync(job, "answer", "server-a");
+        var current = _kanban.Find(card.Id)!;
+        Assert.Single(service.List(card.Id));
+        Assert.Equal(card.Revision + 1, current.Revision);
+        Assert.Equal(humanEdit ? "manual" : "answer", current.Description);
+        Assert.Equal(humanEdit ? null : "dv-0001", current.DescriptionVersionId);
+    }
+
+    [Fact]
     public async Task Beautify_ApplyAsync_AddsBeautifyVersion_AndUpdatesCard()
     {
         var card = CreateCard("ориг");

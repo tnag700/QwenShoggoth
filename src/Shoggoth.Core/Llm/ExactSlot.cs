@@ -43,9 +43,9 @@ public sealed class ExactSlot
         Started = true;
     }
 
-    internal void Complete()
+    internal void Complete(bool keepMarker = false)
     {
-        if (Started) _mark?.Invoke(false);
+        if (Started && !keepMarker) _mark?.Invoke(false);
         Started = false;
     }
 }

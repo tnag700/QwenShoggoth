@@ -139,13 +139,15 @@ public class BackgroundJobTests : IDisposable
 
     // ── Раннер ─────────────────────────────────────────────────────────────
 
-    private sealed class InterruptAfterPost(Action onPost, bool rejected = false) : HttpMessageHandler
+    private sealed class InterruptAfterPost(Action onPost, bool rejected = false, bool success = false) : HttpMessageHandler
     {
         public int Posts { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             Posts++;
             onPost();
+            if (success)
+                return Task.FromResult(new HttpResponseMessage { Content = new StringContent("data: [DONE]\n\n") });
             if (rejected)
             {
                 var response = new HttpResponseMessage(System.Net.HttpStatusCode.Conflict)
@@ -160,16 +162,25 @@ public class BackgroundJobTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AddressedBackgroundStepPersistsBeforePostAndDoesNotRunTwice(bool rejected)
+    [InlineData(false, false, BackgroundJobStatus.Unknown)]
+    [InlineData(true, false, BackgroundJobStatus.Failed)]
+    [InlineData(false, true, BackgroundJobStatus.Done)]
+    public async Task AddressedBackgroundStepPersistsBeforePostAndDoesNotRunTwice(
+        bool rejected, bool success, BackgroundJobStatus expected)
     {
         var store = new JsonBackgroundJobStore(Store());
         var queue = new BackgroundJobQueue(store);
         var type = new RecordingJobType();
         var job = queue.Enqueue("test", "{}", [new BackgroundJobStep()]);
         int? persisted = null;
-        var handler = new InterruptAfterPost(() => persisted = store.Load().Single().DispatchingStep, rejected);
+        var snapshots = new List<(int? Dispatching, int? Completed)>();
+        queue.Changed += () =>
+        {
+            var saved = store.Load().Single();
+            if (saved.Status == BackgroundJobStatus.Running)
+                snapshots.Add((saved.DispatchingStep, saved.CompletedSteps));
+        };
+        var handler = new InterruptAfterPost(() => persisted = store.Load().Single().DispatchingStep, rejected, success);
         var slots = new SlotManager([], e => new RetryingLlmClient(
             new OpenAiLlmClient(e.BaseUrl, handler, gateway: true)));
         var endpoint = new ServerEndpoint { Id = "x", BaseUrl = "https://gateway.invalid/p/eA/v1",
@@ -193,9 +204,18 @@ public class BackgroundJobTests : IDisposable
         await RunUntilTerminalAsync(runner, job.Id, CancellationToken.None);
         Assert.Equal(0, persisted);
         Assert.Equal(1, handler.Posts);
-        Assert.Equal(rejected ? BackgroundJobStatus.Failed : BackgroundJobStatus.Unknown, job.Status);
-        if (rejected) Assert.Null(job.DispatchingStep);
-        Assert.Null(type.AppliedOutput);
+        Assert.Equal(expected, job.Status);
+        if (success)
+        {
+            // Между отправкой и готовым шагом нет состояния, которое разрешит генерацию с нуля.
+            Assert.Equal([(0, 0), (null, 1)], snapshots);
+            Assert.Single(type.ApplyCalls);
+        }
+        else
+        {
+            if (rejected) Assert.Null(job.DispatchingStep);
+            Assert.Null(type.AppliedOutput);
+        }
         Assert.Null(new BackgroundJobQueue(store).TryDequeue());
     }
 
@@ -236,7 +256,7 @@ public class BackgroundJobTests : IDisposable
         };
         var job = runner.Enqueue("test", "{}", [new() { Instruction = "1" }, new() { Instruction = "2" }]);
         await RunUntilTerminalAsync(runner, job.Id, cts.Token);
-        Assert.Equal(BackgroundJobStatus.Failed, job.Status);
+        Assert.Equal(BackgroundJobStatus.Unknown, job.Status);
         Assert.Single(llm.Requests);
         Assert.Null(type.AppliedOutput);
     }
@@ -259,6 +279,108 @@ public class BackgroundJobTests : IDisposable
         Assert.Equal("отредактированный текст", type.AppliedOutput);
         Assert.Single(type.Prompts);
         Assert.Contains("бьютифай", type.Prompts[0]);
+    }
+
+    [Fact]
+    public async Task ApplyFailure_DoesNotRegenerateCompletedSteps()
+    {
+        var llm = new ScriptedLlmClient().EnqueueText("first").EnqueueText("final")
+            .EnqueueText("duplicate first").EnqueueText("duplicate final");
+        var type = new RecordingJobType { FailFirstApply = true, CanReplayApply = true };
+        var (runner, cts) = CreateRunner(llm, type, options => options.RetryCooldownSeconds = 0);
+        var job = runner.Enqueue("test", "{}", [new(), new()]);
+        await RunUntilTerminalAsync(runner, job.Id, cts.Token);
+
+        Assert.Equal(2, llm.Requests.Count);
+        Assert.Equal(["final", "final"], type.ApplyCalls);
+        Assert.Equal(BackgroundJobStatus.Done, job.Status);
+        Assert.Equal("final", type.AppliedOutput);
+    }
+
+    [Fact]
+    public async Task StopAfterFirstStep_RestartRequiresReviewWithoutPersistingAnswer()
+    {
+        const string answer = "MODEL_OUTPUT_19a0";
+        var llm = new ScriptedLlmClient().EnqueueText(answer);
+        var type = new RecordingJobType();
+        var (runner, cts) = CreateRunner(llm, type, _ => { });
+        var job = runner.Enqueue("test", "{}", [new(), new()]);
+        var path = Path.Combine(_root, "background", "jobs.json");
+        var checkpoint = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        runner.Queue.Changed += () =>
+        {
+            if (job is { Status: BackgroundJobStatus.Running, CompletedSteps: 1, DispatchingStep: null })
+            {
+                checkpoint.TrySetResult(File.ReadAllText(path));
+                cts.Cancel();
+            }
+        };
+        var run = runner.RunAsync(cts.Token);
+        var snapshot = await checkpoint.Task.WaitAsync(stop.Token);
+        await run.WaitAsync(stop.Token);
+        Assert.Equal(BackgroundJobStatus.Unknown, job.Status);
+        Assert.Single(llm.Requests);
+        Assert.Single(type.Prompts);
+        Assert.Empty(type.ApplyCalls);
+        Assert.DoesNotContain(answer, snapshot);
+
+        // Перезапуск именно с дискового состояния на границе шагов, до обработки отмены.
+        var restarted = new JsonFileStore(Path.Combine(_root, "restarted"));
+        restarted.WriteText("background/jobs.json", snapshot);
+        var queue = new BackgroundJobQueue(new JsonBackgroundJobStore(restarted));
+        Assert.Null(queue.TryDequeue());
+        var recovered = Assert.Single(queue.List());
+        Assert.Equal(BackgroundJobStatus.Unknown, recovered.Status);
+        Assert.Equal(1, recovered.CompletedSteps);
+        Assert.Contains("вручную", recovered.LastError);
+    }
+
+    [Theory]
+    [InlineData(false, 5, 1)]
+    [InlineData(true, 1, 1)]
+    public async Task ApplyFailure_UnsafeOrNoBudget_StopsForReview(bool safe, int maxAttempts, int calls)
+    {
+        var llm = new ScriptedLlmClient().EnqueueText("private-final-answer");
+        var type = new RecordingJobType { FailFirstApply = true, CanReplayApply = safe };
+        var (runner, cts) = CreateRunner(llm, type, options =>
+        {
+            options.RetryCooldownSeconds = 0;
+            options.MaxAttempts = maxAttempts;
+        });
+        var job = runner.Enqueue("test", "{}", [new()]);
+        await RunUntilTerminalAsync(runner, job.Id, cts.Token);
+        Assert.Single(llm.Requests);
+        Assert.Equal(calls, type.ApplyCalls.Count);
+        Assert.Equal(BackgroundJobStatus.Unknown, job.Status);
+        Assert.Contains("вручную", job.LastError);
+        Assert.DoesNotContain("private-final-answer", File.ReadAllText(Path.Combine(_root, "background", "jobs.json")));
+        Assert.DoesNotContain(new FileEventLog(Store()).Read(), e => e.PayloadJson.Contains("private-final-answer"));
+        Assert.Null(new BackgroundJobQueue(new JsonBackgroundJobStore(Store())).TryDequeue());
+    }
+
+    [Theory]
+    [InlineData("running", 0, true)]
+    [InlineData("queued", 2, true)]
+    [InlineData("queued", 0, false)]
+    public void LegacyQueue_OnlyUntouchedQueuedJobsCanStart(string state, int attempts, bool manual)
+    {
+        var store = Store();
+        store.WriteText("background/jobs.json", $$$"""
+            {"Version":1,"Jobs":[{"Id":"bg-0001","Type":"test","Status":"{{{state}}}","Attempts":{{{attempts}}},"Steps":[{}]}]}
+            """);
+        var queue = new BackgroundJobQueue(new JsonBackgroundJobStore(store));
+        var taken = queue.TryDequeue();
+        if (manual)
+        {
+            Assert.Null(taken);
+            Assert.Equal(BackgroundJobStatus.Unknown, Assert.Single(queue.List()).Status);
+        }
+        else
+        {
+            Assert.NotNull(taken);
+            Assert.Equal(0, taken.CompletedSteps);
+        }
     }
 
     [Fact]
@@ -501,6 +623,9 @@ public class BackgroundJobTests : IDisposable
         public Action<int>? OnBuildPrompt { get; set; }
 
         public string? AppliedOutput { get; private set; }
+        public List<string> ApplyCalls { get; } = [];
+        public bool FailFirstApply { get; init; }
+        public bool CanReplayApply { get; init; }
 
         public string BuildPrompt(
             BackgroundJob job,
@@ -520,6 +645,8 @@ public class BackgroundJobTests : IDisposable
             string? endpointId = null,
             CancellationToken cancellationToken = default)
         {
+            ApplyCalls.Add(output);
+            if (FailFirstApply && ApplyCalls.Count == 1) throw new IOException("apply failed: " + output);
             AppliedOutput = output;
             return Task.CompletedTask;
         }

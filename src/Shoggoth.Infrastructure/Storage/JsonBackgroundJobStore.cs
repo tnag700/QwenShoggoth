@@ -39,7 +39,7 @@ public sealed class JsonBackgroundJobStore : IBackgroundJobStore
                 file.Jobs.Add(job);
             }
 
-            _store.Write(FileName, file);
+            _store.Write(FileName, file, requireAtomicReplace: true);
         }
     }
 

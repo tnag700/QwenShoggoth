@@ -39,6 +39,9 @@ public sealed class TaskDescriptionVersion
     /// <summary>Id фоновой джобы, породившей версию (бьютифай/реролл); иначе null.</summary>
     public string? JobId { get; set; }
 
+    /// <summary>Ревизия карточки на момент подготовки генерации. Старые версии не выбираем повторно.</summary>
+    public long? SourceRevision { get; init; }
+
     /// <summary>
     /// Автор версии (BACKGROUND_JOBS.md волна 3, скетч карточки: «имя_автора (слот)»):
     /// human/director/agent:{id} — для правок и оригинала; id endpoint'а (слота),
