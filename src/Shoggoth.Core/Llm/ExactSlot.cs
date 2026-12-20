@@ -66,7 +66,7 @@ public sealed class UnknownGenerationException(Exception cause, CancellationToke
         // HttpClient с ResponseHeadersRead завершает свой таймер до чтения SSE.
         OperationCanceledException { InnerException: TimeoutException } => "Истёк срок ожидания заголовков шлюза. ",
         LlmStreamTimeoutException => "Превышен лимит простоя потока после получения заголовков. ",
-        LlmHttpStatusException { StatusCode: 504 } => "Шлюз вернул HTTP 504. ",
+        LlmHttpStatusException http => $"Шлюз вернул HTTP {http.StatusCode}. ",
         ModelLoadException load => load.Message + " ",
         _ => "",
     };

@@ -155,7 +155,9 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
 
             // Тело ошибки сервера — ценная диагностика (400 с описанием проблемы
             // запроса); без него остаётся только «StatusCode: 400».
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            var body = _gateway
+                ? await ReadGatewayErrorAsync(response, cancellationToken)
+                : await response.Content.ReadAsStringAsync(cancellationToken);
             if (_gateway && response.StatusCode == System.Net.HttpStatusCode.TooManyRequests
                 && AllGatewaySlotsBusy(body))
             {
@@ -249,6 +251,26 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
         {
             throw new LlmStreamTruncatedException(
                 "LLM-стрим оборвался без finish_reason (EOF без [DONE])");
+        }
+    }
+
+    // ResponseHeadersRead уже остановил HTTP-таймер. Не держим слот ради
+    // диагностики и не разбираем обрезанный JSON как разрешение на повтор.
+    private async Task<string> ReadGatewayErrorAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var limit = TimeSpan.FromSeconds(5);
+        deadline.CancelAfter(_http.Timeout < limit ? _http.Timeout : limit);
+        try
+        {
+            await response.Content.LoadIntoBufferAsync(64 * 1024, deadline.Token);
+            return await response.Content.ReadAsStringAsync(deadline.Token);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or IOException)
+        {
+            token.ThrowIfCancellationRequested();
+            var status = (int)response.StatusCode;
+            throw new LlmHttpStatusException(status, $"Шлюз вернул HTTP {status}. Тело ошибки не получено полностью.");
         }
     }
 

@@ -127,6 +127,41 @@ public sealed class AutoRoutingTests
     }
 
     [Theory]
+    [InlineData(HttpStatusCode.Conflict)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task SilentGatewayErrorBodyCannotHoldSlotOrAuthorizeRetry(HttpStatusCode status)
+    {
+        var receiver = new Receiver
+        {
+            Reply = _ => new HttpResponseMessage(status) { Content = new StreamContent(new SilentStream()) }
+        };
+        var slots = Setup(receiver, headersTimeout: TimeSpan.FromMilliseconds(150), idleTimeout: TimeSpan.Zero);
+        using var turn = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+        var failure = await Assert.ThrowsAsync<UnknownGenerationException>(() => Drain(slots.Resolve("a"), turn.Token));
+
+        Assert.False(turn.IsCancellationRequested);
+        Assert.Contains($"HTTP {(int)status}", failure.Message);
+        Assert.Single(receiver.Paths);
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+    }
+
+    [Fact]
+    public async Task OversizedGatewayErrorCannotAuthorizeRetry()
+    {
+        var receiver = new Receiver { Reply = _ => Response(HttpStatusCode.Conflict, Busy + new string(' ', 65536)) };
+        var slots = Setup(receiver);
+        slots.SlotWaitTimeout = TimeSpan.FromSeconds(1);
+
+        var failure = await Assert.ThrowsAsync<UnknownGenerationException>(() => Drain(slots.Resolve("a")));
+
+        Assert.Contains("HTTP 409", failure.Message);
+        Assert.Single(receiver.Paths);
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+    }
+
+    [Theory]
     [InlineData(true, "HTTP 504")]
     [InlineData(false, "простоя")]
     public async Task GatewayTimeoutAndSilentStreamHaveDistinctCauses(bool gatewayTimeout, string reason)
