@@ -27,6 +27,7 @@ public sealed class KanbanBeautifyJobType : IBackgroundJobType
     }
 
     public string Id => TypeId;
+    public bool CanReplayApply => true; // TaskDescriptionService проверяет jobId и исходную ревизию.
 
     public string DisplayName => "Бьютифай карточки";
 

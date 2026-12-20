@@ -15,8 +15,6 @@
 
     private IEventLog Events => Proj.Events;
 
-    private BackgroundJobQueue Jobs => Proj.Background;
-
     // BROWSER.md волна 4: статистика браузеров (null — фича выключена).
     private Shoggoth.Core.Browser.IBrowserHub? BrowserHub
         => Services.GetService<Shoggoth.Core.Browser.IBrowserHub>();
@@ -190,39 +188,7 @@
     </tbody>
 </table>
 
-<h2>Фоновые задачи</h2>
-<p class="muted">«Хвостовая» очередь низкоприоритетных операций на слотах
-(BACKGROUND_JOBS.md). Берут слот только когда агентам не нужно.</p>
-@if (Jobs.List().Count == 0)
-{
-    <p class="muted">Очередь пуста — хвостовых операций нет.</p>
-}
-else
-{
-    <table class="data-table">
-        <thead>
-            <tr>
-                <th>Id</th>
-                <th>Тип</th>
-                <th>Статус</th>
-                <th>Попытки</th>
-                <th>Ошибка</th>
-            </tr>
-        </thead>
-        <tbody>
-            @foreach (var job in Jobs.List().OrderByDescending(j => j.CreatedAt).Take(20))
-            {
-                <tr>
-                    <td><code>@job.Id</code></td>
-                    <td>@job.Type</td>
-                    <td><span class="badge">@job.Status</span></td>
-                    <td>@job.Attempts</td>
-                    <td class="muted">@(job.LastError ?? "—")</td>
-                </tr>
-            }
-        </tbody>
-    </table>
-}
+<BackgroundJobsPanel @key="Proj.Background" Project="Proj" />
 
 <h2>Последние события</h2>
 @if (recentEvents.Count == 0)

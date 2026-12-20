@@ -1353,3 +1353,13 @@ a.notif-text:hover { color: var(--accent); text-decoration: underline; }
     accent-color: var(--accent);
 }
 
+.background-jobs { overflow-x: auto; margin: 12px 0; }
+.background-jobs td:first-child { min-width: 9rem; }
+.background-jobs td:last-child { min-width: 14rem; overflow-wrap: anywhere; }
+.background-jobs progress {
+    display: block;
+    margin-top: 5px;
+    width: 5rem;
+    height: 5px;
+    accent-color: var(--accent);
+}

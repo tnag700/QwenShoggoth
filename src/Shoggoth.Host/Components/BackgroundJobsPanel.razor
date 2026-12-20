@@ -1,0 +1,77 @@
+@implements IDisposable
+
+@{
+    var jobs = Project.Background.List();
+    var reviews = jobs.Count(j => j.Status == BackgroundJobStatus.Unknown);
+    var filtered = reviews > 0 && _onlyReviews;
+    var ordered = jobs.OrderByDescending(j => j.CreatedAt);
+    var visible = filtered ? ordered.Where(j => j.Status == BackgroundJobStatus.Unknown) : ordered.Take(20);
+}
+
+<h2>Фоновые задачи</h2>
+@if (jobs.Count == 0)
+{
+    <p class="muted">Очередь пуста. Фоновые задачи выполняются, когда агентам не нужны слоты.</p>
+}
+else
+{
+    @if (reviews > 0)
+    {
+        <label class="checkbox-row">
+            <input type="checkbox" @bind="_onlyReviews" />
+            Только требующие проверки (@reviews)
+        </label>
+        <p class="muted">Автоматического повтора не будет. Перед новым запуском проверьте версии описания карточки или имя проекта.</p>
+    }
+    else if (jobs.Count > 20)
+    {
+        <p class="muted">Показаны 20 последних задач.</p>
+    }
+    <div class="background-jobs">
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th>Задача</th>
+                    <th>Статус</th>
+                    <th title="Число успешных генераций. Применение результата проверяется отдельно.">Шаги</th>
+                    <th>Попытки</th>
+                    <th>Подробности</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var job in visible)
+                {
+                    <tr @key="job.Id">
+                        <td>
+                            @(Project.BackgroundTypes.Find(job.Type)?.DisplayName ?? job.Type)
+                            <br /><code class="muted">@job.Id</code>
+                        </td>
+                        <td><BackgroundJobBadge Job="job" /></td>
+                        <td>
+                            @if (job.CompletedSteps is int count && job.Steps.Count > 0)
+                            {
+                                <span>@count из @job.Steps.Count</span>
+                                <progress value="@count" max="@job.Steps.Count" aria-label="Готово шагов для @job.Id"></progress>
+                            }
+                            else
+                            {
+                                <span class="muted" title="Нет данных о шагах">—</span>
+                            }
+                        </td>
+                        <td>@job.Attempts</td>
+                        <td class="muted">@(job.LastError ?? "—")</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+@code {
+    [Parameter, EditorRequired] public ProjectContainer Project { get; set; } = default!;
+    private bool _onlyReviews;
+
+    protected override void OnInitialized() => Project.Background.Changed += OnChanged;
+    private void OnChanged() => InvokeAsync(StateHasChanged);
+    public void Dispose() => Project.Background.Changed -= OnChanged;
+}

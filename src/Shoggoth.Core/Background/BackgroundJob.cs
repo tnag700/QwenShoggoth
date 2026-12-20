@@ -2,8 +2,7 @@ namespace Shoggoth.Core.Background;
 
 /// <summary>
 /// Статус фоновой джобы (docs/internal/plans/BACKGROUND_JOBS.md).
-/// Queued → Running → Done | Failed; при отказе Running → Queued (ре-энqueue
-/// с кулдауном) до капа попыток, затем Failed.
+/// Unknown требует ручной проверки. Возврат в Queued допустим только до первой успешной генерации.
 /// </summary>
 public enum BackgroundJobStatus
 {
@@ -36,8 +35,7 @@ public sealed class BackgroundJob
     /// <summary>Id типа джобы (реестр <see cref="IBackgroundJobType"/>), напр. «kanban-beautify».</summary>
     public required string Type { get; init; }
 
-    // Только для текущей попытки beautify. После рестарта первый шаг заново
-    // читает исходный текст и фиксирует ревизию, внутренние поля не сериализуются.
+    // Исходная ревизия нужна только для применения в этом процессе. Ответы модели не сохраняем.
     internal long? DescriptionRevision { get; set; }
     internal string? DescriptionSourceId { get; set; }
 
@@ -49,7 +47,10 @@ public sealed class BackgroundJob
 
     public BackgroundJobStatus Status { get; set; } = BackgroundJobStatus.Queued;
 
-    /// <summary>Индекс адресной генерации, отправка которой началась без известного результата.</summary>
+    /// <summary>Число успешных генераций. Null у старых записей без учёта шагов.</summary>
+    public int? CompletedSteps { get; set; }
+
+    /// <summary>Индекс начатой генерации без подтверждённого результата.</summary>
     public int? DispatchingStep { get; set; }
 
     /// <summary>Число попыток исполнения (кап — <see cref="BackgroundJobOptions.MaxAttempts"/>).</summary>

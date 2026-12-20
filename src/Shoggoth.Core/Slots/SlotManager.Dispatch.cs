@@ -350,7 +350,7 @@ public sealed partial class SlotManager
                             }
                             if (!moved)
                             {
-                                assignment.Complete();
+                                assignment.Complete(keepMarker: request.KeepDispatchUntilStepSaved);
                                 _manager.ReportLatency(grant.Key, Stopwatch.GetElapsedTime(grantedAt).TotalMilliseconds);
                                 _manager.ReportSuccess(_serverId);
                                 yield break;

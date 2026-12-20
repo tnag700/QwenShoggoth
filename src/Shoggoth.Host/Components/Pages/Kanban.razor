@@ -241,11 +241,13 @@ else
                                     </button>
                                     @if (job is not null)
                                     {
-                                        <span class="badge @JobBadgeClass(job)" title="@(job.LastError ?? "")">
-                                            джоба: @JobLabel(job)
-                                        </span>
+                                        <BackgroundJobBadge Job="job" />
                                     }
                                 </div>
+                                @if (job?.Status == BackgroundJobStatus.Unknown)
+                                {
+                                    <span class="muted">Проверьте версии описания перед повторным запуском. Автоматического повтора не будет.</span>
+                                }
                                 @if (st.BeautifyMessage is not null)
                                 {
                                     <span class="muted">@st.BeautifyMessage</span>
@@ -645,9 +647,7 @@ else
             KanbanBeautifyJobType.TypeId,
             payload,
             [new BackgroundJobStep { Instruction = st.BeautifyInstruction }]);
-        st.BeautifyMessage = reroll
-            ? "Реролл в очереди — выполнится на свободном слоте."
-            : "Бьютифай в очереди — выполнится на свободном слоте.";
+        st.BeautifyMessage = null;
     }
 
     // ── Статус джобы бьютифая на карточке (BACKGROUND_JOBS волна 3) ───────
@@ -690,24 +690,6 @@ else
     {
         public string TaskId { get; set; } = "";
     }
-
-    private static string JobLabel(BackgroundJob job) => job.Status switch
-    {
-        BackgroundJobStatus.Queued => "в очереди",
-        BackgroundJobStatus.Running => "выполняется",
-        BackgroundJobStatus.Done => "готово",
-        BackgroundJobStatus.Failed => "ошибка",
-        BackgroundJobStatus.Unknown => "исход неизвестен",
-        _ => job.Status.ToString(),
-    };
-
-    private static string JobBadgeClass(BackgroundJob job) => job.Status switch
-    {
-        BackgroundJobStatus.Failed or BackgroundJobStatus.Unknown => "badge-down",
-        BackgroundJobStatus.Done => "badge-ok",
-        BackgroundJobStatus.Running => "badge-run",
-        _ => "",
-    };
 
     private static string SourceLabel(DescriptionVersionSource? source) => source switch
     {
