@@ -49,8 +49,12 @@ public sealed partial class SlotManager
         device = BoundDevice(wait, grant);
         if (device is null)
             return new("Во время загрузки изменился исполнитель или параметры модели.");
-        return device.Models[wait.Endpoint.Model].LoadState switch
+        var state = device.Models[wait.Endpoint.Model].LoadState;
+        if (state is ModelLoadState.Loading or ModelLoadState.Ready)
+            grant.ObservedLoad = true;
+        return state switch
         {
+            ModelLoadState.Loadable when grant.ObservedLoad => new("Загрузка модели прервана. Исполнитель снова ожидает запуска."),
             ModelLoadState.Paused => new("Владелец приостановил загрузку модели."),
             ModelLoadState.Failed => new("Исполнитель сообщил об ошибке загрузки модели."),
             ModelLoadState.Legacy => new("Шлюз перестал подтверждать состояние загрузки модели."),

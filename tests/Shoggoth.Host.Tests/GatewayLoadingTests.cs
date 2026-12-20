@@ -61,6 +61,7 @@ public sealed class GatewayLoadingTests : IDisposable
         var first = Run("first", _turn.Token);
         await _gateway.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
         var second = Run("second", _turn.Token);
+        await Refresh("loadable"); // Снимок ещё не отразил первый POST.
         await Refresh("loading");
         await Refresh("loading");
         Assert.Single(_gateway.Posts);
@@ -93,6 +94,7 @@ public sealed class GatewayLoadingTests : IDisposable
     [Theory]
     [InlineData("paused")]
     [InlineData("failed")]
+    [InlineData("loadable")]
     [InlineData("owner")]
     [InlineData("generation")]
     [InlineData("context")]
@@ -107,7 +109,7 @@ public sealed class GatewayLoadingTests : IDisposable
         var second = Run("second", _turn.Token);
         await Refresh("loading");
         _gateway.Change = change;
-        await Refresh(change is "paused" or "failed" ? change : "ready");
+        await Refresh(change is "paused" or "failed" or "loadable" ? change : "ready");
         var failure = await Assert.ThrowsAsync<UnknownGenerationException>(() => first);
         Assert.Contains("загруз", failure.Message, StringComparison.OrdinalIgnoreCase);
         await Assert.ThrowsAnyAsync<InvalidOperationException>(() => second);
@@ -174,6 +176,23 @@ public sealed class GatewayLoadingTests : IDisposable
         await Assert.ThrowsAnyAsync<InvalidOperationException>(() => wait);
         Assert.Empty(_gateway.Posts);
         Assert.Equal(0, _slots.GetGate(selected.Id)!.Active);
+    }
+
+    [Fact]
+    public async Task InterruptedExternalLoadCannotResumeOnAnUnrelatedRestart()
+    {
+        await Refresh("loading");
+        var wait = Run("first", _turn.Token);
+        Assert.NotNull(_slots.QueueFor("first"));
+
+        await Refresh("loadable");
+        await Refresh("ready");
+        _gateway.Release.TrySetResult();
+
+        await Assert.ThrowsAnyAsync<InvalidOperationException>(() => wait);
+        Assert.Empty(_gateway.Posts);
+        Assert.Null(_slots.QueueFor("first"));
+        Assert.Equal(0, _slots.GetGate(Selected.Id)!.Active);
     }
 
     [Fact]

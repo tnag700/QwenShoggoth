@@ -16,6 +16,8 @@ public sealed partial class SlotManager
         public DeviceKey Key { get; } = key;
         public GatewayDevice Device { get; } = device;
         public bool Cold { get; } = cold;
+        // К уже идущей загрузке присоединяемся со снимком loading, к собственной — с loadable.
+        public bool ObservedLoad { get; set; } = !cold;
         public ModelLoad? Load { get; set; }
     }
     private sealed record Waiter(ServerEndpoint Endpoint, TurnRequirements Needs, bool Substitute,
