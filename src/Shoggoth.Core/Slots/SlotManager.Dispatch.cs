@@ -11,12 +11,19 @@ public sealed partial class SlotManager
     // Все коллекции защищены _gate. Намерение до первой генерации влияет на выбор
     // модели, но не мешает PriorityGate и диспетчеру отдать место более срочной работе.
     private readonly record struct DeviceKey(string Source, string Id);
-    private sealed record Grant(DeviceKey Key, GatewayDevice Device);
+    private sealed class Grant(DeviceKey key, GatewayDevice device, bool cold = false)
+    {
+        public DeviceKey Key { get; } = key;
+        public GatewayDevice Device { get; } = device;
+        public bool Cold { get; } = cold;
+        public ModelLoad? Load { get; set; }
+    }
     private sealed record Waiter(ServerEndpoint Endpoint, TurnRequirements Needs, bool Substitute,
         int Priority, string? Agent, CancellationToken Token, PriorityGate? Admission)
     {
         public TaskCompletionSource<Grant> Ready { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Grant? Bound { get; set; }
     }
 
     private readonly Dictionary<SlotLeaseLlmClient, DeviceKey?> _starting = [];
@@ -39,13 +46,17 @@ public sealed partial class SlotManager
     {
         if (!Ready) return null;
         var source = _capacity!.Source;
-        return _capacity.Devices
-            .Where(d => d.Available && d.Owner == endpoint.GatewayOwner
-                && needs.Fits(d, endpoint, substitute))
-            .Select(d => new Grant(new DeviceKey(source, d.Id), d))
+        var canLoad = !_loads.ContainsKey(endpoint.Id) && !DevicesOf(endpoint).Any(d =>
+            d.Models.GetValueOrDefault(endpoint.Model)?.LoadState == ModelLoadState.Loading);
+        return DevicesOf(endpoint)
+            .Where(d => needs.Fits(d, endpoint, substitute))
+            .Where(d => d.Available && d.Models[endpoint.Model].Ready ||
+                canLoad && d.Models[endpoint.Model].LoadState == ModelLoadState.Loadable)
+            .Select(d => new Grant(new DeviceKey(source, d.Id), d, !d.Models[endpoint.Model].Ready))
             .Where(g => !_running.Contains(g.Key) && (!preview ||
                 !_starting.Any(pair => pair.Key != current && pair.Value == g.Key)))
-            .OrderBy(g => _latency.GetValueOrDefault(g.Key, double.PositiveInfinity))
+            .OrderBy(g => g.Cold)
+            .ThenBy(g => _latency.GetValueOrDefault(g.Key, double.PositiveInfinity))
             .ThenBy(g => g.Device.Models.Count)
             .ThenBy(g => _lastUse.GetValueOrDefault(g.Key))
             .ThenBy(g => g.Key.Id, StringComparer.Ordinal)
@@ -99,9 +110,10 @@ public sealed partial class SlotManager
             bool substitute = route != baseline;
             var preview = FindDevice(route, candidate, substitute, preview: true);
             if (preview is null) continue;
+            var status = preview.Cold ? "загрузка по запросу" : "свободный исполнитель";
             _lastDecision = substitute
-                ? $"AUTO · {baseline.Model} → {route.Model} · группа {ModelProfiles.Find(baseline)?.SubstitutionGroup} · свободный исполнитель"
-                : $"{(pin is null ? "AUTO" : "Закреплено")} · {route.Model} · свободный исполнитель";
+                ? $"AUTO · {baseline.Model} → {route.Model} · группа {ModelProfiles.Find(baseline)?.SubstitutionGroup} · {status}"
+                : $"{(pin is null ? "AUTO" : "Закреплено")} · {route.Model} · {status}";
             return (route, preview, substitute);
         }
         _lastDecision = $"{baseline.Model} · ожидание совместимого исполнителя в Shoggoth";
@@ -118,6 +130,7 @@ public sealed partial class SlotManager
 
     private void Dispatch()
     {
+        ObserveLoads();
         foreach (var wait in PriorityGate.ByPriority(_pending, w => w.Priority).ToArray())
         {
             if (wait.Token.IsCancellationRequested)
@@ -132,6 +145,7 @@ public sealed partial class SlotManager
 
     private bool TryCompleteWaiter(Waiter wait)
     {
+        if (wait.Bound is { } bound) return TryGrantBoundDevice(wait, bound);
         // Пока запрос ждал, могли измениться профиль или окно модели в снимке шлюза.
         var needs = WithActiveWindow(wait);
         var devices = DevicesOf(wait.Endpoint);
@@ -146,10 +160,24 @@ public sealed partial class SlotManager
             return true;
         }
         var grant = FindDevice(wait.Endpoint, needs, wait.Substitute, preview: false);
-        if (grant is null || wait.Admission?.TryAcquire() == false) return false;
-        _running.Add(grant.Key);
-        wait.Ready.SetResult(grant);
-        return true;
+        if (grant is not null) return Admit(wait, grant);
+        if (_loads.TryGetValue(wait.Endpoint.Id, out var load))
+        {
+            wait.Bound = load.Grant;
+            return TryGrantBoundDevice(wait, load.Grant);
+        }
+        var compatible = devices.Where(d => needs.Fits(d, wait.Endpoint, wait.Substitute)).ToArray();
+        var loading = compatible.FirstOrDefault(d =>
+            d.Models[wait.Endpoint.Model].LoadState == ModelLoadState.Loading);
+        if (loading is not null)
+            wait.Bound = new Grant(new DeviceKey(_capacity!.Source, loading.Id), loading);
+        else if (compatible.All(d => d.Models[wait.Endpoint.Model].LoadState
+            is ModelLoadState.Failed or ModelLoadState.Paused))
+        {
+            wait.Ready.TrySetException(new ModelLoadException("Загрузка модели приостановлена или завершилась ошибкой."));
+            return true;
+        }
+        return false;
     }
 
     private async Task<Grant> WaitForDevice(Waiter wait, SlotLeaseLlmClient client)
@@ -166,15 +194,20 @@ public sealed partial class SlotManager
         try { return await wait.Ready.Task.WaitAsync(wait.Token); }
         catch (OperationCanceledException)
         {
+            ModelLoad? abandonedLoad = null;
             lock (_gate)
             {
                 if (!_pending.Remove(wait) && wait.Ready.Task.IsCompletedSuccessfully)
                 {
-                    _running.Remove(wait.Ready.Task.Result.Key);
+                    var abandoned = wait.Ready.Task.Result;
+                    _running.Remove(abandoned.Key);
+                    EndLoad(abandoned);
+                    abandonedLoad = abandoned.Load;
                     if (wait.Admission is not null) wait.Admission.Release();
                     else Dispatch();
                 }
             }
+            if (abandonedLoad is not null) await abandonedLoad.DisposeAsync();
             throw;
         }
         finally { NotifyQueueChanged(); }
@@ -191,13 +224,12 @@ public sealed partial class SlotManager
         lock (_gate)
         {
             wait.Token.ThrowIfCancellationRequested();
-            var actual = WithActiveWindow(wait);
             // Владелец устройства должен совпадать с владельцем endpoint'а: если слот
             // переназначили другому владельцу, отправлять на него нельзя (изоляция пула).
-            if (!Current(wait.Endpoint) || !Ready || _capacity!.Source != grant.Key.Source
-                || !_capacity.Devices.Any(d => d.Id == grant.Key.Id && d.Owner == grant.Device.Owner
-                    && d.Available && d.Generation == grant.Device.Generation
-                    && actual.Fits(d, wait.Endpoint, wait.Substitute)))
+            if (!Ready || BoundDevice(wait, grant) is not { } device
+                || (grant.Cold
+                    ? device.Models[wait.Endpoint.Model].LoadState != ModelLoadState.Loadable
+                    : !device.Available || !device.Models[wait.Endpoint.Model].Ready))
                 throw new InvalidOperationException("Снимок слотов изменился до отправки.");
         }
     }
@@ -207,11 +239,13 @@ public sealed partial class SlotManager
         lock (_gate)
         {
             if (conflict) _requirePollAfter = DateTimeOffset.UtcNow;
+            EndLoad(grant);
             _running.Remove(grant.Key);
             _lastUse[grant.Key] = DateTimeOffset.UtcNow;
             Dispatch();
         }
         SafeEvents.Invoke(RefreshRequested);
+        if (grant.Cold) NotifyQueueChanged();
     }
 
     internal sealed partial class SlotLeaseLlmClient
@@ -262,19 +296,33 @@ public sealed partial class SlotManager
                         var assignment = new ExactSlot(grant.Device.Id, grant.Device.Generation,
                             () => _manager.ValidateGrant(wait, grant), request.MarkDispatch,
                             request.ReportDispatch is { } report
-                                ? () => report(_serverId, Endpoint.Model, waited, retryDelay) : null);
+                                ? () => report(_serverId, Endpoint.Model, waited, retryDelay) : null)
+                        { LoadModel = grant.Cold };
                         var addressed = request with { Assignment = assignment, Model = Endpoint.Model,
                             AllowImages = wait.Needs.Images, ReportGatewayPosition = null };
-                        await using var stream = _inner.StreamAsync(addressed, token).GetAsyncEnumerator(token);
+                        using var loading = grant.Load is { } load
+                            ? CancellationTokenSource.CreateLinkedTokenSource(token, load.Stop.Token) : null;
+                        var streamToken = loading?.Token ?? token;
+                        await using var stream = _inner.StreamAsync(addressed, streamToken).GetAsyncEnumerator(streamToken);
                         var received = false;
                         while (true)
                         {
                             bool moved;
-                            try { moved = await stream.MoveNextAsync(); }
+                            try
+                            {
+                                moved = await stream.MoveNextAsync();
+                                if (grant.Load is { } pending)
+                                {
+                                    streamToken.ThrowIfCancellationRequested();
+                                    if (!received) await _manager.ConfirmLoadAsync(pending, streamToken);
+                                }
+                            }
                             catch (SlotRejectedException ex) when (!received)
                             {
                                 assignment.Complete();
                                 rejection = ex;
+                                // Запрос на загрузку нельзя переназначить другому устройству.
+                                if (grant.Cold) throw;
                                 break;
                             }
                             catch (OperationCanceledException) when (!assignment.Started && !token.IsCancellationRequested
@@ -284,6 +332,8 @@ public sealed partial class SlotManager
                             }
                             catch (Exception ex) when (assignment.Started)
                             {
+                                if (grant.Load?.Failure is { } failure && !token.IsCancellationRequested)
+                                    throw new UnknownGenerationException(failure);
                                 if (!token.IsCancellationRequested && ex is HttpRequestException or IOException
                                     or LlmStreamTimeoutException or LlmStreamTruncatedException
                                     or OperationCanceledException or LlmHttpStatusException { StatusCode: >= 500 or 408 })
@@ -301,7 +351,11 @@ public sealed partial class SlotManager
                             yield return stream.Current;
                         }
                     }
-                    finally { _manager.ReturnDevice(grant, rejection is not null); }
+                    finally
+                    {
+                        _manager.ReturnDevice(grant, rejection is not null);
+                        if (grant.Load is { } finished) await finished.DisposeAsync();
+                    }
                     ReleasePerStream();
                     token.ThrowIfCancellationRequested();
                     lastRejection = rejection;

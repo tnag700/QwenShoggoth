@@ -467,9 +467,10 @@ public sealed partial class SlotManager
         {
             // Свой допуск остаётся за ходом, физическое устройство между стримами освобождается.
             if (HasAdmission(endpoint, current)
-                && FindDevice(endpoint, adjusted, substitute: false, preview: true, current) is not null)
+                && FindDevice(endpoint, adjusted, substitute: false, preview: true, current) is { } grant)
             {
-                reason = "есть свободное совместимое устройство и локальный допуск";
+                reason = grant.Cold ? "разрешена загрузка модели по запросу"
+                    : "есть свободное совместимое устройство и локальный допуск";
                 return CandidateVerdict.Ready;
             }
             reason = "контекст влезает, но совместимое устройство занято";

@@ -14,9 +14,11 @@ public sealed record GatewayProvider(string? Owner, string Summary, string? Acco
     public string Caption => string.Join(" · ", new[] { Owner, Summary }.Where(s => !string.IsNullOrEmpty(s)));
 }
 
+public sealed record GatewayLoadStatus(string DeviceId, DeviceModel Model);
+
 public sealed record GatewayModel(string Id, string Model, int Context, int Physical, int Free,
     int QueueLimit, int QueueFree, int Queued, GatewayProvider[]? Providers = null,
-    string? OwnerAccount = null)
+    string? OwnerAccount = null, GatewayLoadStatus[]? LoadStatuses = null)
 {
     public string[]? Servers => Providers?.Select(p => p.Summary).Where(s => s.Length > 0).Distinct().ToArray();
     public string Owners => string.Join(", ", (Providers ?? []).Select(p => p.Owner).OfType<string>().Distinct());
@@ -340,7 +342,9 @@ public sealed class GatewayDiscovery : BackgroundService
                 result.Add(new GatewayModel(id, m.Model,
                     group.Max(d => d.Models[m.Model].Context), group.Count(),
                     group.Count(d => d.Available), m.QueueLimit, m.QueueFree, m.Queued,
-                    m.Providers?.Where(p => p.Account == group.Key).ToArray(), group.Key));
+                    m.Providers?.Where(p => p.Account == group.Key).ToArray(), group.Key,
+                    group.Where(d => !d.Models[m.Model].Ready)
+                        .Select(d => new GatewayLoadStatus(d.Id, d.Models[m.Model])).ToArray()));
             }
         }
         return result;

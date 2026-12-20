@@ -141,6 +141,7 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
         if (assignment is not null)
         {
             httpRequest.Headers.Add("X-Shoggoth-Slot-Generation", assignment.Generation);
+            if (assignment.LoadModel) httpRequest.Headers.Add("X-Shoggoth-Load-Model", "1");
             assignment.Begin(cancellationToken);
         }
         using var response = assignment is null

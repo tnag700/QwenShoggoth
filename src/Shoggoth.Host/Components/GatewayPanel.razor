@@ -68,7 +68,7 @@
         <div class="gateway-head">
             <div>
                 <h2>Модели шлюза</h2>
-                <p class="muted">Снимок шлюза, обновляется каждые 5 с. Клик по строке — настройки профиля модели.</p>
+                <p class="muted">Выберите модель, чтобы настроить её профиль. Данные обновляются каждые 5 секунд.</p>
             </div>
             <span class="muted">@Gateway.Status.Models.Count шт.</span>
         </div>
@@ -79,8 +79,9 @@
         }
         else if (Gateway.Status.Models.Count > 0)
         {
+            <div class="gateway-models">
             <table class="data-table gateway-table">
-                <thead><tr><th>Модель и ID для пина</th><th>Свободно слотов</th><th>Очередь</th><th>Контекст</th></tr></thead>
+                <thead><tr><th>Модель и сервер</th><th>Свободно слотов</th><th>Очередь</th><th>Контекст</th></tr></thead>
                 <tbody>
                 @foreach (var m in Gateway.Status.Models)
                 {
@@ -114,36 +115,50 @@
                             {
                                 <span class="gateway-edit-hint">⚙ настроить</span>
                             }
-                            <br /><code>@m.Id</code>
                             @foreach (var server in m.Providers ?? [])
                             {
                                 <div class="muted">@server.Caption</div>
                             }
+                            <code class="gateway-model-id" title="Идентификатор сервера для закрепления">@m.Id</code>
                         </td>
                         <td>
+                            @foreach (var status in m.LoadStatuses ?? [])
+                            {
+                                var (style, hint) = LoadHint(status.Model.LoadState);
+                                <div class="gateway-load" title="@hint">
+                                    <span class="badge @style">@status.Model.LoadLabel</span>
+                                    <small class="muted">@status.DeviceId</small>
+                                </div>
+                            }
                             @m.Free / @m.Physical
                             <div class="slot-bar" aria-hidden="true">
                                 <span style="width:@(m.Physical > 0 ? m.Free * 100 / m.Physical : 0)%"></span>
                             </div>
                         </td>
-                        <td>@m.Queued / @m.QueueLimit <span class="muted">· свободно @m.QueueFree</span></td>
+                        <td>
+                            @if (m.QueueLimit > 0 || m.Queued > 0)
+                            {
+                                <span title="Свободно мест в очереди — @m.QueueFree">@m.Queued / @m.QueueLimit</span>
+                            }
+                            else
+                            {
+                                <span class="muted" title="Шлюз не сообщает о местах в очереди">—</span>
+                            }
+                        </td>
                         <td>@m.Context.ToString("N0")</td>
                     </tr>
                 }
                 </tbody>
             </table>
-            <p class="muted">
-                Слоты, очередь и контекст — снимок шлюза, обновляются сами. Клик по строке
-                открывает профиль модели: отображаемое имя, описание и лимиты.
-                @if (Routing.Compatibility)
-                {
-                    <text>Режим совместимости: шлюз отдаёт общую очередь — модели одного сервера делят слоты и очередь.</text>
-                }
-                else
-                {
-                    <text>Адресная отправка: у каждой строки свои слоты и очередь.</text>
-                }
-            </p>
+            </div>
+            @if (Gateway.Status.Models.Any(m => m.LoadStatuses?.Any(s => s.Model.LoadState == ModelLoadState.Loadable) == true))
+            {
+                <p class="muted">Модель с пометкой «Загрузка по запросу» можно выбрать даже при нуле свободных слотов. Первый запрос дождётся загрузки.</p>
+            }
+            @if (Routing.Compatibility)
+            {
+                <p class="muted">В режиме совместимости модели одного сервера делят слоты и очередь.</p>
+            }
             @if (editingGateway is not null
                   && Slots.Endpoints.FirstOrDefault(e => e.Id == editingGateway) is { } gwEndpoint)
             {
@@ -192,6 +207,15 @@
 }
 
 @code {
+    private static (string Style, string Hint) LoadHint(ModelLoadState state) => state switch
+    {
+        ModelLoadState.Loadable => ("badge-agent", "Модель выгружена. Первый запрос запустит загрузку."),
+        ModelLoadState.Loading => ("badge-run", "Модель загружается. Повторно отправлять запрос не нужно."),
+        ModelLoadState.Paused => ("", "Владелец приостановил приём запросов на этом устройстве."),
+        ModelLoadState.Failed => ("badge-down", "Устройство сообщило об ошибке загрузки модели."),
+        _ => ("", "")
+    };
+
     private string url = "";
     private string key = "";
     private string error = "";
