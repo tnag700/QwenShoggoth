@@ -312,13 +312,38 @@ public class RetryPolicyTests : IDisposable
 
     private sealed class LostConnection : HttpMessageHandler
     {
+        public Action? OnPost { get; set; }
         public int Posts { get; private set; }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             Posts++;
+            OnPost?.Invoke();
             throw new HttpRequestException("Соединение потеряно");
         }
+    }
+
+    [Fact]
+    public async Task DirectRouteDisabledAfterPost_BlocksRetryEvenIfServerRemainsListed()
+    {
+        using var handler = new LostConnection();
+        using var client = new Shoggoth.Infrastructure.Llm.OpenAiLlmClient("https://direct.invalid/v1", handler);
+        var endpoint = new ServerEndpoint { Id = "a", BaseUrl = "https://direct.invalid/v1" };
+        var slots = new SlotManager([endpoint], _ => new RetryingLlmClient(client, baseDelay: TimeSpan.Zero));
+        handler.OnPost = () => slots.SetRouting(direct: false, gateway: true);
+        var options = new ServerPreferenceOptions { AllowedEndpoints = ["a"] };
+        var lease = slots.AcquireTurnLeaseFromPreference(options.AllowedEndpoints, 0);
+        var turn = new MigratingTurnClient(slots, lease, () => options.Resolve(), 0, "agent");
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            {
+                await foreach (var _ in turn.StreamAsync(new LlmRequest { Messages = [] })) { }
+            });
+        }
+        finally { turn.CurrentLease.Release(); }
+        Assert.Equal(1, handler.Posts);
+        Assert.Equal(0, slots.GetGate("a")!.Active);
     }
 
     [Fact]
