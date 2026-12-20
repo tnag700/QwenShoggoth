@@ -17,6 +17,7 @@ public sealed class ExactSlot
 
     public string Id { get; }
     public string Generation { get; }
+    public bool LoadModel { get; internal init; }
     public bool Started { get; private set; }
 
     public void Begin(CancellationToken token)
@@ -66,6 +67,9 @@ public sealed class UnknownGenerationException(Exception cause, CancellationToke
         OperationCanceledException { InnerException: TimeoutException } => "Истёк срок ожидания заголовков шлюза. ",
         LlmStreamTimeoutException => "Превышен лимит простоя потока после получения заголовков. ",
         LlmHttpStatusException { StatusCode: 504 } => "Шлюз вернул HTTP 504. ",
+        ModelLoadException load => load.Message + " ",
         _ => "",
     };
 }
+
+internal sealed class ModelLoadException(string message) : InvalidOperationException(message);

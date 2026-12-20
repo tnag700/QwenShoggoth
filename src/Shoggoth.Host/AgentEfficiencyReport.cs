@@ -31,6 +31,7 @@ public sealed record AgentEfficiencyReport(string Sample, bool Measured, IReadOn
 
     public static string? Wait(SlotWait? queue, bool retry, bool active = true, bool otherActive = false)
     {
+        if (active && !otherActive && queue?.Loading is { } loading) return loading;
         var slot = active && !otherActive && queue is { Position: > 0 }
             ? $"{queue.Label}. Проверьте доступность совместимого слота." : null;
         const string pause = "Пауза перед повтором. Дождитесь следующей попытки.";

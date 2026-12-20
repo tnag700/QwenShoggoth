@@ -119,6 +119,10 @@
                             {
                                 <div class="muted">@server.Caption</div>
                             }
+                            @foreach (var status in m.LoadStatuses ?? [])
+                            {
+                                <div>@status</div>
+                            }
                         </td>
                         <td>
                             @m.Free / @m.Physical

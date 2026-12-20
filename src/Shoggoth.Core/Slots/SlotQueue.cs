@@ -5,8 +5,10 @@ namespace Shoggoth.Core.Slots;
 /// <summary>Позиция среди ожидающих. Уже занятые слоты в неё не входят.</summary>
 public sealed record SlotWait(string ServerId, bool Gateway, int Position)
 {
-    public int Ahead => Position - 1;
-    public string Label => $"{(Gateway ? "На шлюзе" : "В Shoggoth")} · место {Position} · впереди {Ahead}";
+    // Загрузка уже назначена, места в очереди у неё нет.
+    public string? Loading { get; init; }
+    public int Ahead => Math.Max(0, Position - 1);
+    public string Label => Loading ?? $"{(Gateway ? "На шлюзе" : "В Shoggoth")} · место {Position} · впереди {Ahead}";
 }
 
 public sealed partial class SlotManager
@@ -28,12 +30,16 @@ public sealed partial class SlotManager
     {
         lock (_gate)
         {
+            foreach (var load in _loads.Values)
+                if (load.First.Agent == agentId && LoadingStatus(load.First, load.Grant) is { } status)
+                    return status;
             foreach (var (stream, wait) in _gatewayWaits)
                 if (stream.AgentId == agentId) return wait;
             var ordered = PriorityGate.ByPriority(_pending, w => w.Priority);
             if (ordered.FirstOrDefault(w => w.Agent == agentId) is { } own)
             {
                 if (!Ready) return null;
+                if (own.Bound is { } bound && LoadingStatus(own, bound) is { } loading) return loading;
                 var ownNeeds = WithActiveWindow(own);
                 // Соперники — устройства и ожидающие своего владельца: endpoint'ы
                 // других владельцев не делят с ним пул (адресный режим).
@@ -54,6 +60,19 @@ public sealed partial class SlotManager
                 if (gate.PositionOf(agentId) is int position) return new(serverId, false, position);
             return null;
         }
+    }
+
+    private SlotWait? LoadingStatus(Waiter wait, Grant grant)
+    {
+        if (!Ready || BoundDevice(wait, grant) is not { } device) return null;
+        var model = device.Models[wait.Endpoint.Model];
+        if (model.LoadState is not (ModelLoadState.Loadable or ModelLoadState.Loading)) return null;
+        var owner = device.Owner is null ? "Без привязки" : "@" + device.Owner;
+        var phase = model.LoadState == ModelLoadState.Loadable ? "Ожидание загрузки" : model.LoadLabel;
+        return new SlotWait(wait.Endpoint.Id, true, 0)
+        {
+            Loading = $"{owner} · {device.Id} · {wait.Endpoint.Model} · {phase}"
+        };
     }
 
     private void NotifyQueueChanged() => SafeEvents.Invoke(QueueChanged);
