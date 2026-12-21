@@ -148,7 +148,7 @@ else
                     }
                     @if (AgentEfficiencyReport.QueueFor(Projects, Slots, session) is { } wait)
                     {
-                        <span class="badge state-Waiting" role="status" title="Сервер @wait.ServerId · занятые слоты в число ожидающих не входят">@wait.Label</span>
+                        <SlotWaitBadge Wait="wait" />
                     }
                     else if (SlotChip(session) is { } slotChip)
                     {

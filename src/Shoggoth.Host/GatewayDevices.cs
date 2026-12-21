@@ -41,6 +41,11 @@ internal static class GatewayDevices
                 if (!capabilities.TryGetProperty(name, out var properties)
                     || properties.ValueKind != JsonValueKind.Object) throw Invalid();
                 support[name] = Capabilities(properties, context);
+                // Холодный слот не должен выглядеть свободным для старых клиентов.
+                if (!support[name].Ready && free) throw Invalid();
+                if (support[name].LoadState != ModelLoadState.Legacy && owner is null
+                    && (!slot.TryGetProperty("owner", out var account) || account.ValueKind != JsonValueKind.Null))
+                    throw Invalid();
             }
             devices.Add(new GatewayDevice(id, generation, free, images, support, owner));
         }
@@ -115,8 +120,29 @@ internal static class GatewayDevices
                 choices.EnumerateArray().Any(v => v.ValueKind != JsonValueKind.String)) throw Invalid();
             efforts = choices.EnumerateArray().Select(v => v.GetString()!).ToArray();
         }
+        var state = ModelLoadState.Legacy;
+        if (node.TryGetProperty("loadState", out var load))
+        {
+            if (load.ValueKind != JsonValueKind.String) throw Invalid();
+            state = load.GetString() switch
+            {
+                "ready" => ModelLoadState.Ready,
+                "loadable" => ModelLoadState.Loadable,
+                "loading" => ModelLoadState.Loading,
+                "paused" => ModelLoadState.Paused,
+                "failed" => ModelLoadState.Failed,
+                _ => throw Invalid(),
+            };
+        }
+        int? progress = null;
+        if (node.TryGetProperty("loadProgress", out var percent))
+        {
+            if (state != ModelLoadState.Loading || percent.ValueKind != JsonValueKind.Number
+                || !percent.TryGetInt32(out var value) || value is < 0 or > 100) throw Invalid();
+            progress = value;
+        }
         return new DeviceModel(context, Capability("tools"), Capability("vision"),
-            max, Capability("reasoning"), efforts);
+            max, Capability("reasoning"), efforts, state, progress);
     }
 
     private static bool? Boolean(JsonElement node, string key)

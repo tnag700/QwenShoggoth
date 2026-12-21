@@ -17,6 +17,7 @@ public sealed class ExactSlot
 
     public string Id { get; }
     public string Generation { get; }
+    public bool LoadModel { get; internal init; }
     public bool Started { get; private set; }
 
     public void Begin(CancellationToken token)
@@ -42,9 +43,9 @@ public sealed class ExactSlot
         Started = true;
     }
 
-    internal void Complete()
+    internal void Complete(bool keepMarker = false)
     {
-        if (Started) _mark?.Invoke(false);
+        if (Started && !keepMarker) _mark?.Invoke(false);
         Started = false;
     }
 }
@@ -66,6 +67,9 @@ public sealed class UnknownGenerationException(Exception cause, CancellationToke
         OperationCanceledException { InnerException: TimeoutException } => "Истёк срок ожидания заголовков шлюза. ",
         LlmStreamTimeoutException => "Превышен лимит простоя потока после получения заголовков. ",
         LlmHttpStatusException http => $"Шлюз вернул HTTP {http.StatusCode}. ",
+        ModelLoadException load => load.Message + " ",
         _ => "",
     };
 }
+
+internal sealed class ModelLoadException(string message) : InvalidOperationException(message);

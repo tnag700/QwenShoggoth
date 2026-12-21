@@ -1,0 +1,12 @@
+@if (Wait.LoadingPhase is { } phase)
+{
+    <span class="badge badge-run" role="status" title="@Wait.Label · Повторно отправлять запрос не нужно">@phase</span>
+}
+else
+{
+    <span class="badge state-Waiting" role="status" title="Сервер @Wait.ServerId · занятые слоты в число ожидающих не входят">@Wait.Label</span>
+}
+
+@code {
+    [Parameter, EditorRequired] public SlotWait Wait { get; set; } = default!;
+}

@@ -212,7 +212,7 @@
                         @if (wait is not null)
                         {
                             <div class="ws-node-meta">
-                                <span class="badge state-Waiting" role="status" title="Сервер @wait.ServerId · занятые слоты в число ожидающих не входят">@wait.Label</span>
+                                <SlotWaitBadge Wait="wait" />
                             </div>
                         }
                         @if (Node.Session is { } session)

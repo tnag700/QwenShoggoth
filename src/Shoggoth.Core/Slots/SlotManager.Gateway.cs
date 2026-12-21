@@ -141,6 +141,7 @@ public sealed partial class SlotManager
                 throw new ArgumentException("Некорректный снимок шлюза", nameof(snapshot));
         }
 
+        bool notifyLoading;
         lock (_gate)
         {
             started = capacity?.Started ?? started;
@@ -199,8 +200,10 @@ public sealed partial class SlotManager
                 _gates[old.Id].RejectWaiters();
                 _gates[old.Id].UpdateRemoteCapacity(0, 0);
             }
+            notifyLoading = _loads.Count != 0 || _pending.Any(w => w.Bound is not null);
             Dispatch();
-            return true;
         }
+        if (notifyLoading) NotifyQueueChanged();
+        return true;
     }
 }

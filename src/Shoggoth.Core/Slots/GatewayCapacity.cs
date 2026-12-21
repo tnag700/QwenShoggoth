@@ -18,8 +18,23 @@ public sealed record GatewayCapacity(string Source, DateTimeOffset Started, Date
 public sealed record GatewayDevice(string Id, string Generation, bool Available,
     bool ImageTransport, IReadOnlyDictionary<string, DeviceModel> Models, string? Owner = null);
 
+// Legacy использует только available. Запуск разрешает исключительно Loadable.
+public enum ModelLoadState { Legacy, Ready, Loadable, Loading, Paused, Failed }
+
 public sealed record DeviceModel(int Context, bool? Tools = null, bool? Vision = null,
-    int? MaxOutput = null, bool? Reasoning = null, IReadOnlyList<string>? Efforts = null);
+    int? MaxOutput = null, bool? Reasoning = null, IReadOnlyList<string>? Efforts = null,
+    ModelLoadState LoadState = ModelLoadState.Legacy, int? LoadProgress = null)
+{
+    public bool Ready => LoadState is ModelLoadState.Legacy or ModelLoadState.Ready;
+    public string? LoadLabel => LoadState switch
+    {
+        ModelLoadState.Loadable => "Загрузка по запросу",
+        ModelLoadState.Loading => LoadProgress is { } p ? $"Загрузка модели · {p}%" : "Загрузка модели",
+        ModelLoadState.Paused => "Приостановлено владельцем",
+        ModelLoadState.Failed => "Ошибка загрузки",
+        _ => null
+    };
+}
 
 internal sealed class GatewayContextException(string model) : InvalidOperationException(
     $"История, ответ и резерв не помещаются в окно модели {model}.");

@@ -284,6 +284,10 @@ summary:focus-visible,
 .gateway-connect .gw-key { flex: 1 1 180px; }
 .gateway-connect input { width: 100%; }
 /* Строка модели = кнопка настройки профиля (без отдельной кнопки «профиль»). */
+.gateway-models { overflow-x: auto; margin-top: 12px; }
+.gateway-table td:nth-child(2) { overflow-wrap: anywhere; }
+.gateway-model-id { font-size: 12px; color: var(--muted); }
+.gateway-load { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 5px; }
 .gateway-row { cursor: pointer; }
 /* Строка без endpoint'а (шлюз не отдал устройство для модели): не кликабельна —
    открывать нечего, поэтому без курсора-руки и без hover-подсветки. */
