@@ -2,9 +2,7 @@
    .ws-world, позицию (мировые координаты) держит
    workspace.js:syncPrioritiesPanels; здесь — только начальный left/top из
    AutoX/AutoY. Открывается/закрывается виджетом в шапке ноды (крестика
-   нет). ServerPicker тот же, что в «Серверы → Прочее» (Ordered, все три
-   состояния: авто / мягкий порядок / жёсткий белый список). Пояснение
-   механики — опционально: [?] переключает блок «Сейчас: …» + цепочка. *@
+   нет). Список наследуется по тем же правилам, что и в настройках ноды. *@
 @inject SlotManager Slots
 @inject ServerReferenceService ServerRefs
 
@@ -23,7 +21,7 @@
                @onchange="OnSlotPriorityChanged" />
     </label>
     @* Чекбокса «оверрайдить» нет: список ноды сам решает —
-       непустой побеждает, пустой («авто» на уровне ноды)
+       непустой побеждает, пустой
        наследует профиль, затем глобал. *@
     <ServerPicker Mode="ServerPickerMode.Ordered"
                   Endpoints="Slots.RoutedEndpoints"
@@ -34,43 +32,13 @@
                   OnSoftModeChanged="OnSoftModeChanged"
                   AllowDisabled="false"
                   OnForget="ForgetServer" />
+    <ServerSelectionSummary Selection="Supervisor.SelectionFor(Session)" />
     @if (UiState.PrioritiesExtraOpen)
     {
-        @if (Session.Agent.ServerPreference is not { Count: > 0 }
-             && Session.Profile.ServerPreference is { Count: > 0 })
-        {
-            <small class="muted">
-                Сейчас: «авто» на уровне ноды — наследует приоритеты профиля «@Session.Profile.Name».
-            </small>
-        }
-        else if (Session.Agent.ServerPreference is not { Count: > 0 })
-        {
-            <small class="muted">
-                Сейчас: «авто» — действуют глобальные приоритеты.
-            </small>
-        }
-        else if (Session.Agent.SoftServerPreference)
-        {
-            <small class="muted">
-                Сейчас: мягкий список ноды (@Session.Agent.ServerPreference.Count) —
-                перечисленные первыми, остальные после, по свободным слотам.
-            </small>
-        }
-        else
-        {
-            <small class="muted">
-                Сейчас: жёсткий список ноды (@Session.Agent.ServerPreference.Count) —
-                если ни один сервер списка не доступен, нода ждёт, на авто не падает.
-            </small>
-        }
         <small class="muted ws-priorities-chain">
-            Цепочка: нода → профиль → глобал → авто.
-            Профиль: @(Session.Profile.ServerPreference is { Count: > 0 } pp
-                ? string.Join(" → ", pp) + (Session.Profile.SoftServerPreference ? " (мягкий)" : "")
-                : "авто") ·
-            Глобал: @(Supervisor.ServerPreference.AllowedEndpoints is { Count: > 0 } gg
-                ? string.Join(" → ", gg) + (Supervisor.ServerPreference.SoftGlobal ? " (мягкий)" : "")
-                : "авто")
+            Используется первый непустой список. Сначала проверяется нода, затем профиль
+            «@Supervisor.ProfileForSelection(Session).Name», затем общие настройки.
+            Приоритет в очереди применяется после выбора сервера.
         </small>
     }
 </div>
@@ -87,7 +55,7 @@
 
     // Каждое изменение применяется сразу через AgentSupervisor (персист +
     // SessionsChanged), панель остаётся открытой. Непустой список ноды
-    // побеждает, пустой («авто» на уровне ноды) наследует профиль, затем глобал.
+    // побеждает, пустой наследует профиль, затем глобал.
 
     /// <summary>Число приоритета — только @onchange (Enter/blur), не на каждую цифру.</summary>
     private void OnSlotPriorityChanged(ChangeEventArgs e)

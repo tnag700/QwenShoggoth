@@ -1,22 +1,4 @@
-@*
-    Стандартизированный селектор серверов (волна «стандартизируем селектор» +
-    SERVER_PREFERENCE: упорядоченный белый список).
-
-    Три режима (Mode):
-      • Single  — пин сервера (клик выбирает один, опционально кнопка питания);
-      • Multi   — мультивыбор (галочки, несколько серверов);
-      • Ordered — упорядоченный белый список: приоритет = порядок строк,
-                  drag-and-drop за шторку (wwwroot/server-picker-sort.js),
-                  «сироты» с крестиком «забыть», а когда серверов нет вовсе —
-                  состояние «список серверов пуст» (к пустоте политика не
-                  применима, поэтому «авто» не показываем). С AllowSoft — третье
-                  состояние «авто, порядок из списка»: список сохраняется как
-                  мягкий порядок, а не ограничение (приоритет внутри автослота).
-
-    Опция «авто» (AllowAuto): когда ничего не выбрано, она активна и гасит
-    остальной список (dimmed), но тот остаётся кликабельным — клик выходит из
-    авто-режима. Имена — через ServerDisplay (единый источник отображения).
-*@
+@* Очистка списка и разрешение автовыбора независимы. За наследование отвечает ServerPreferenceOptions. *@
 @inject SlotManager Slots
 @inject IJSRuntime JS
 @implements IAsyncDisposable
@@ -24,37 +6,20 @@
 @if (Mode == ServerPickerMode.Ordered)
 {
     <div class="server-picker" data-picker-id="@_pickerId">
-        @if ((AllowAuto || AllowSoft) && HasServers)
+        @if (Selected.Count > 0)
         {
             <div class="server-picker-auto-row">
-                @if (AllowAuto)
-                {
-                    <button type="button" class="server-picker-item server-picker-auto @(IsAutoActive ? "sel" : "")"
-                            title="Сбросить список: выбор только по свободным слотам, порядок из списка не сохраняется"
-                            @onclick="SelectAutoAsync">
-                        <span class="server-picker-name">— (авто)</span>
-                        @if (IsAutoActive)
-                        {
-                            <span class="server-picker-mark">✓</span>
-                        }
-                    </button>
-                }
+                <button type="button" class="server-picker-item server-picker-auto"
+                        @onclick="ClearAsync">
+                    Очистить список
+                </button>
                 @if (AllowSoft)
                 {
-                    @* Мягкий режим: список сохраняется как
-                       порядок проб, но не ограничивает выбор. *@
-                    <button type="button" class="server-picker-item server-picker-auto @(SoftActive ? "sel" : "")"
-                            disabled="@(Selected.Count == 0)"
-                            title="@(Selected.Count == 0
-                                ? "Сначала добавьте серверы в список — порядок сохранять нечего"
-                                : "Список сохраняется как мягкий порядок: перечисленные пробуются первыми, остальные — после, по свободным слотам. Список не ограничивает выбор")"
-                            @onclick="SelectSoftAsync">
-                        <span class="server-picker-name">— (авто, порядок из списка)</span>
-                        @if (SoftActive)
-                        {
-                            <span class="server-picker-mark">✓</span>
-                        }
-                    </button>
+                    <label class="server-picker-item" title="При разрешённом автовыборе после списка можно использовать остальные серверы">
+                        <input type="checkbox" checked="@SoftMode"
+                               @onchange="e => OnSoftModeChanged.InvokeAsync(e.Value is true)" />
+                        Мягкий список
+                    </label>
                 }
             </div>
         }
@@ -72,7 +37,7 @@
                     var endpoint = Endpoints.First(e => e.Id == id);
                     @* Выключенный, но существующий сервер остаётся в списке с рангом:
                        ✕ «забыть» — только сиротам ниже; убрать из этого списка = клик по строке. *@
-                    <div class="server-picker-row" data-server-id="@id" @key="@id"
+                    <button type="button" class="server-picker-row" data-server-id="@id" @key="@id"
                          @onclick="() => RemoveAsync(id)"
                          title="@(endpoint.Enabled
                              ? "Убрать из списка"
@@ -84,7 +49,8 @@
                             <span class="ws-slot-dot @(DotClass(endpoint.Id, endpoint.Enabled))"></span>
                         }
                         <span class="server-picker-name">@ServerDisplay.Label(endpoint, Slots.ModelProfiles.Find(endpoint))</span>
-                    </div>
+                        <span class="picker-action">Убрать</span>
+                    </button>
                 }
             </div>
             @foreach (var orphan in Orphans)
@@ -104,14 +70,15 @@
             <div class="server-picker-available">
                 @foreach (var endpoint in Endpoints.Where(e => !Selected.Contains(e.Id)))
                 {
-                    <div class="server-picker-row server-picker-available-row"
+                    <button type="button" class="server-picker-row server-picker-available-row"
                          @onclick="() => AddAsync(endpoint.Id)" title="Добавить в список">
                         @if (ShowStatus)
                         {
                             <span class="ws-slot-dot @(DotClass(endpoint.Id, endpoint.Enabled))"></span>
                         }
                         <span class="server-picker-name">@ServerDisplay.Label(endpoint, Slots.ModelProfiles.Find(endpoint))</span>
-                    </div>
+                        <span class="picker-action">+ Добавить</span>
+                    </button>
                 }
             </div>
         }
@@ -124,18 +91,15 @@ else
         {
             <small class="muted" style="margin: 2px 12px">Выбор сервера заменит список приоритетов ноды.</small>
         }
-        @if (AllowAuto)
-        {
-            <button type="button" class="server-picker-item server-picker-auto @(IsAutoActive ? "sel" : "")"
-                    @onclick="SelectAutoAsync">
-                <span class="server-picker-name">— (авто)</span>
-                @if (IsAutoActive)
-                {
-                    <span class="server-picker-mark">✓</span>
-                }
-            </button>
-        }
-        <div class="server-picker-list @(IsAutoActive && AllowAuto ? "dimmed" : "")">
+        <button type="button" class="server-picker-item server-picker-auto @(Selected.Count == 0 ? "sel" : "")"
+                @onclick="ClearAsync">
+            <span class="server-picker-name">Наследовать настройки</span>
+            @if (Selected.Count == 0)
+            {
+                <span class="server-picker-mark">✓</span>
+            }
+        </button>
+        <div class="server-picker-list">
             @foreach (var endpoint in Endpoints)
             {
                 var isSelected = IsSelected(endpoint.Id);
@@ -221,21 +185,13 @@ else
     /// <summary>Режим селектора (см. <see cref="ServerPickerMode"/>).</summary>
     [Parameter] public ServerPickerMode Mode { get; set; } = ServerPickerMode.Multi;
 
-    /// <summary>Показывать опцию «авто» (ничего не выбрано).</summary>
-    [Parameter] public bool AllowAuto { get; set; } = true;
-
-    /// <summary>
-    /// Показывать опцию «авто, порядок из списка» (только <see cref="ServerPickerMode.Ordered"/>):
-    /// список сохраняется как мягкий порядок, а не ограничение. Флаг мягкости
-    /// хранится на уровне списка (нода/профиль — <c>SoftServerPreference</c>,
-    /// глобал — <c>SoftGlobal</c>); фоновые джобы — белый список, мягкость не нужна.
-    /// </summary>
+    /// <summary>Мягкий список доступен у ноды, профиля и глобальных настроек.</summary>
     [Parameter] public bool AllowSoft { get; set; }
 
-    /// <summary>Активен ли мягкий режим (список сохранён, но не ограничивает выбор).</summary>
+    /// <summary>Сохранённая мягкость списка, независимо от разрешения на авто.</summary>
     [Parameter] public bool SoftMode { get; set; }
 
-    /// <summary>Мягкий режим включён/выключен (кнопки «авто» / «авто, порядок из списка»).</summary>
+    /// <summary>Изменить мягкость без сброса порядка.</summary>
     [Parameter] public EventCallback<bool> OnSoftModeChanged { get; set; }
 
     /// <summary>Показывать статус-индикатор (Up/Down/выключен).</summary>
@@ -269,9 +225,6 @@ else
     /// <summary>Выбранные существующие серверы (в порядке Selected) — их реорядят.</summary>
     private IEnumerable<string> SelectedNonOrphans =>
         Selected.Where(id => Endpoints.Any(e => e.Id == id));
-
-    /// <summary>«Авто» активна, когда ничего не выбрано.</summary>
-    private bool IsAutoActive => Selected.Count == 0;
 
     /// <summary>
     /// Id, которых нет среди серверов вообще (были выбраны, сервер исчез) — «сироты».
@@ -320,11 +273,7 @@ else
     private string DotClass(string id, bool enabled) =>
         !enabled ? "off" : Slots.GetState(id) == EndpointState.Up ? "ok" : "err";
 
-    /// <summary>Мягкий режим активен: список непуст и сохранён как порядок, а не ограничение.</summary>
-    private bool SoftActive => AllowSoft && SoftMode && Selected.Count > 0;
-
-    /// <summary>«Авто»: сбросить выбор (Single — снять пин, Multi/Ordered — очистить список).</summary>
-    private async Task SelectAutoAsync()
+    private async Task ClearAsync()
     {
         await OnSelectionChanged.InvokeAsync(Array.Empty<string>());
         // Мягкий режим существует только в Ordered с AllowSoft (нода/профиль/глобал).
@@ -334,18 +283,10 @@ else
         }
     }
 
-    /// <summary>
-    /// «Авто, порядок из списка»: список не трогаем, только включаем мягкий режим.
-    /// Правки списка (добавить/убрать/перетащить) режим не сбрасывают — сброс
-    /// только при очистке списка или явном выборе чистого «авто».
-    /// </summary>
-    private Task SelectSoftAsync() =>
-        Selected.Count > 0 ? OnSoftModeChanged.InvokeAsync(true) : Task.CompletedTask;
-
     private bool IsSelected(string id) =>
         (Mode != ServerPickerMode.Single || Selected.Count == 1) && Selected.Contains(id);
 
-    /// <summary>Single: выбрать сервер (повторный клик не снимает пин — для этого есть «авто»).</summary>
+    /// <summary>Single: выбрать сервер (повторный клик не снимает пин — для этого есть наследование).</summary>
     private Task SelectSingleAsync(string id) =>
         IsSelected(id) ? Task.CompletedTask : OnSelectionChanged.InvokeAsync(new[] { id });
 

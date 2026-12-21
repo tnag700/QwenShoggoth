@@ -185,6 +185,9 @@ public sealed class AgentSession
     /// </summary>
     public string? LastServerId { get; set; }
 
+    /// <summary>Последняя попытка отправки этого агента. Снимок выбора не гарантирует приём на шлюзе.</summary>
+    public string? LastServerRoute { get; internal set; }
+
     /// <summary>
     /// Аренда слота, удерживаемая МЕЖДУ ходами (SLOT_LIFETIME). ставится ходом,
     /// завершившимся ответом ЧЕЛОВЕКУ (воркер/менеджер с живым спавнером): человек
@@ -384,7 +387,9 @@ public sealed class AgentSupervisor
     /// (config/server-preference.json); мутабельно — правка из UI действует
     /// немедленно (резолв читает на каждом ходе).
     /// </summary>
-    public ServerPreferenceOptions ServerPreference { get; set; } = new();
+    // Встраиваемый API без конфигурации сохраняет прежний выбор из переданного пула.
+    // Host всегда передаёт настройки из ServerPreferenceStore, включая первый запуск.
+    public ServerPreferenceOptions ServerPreference { get; set; } = new() { AllowAutoSelection = true };
 
     // Сессии и профили читаются из UI-потоков, wake-задач и тулз одновременно —
     // только конкурентные коллекции (иначе гонки и «collection was modified»).
@@ -445,7 +450,7 @@ public sealed class AgentSupervisor
         // Аренда слота хода: предпочтения резолвит супервайзер (резолвер),
         // SessionsChanged — безопасным raise'ом (D-8).
         _leases = new TurnLeaseAcquirer(
-            slots, EffectiveServerPreference, IsSoftPreference, store, events, _shelves,
+            slots, SelectionFor, store, events, _shelves,
             () => SafeEvents.Invoke(SessionsChanged, OnEventError));
 
         // Компакция: тот же резолв LLM, что и у хода (слот/фолбэк/подпись),
@@ -1607,6 +1612,13 @@ public sealed class AgentSupervisor
                 session.Profile = currentProfile;
             }
 
+            // Не изымаем входящие сообщения и не запускаем побочные действия без разрешённого маршрута.
+            if (SelectionFor(session).Blocked)
+            {
+                session.TakeHeldSlot()?.Release();
+                throw new InvalidOperationException(ServerSelection.Hint);
+            }
+
             if (session.Agent.CurrentTaskId is { } assigned && _gitWorkspace is not null)
             {
                 var task = _kanban.Find(assigned);
@@ -1673,13 +1685,13 @@ public sealed class AgentSupervisor
             migrator = new MigratingTurnClient(
                 _slots,
                 turnLease,
-                () => EffectiveServerPreference(session),
+                () => SelectionFor(session),
                 session.Agent.SlotPriority,
-                session.Agent.Id.Value,
-                () => IsSoftPreference(session))
+                session.Agent.Id.Value)
             {
                 SessionReasoningEffort = session.ReasoningEffortOverride,
-                BeginGeneration = trace.BeginGeneration
+                BeginGeneration = trace.BeginGeneration,
+                ReportRoute = route => session.LastServerRoute = route
             };
 
             var request = BuildLoopRequest(
@@ -2007,6 +2019,7 @@ public sealed class AgentSupervisor
     /// </summary>
     private static bool IsRetryableTurnError(Exception ex, ServerEndpoint endpoint)
     {
+        if (ex is ServerListUnavailableException) return true; // смена списка до отправки
         if (endpoint.ExactRouting) return false;
         if (ex is SlotWaitTimeoutException) return true;
         if (ex is not LlmHttpStatusException status) return false;
@@ -2626,33 +2639,28 @@ public sealed class AgentSupervisor
         return restored;
     }
 
-    /// <summary>
-    /// Эффективный список приоритетов серверов (SERVER_PREFERENCE): нода →
-    /// профиль → глобал. Null — авто по свободным слотам. Пустой список на
-    /// уровне — «авто на этом уровне», идём дальше по цепочке. Публичный —
-    /// UI-бейджи (голова списка оффлайн) читают то же разрешение. Снимок
-    /// ([..]): списки мутабельны (ForgetServerPin правит на месте), а ход
-    /// читает их с фонового потока — отдаём копию, чтобы итерация не ловила
-    /// «collection was modified».
-    /// </summary>
-    public IReadOnlyList<string>? EffectiveServerPreference(AgentSession session)
-        => ServerPreferenceResolver.Effective(session.Agent, session.Profile, ServerPreference);
+    /// <summary>Активный ход сохраняет свой профиль. В простое UI должен видеть профиль следующего хода.</summary>
+    public AgentProfile ProfileForSelection(AgentSession session) =>
+        !session.Running && _profiles.TryGetValue(session.Agent.ProfileId, out var updated) ? updated : session.Profile;
 
-    /// <summary>
-    /// Мягкий ли эффективный список: мягкость берётся у того же уровня,
-    /// чей список выбран (<see cref="EffectiveServerPreference"/>): нода →
-    /// профиль → глобал. Пустой список уровня пропускает его (и его
-    /// мягкость) и идёт дальше.
-    /// </summary>
-    public bool IsSoftPreference(AgentSession session)
-        => ServerPreferenceResolver.IsSoft(session.Agent, session.Profile, ServerPreference);
+    public ServerSelection SelectionFor(AgentSession session)
+    {
+        var profile = ProfileForSelection(session);
+        return ServerPreferenceResolver.Resolve(session.Agent, profile, ServerPreference);
+    }
+
+    public IReadOnlyList<string>? EffectiveServerPreference(AgentSession session) => SelectionFor(session).Listed;
+
+    public bool IsSoftPreference(AgentSession session) => SelectionFor(session).ExpandList;
 
     private (ServerEndpoint Endpoint, ILlmClient Client) ResolveLlm(AgentSession session)
     {
-        var preference = EffectiveServerPreference(session);
+        var selection = SelectionFor(session);
+        selection.EnsureAllowed();
+        var preference = selection.Listed;
         var (endpoint, client) =
             _slots.ResolveWithEndpointFromPreference(preference, session.Agent.SlotPriority, session.Agent.Id.Value,
-                soft: IsSoftPreference(session));
+                soft: selection.ExpandList, selectionProvider: () => SelectionFor(session));
 
         _leases.RecordServerFallback(session, preference, endpoint.Id);
 
@@ -2722,11 +2730,9 @@ public sealed class AgentSupervisor
     }
 
     /// <summary>
-    /// Приоритеты серверов ноды (горячо, SERVER_PREFERENCE): null — наследовать
-    /// профиль; список — оверрайд (порядок = приоритет; пусто — «авто» на уровне
-    /// ноды). <paramref name="soft"/> — «авто, порядок из списка»: список
-    /// ранжирует, а не ограничивает. Валидация: каждый Id должен быть в
-    /// конфигурации и включён. Write-through в state.json + домен-событие.
+    /// Непустой список ноды заменяет профиль, пустой наследует его.
+    /// <paramref name="soft"/> допускает другие серверы только с глобальным разрешением на авто.
+    /// Каждый Id должен быть в конфигурации и включён. Write-through в state.json + домен-событие.
     /// Возвращает false, если агент не найден.
     /// </summary>
     public bool SetServerPreference(AgentId id, IReadOnlyList<string>? preference, bool soft = false)
@@ -2852,6 +2858,7 @@ public sealed class AgentSupervisor
             if (lastUsed)
             {
                 session.LastServerId = null;
+                session.LastServerRoute = null;
             }
 
             // state.json хранит только список; LastServerId — runtime-only.

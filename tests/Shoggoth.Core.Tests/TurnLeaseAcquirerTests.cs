@@ -35,7 +35,7 @@ public class TurnLeaseAcquirerTests : IDisposable
             [new ServerEndpoint { Id = "a", BaseUrl = "http://a/v1" }],
             _ => new ScriptedLlmClient());
         _acquirer = new TurnLeaseAcquirer(
-            slots, _ => null, _ => false, _agentStore, _events, _shelves, () => { });
+            slots, _ => new ServerSelection(ServerListSource.None, null, false, true), _agentStore, _events, _shelves, () => { });
     }
 
     public void Dispose()

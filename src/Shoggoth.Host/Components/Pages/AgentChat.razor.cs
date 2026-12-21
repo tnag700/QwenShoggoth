@@ -257,9 +257,11 @@ public partial class AgentChat
     // Waiting отправку разрешает (ход ещё не идёт). Выход из поглощения —
     // отмена хода (CancelTurn). Бэкенд-очередь (волна 1) для агент-агент
     // сообщений не трогается.
-    private bool SendDisabled => uploads > 0 || session is { Running: true };
+    private bool SendDisabled => uploads > 0 || session is null || session.Running || Supervisor.SelectionFor(session).Blocked;
 
-    private string SendTitle => uploads > 0
+    private string SendTitle => session is not null && Supervisor.SelectionFor(session).Blocked
+        ? ServerSelection.Hint
+        : uploads > 0
         ? "Загружаются вложения… — дождитесь окончания загрузки."
         : SendDisabled
             ? "Агент генерирует — отправка заблокирована на время хода. Черновик сохранится; дождитесь конца хода или отмените его."

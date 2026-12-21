@@ -42,7 +42,7 @@ public partial class Agents
         {
             return;
         }
-        if (Supervisor.FindSession(session.Agent.Id) is null)
+        if (Supervisor.FindSession(session.Agent.Id) is not { } target || Supervisor.SelectionFor(target).Blocked)
         {
             return;
         }

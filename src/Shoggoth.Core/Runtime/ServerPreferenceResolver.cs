@@ -67,37 +67,14 @@ public static class ServerPreferenceResolver
         }
     }
 
-    /// <summary>
-    /// Цепочка нода → профиль → глобал → авто: первый НЕПУСТОЙ список
-    /// побеждает. Пустой список (или null) на уровне — «авто на этом
-    /// уровне»: идём дальше по цепочке, а не пропускаем уровни.
-    /// </summary>
-    public static IReadOnlyList<string>? Effective(
-        Agent agent,
-        AgentProfile profile,
-        ServerPreferenceOptions global)
-    {
-        if (agent.ServerPreference is { Count: > 0 }) return [.. agent.ServerPreference];
-        if (profile.ServerPreference is { Count: > 0 }) return [.. profile.ServerPreference];
-        // { Count: > 0 } — null-безопасно: AllowedEndpoints может быть null
-        // («allowedEndpoints»: null в ручном JSON) — тогда авто, без NRE.
-        return global.AllowedEndpoints is { Count: > 0 } ? [.. global.AllowedEndpoints] : null;
-    }
+    /// <summary>Порядок и разрешение на выход за пределы списка берём из одного снимка.</summary>
+    public static ServerSelection Resolve(Agent agent, AgentProfile profile, ServerPreferenceOptions global)
+        => global.Resolve(agent.ServerPreference, agent.SoftServerPreference,
+            profile.ServerPreference, profile.SoftServerPreference);
 
-    /// <summary>
-    /// Мягкий ли эффективный список: мягкость берётся у того же уровня,
-    /// чей список выбран (<see cref="Effective"/>): нода → профиль → глобал.
-    /// Пустой список уровня пропускает его (и его мягкость) и идёт дальше.
-    /// </summary>
-    public static bool IsSoft(
-        Agent agent,
-        AgentProfile profile,
-        ServerPreferenceOptions global)
-    {
-        if (agent.ServerPreference is { Count: > 0 })
-            return agent.SoftServerPreference;
-        if (profile.ServerPreference is { Count: > 0 })
-            return profile.SoftServerPreference;
-        return global.SoftGlobal && global.AllowedEndpoints is { Count: > 0 };
-    }
+    public static IReadOnlyList<string>? Effective(Agent agent, AgentProfile profile, ServerPreferenceOptions global)
+        => Resolve(agent, profile, global).Listed;
+
+    public static bool IsSoft(Agent agent, AgentProfile profile, ServerPreferenceOptions global)
+        => Resolve(agent, profile, global).ExpandList;
 }

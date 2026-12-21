@@ -563,6 +563,18 @@ h3 { font-size: 14px; margin: 16px 0 8px; color: var(--muted); }
 
 /* Выпадашка приоритетов серверов (ServerPicker) в чате и на карточке /agents. */
 .server-menu { min-width: 280px; }
+.server-selection {
+    font-size: 12px;
+    padding: 3px 8px;
+    overflow-wrap: anywhere;
+    max-height: 8em;
+    overflow-y: auto;
+    flex-shrink: 0;
+}
+.server-selection summary { cursor: pointer; color: var(--muted); }
+.server-selection[open] summary { color: var(--text); margin-bottom: 4px; }
+.panel .server-selection { margin: 8px 0; padding: 8px 10px; background: var(--panel-2); border-radius: 6px; font-size: 13px; }
+.server-selection[role="status"] { color: var(--warn, #d99a43); }
 
 /* Иконка питания (вкл/выкл сервера) — inline SVG из спрапта, красится
    currentColor'ом кнопки (muted → text при hover). */
@@ -619,7 +631,9 @@ h3 { font-size: 14px; margin: 16px 0 8px; color: var(--muted); }
 .server-picker-item.orphan:hover { background: transparent; }
 
 /* Опция «авто»: активна, когда ничего не выбрано. */
-.server-picker-auto-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.server-picker-auto-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.server-picker-auto-row .server-picker-item { width: auto; }
+.server-picker-auto-row .server-picker-auto { order: 1; margin-left: auto; color: var(--muted); font-style: normal; }
 .server-picker-auto { font-style: italic; }
 .server-picker-auto .server-picker-name { flex: none; }
 
@@ -699,7 +713,23 @@ h3 { font-size: 14px; margin: 16px 0 8px; color: var(--muted); }
 
 /* Кликабельные строки — курсор-палец. Сирота целиком не кликабельна
    (только её кнопка ✕), поэтому исключаем её. */
-.server-picker-row:not(.server-picker-orphan-row) { cursor: pointer; }
+button.server-picker-row {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.server-picker-list { counter-reset: server-rank; }
+.server-picker-list .server-picker-row::before {
+    counter-increment: server-rank;
+    content: counter(server-rank);
+    color: var(--accent);
+    font-weight: 600;
+}
+.picker-action { font-size: 12px; color: var(--muted); }
+.server-picker-available-row .picker-action { color: var(--accent); }
 
 /* Выбранный сервер — акцентная подсветка (тот же приём, что у активного
    «авто»), чтобы выбор был очевиден сразу, а не только по шторке. Контейнер

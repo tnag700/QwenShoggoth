@@ -87,7 +87,7 @@ else
             <button type="button" class="btn btn-xs ws-server-pin-btn"
                     title="Серверы для ходов этого чата: — = сервер выбирает сам (профиль/глобал); голова списка легла — ходы уходят на следующий доступный. Переключение во время хода действует со следующего шага генерации — останавливать ход не нужно"
                     @onclick="() => serverMenuOpen = !serverMenuOpen">
-                🖥 @(session.Agent.ServerPreference is { Count: > 0 } pref ? ServerDisplay.ById(Slots, pref[0]) : "авто")
+                🖥 @(session.Agent.ServerPreference is { Count: > 0 } pref ? ServerDisplay.ById(Slots, pref[0]) : "наследовать")
                 <span class="caret">▾</span>
             </button>
             @if (serverMenuOpen)
@@ -389,6 +389,7 @@ else
             }
         </div>
     }
+    <ServerSelectionSummary Selection="Supervisor.SelectionFor(session)" LastRoute="@session.LastServerRoute" Compact="true" />
     <div class="chat-input">
         @* MULTIMODAL (волна 2 + слияние кнопок 2026-12-17): 📎 — единая кнопка
            вложений ЛЮБОГО типа (мультивыбор). Картинки-whitelist при отправке

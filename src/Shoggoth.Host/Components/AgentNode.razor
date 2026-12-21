@@ -455,6 +455,11 @@
                                 </div>
                             }
 
+                            @if (Node.Session is { } routingSession)
+                            {
+                                <ServerSelectionSummary Selection="Supervisor.SelectionFor(routingSession)"
+                                                        LastRoute="@routingSession.LastServerRoute" Compact="true" />
+                            }
                             @* Композер (Фаза 2 WORKSPACE_DECOMPOSE): чипы, textarea
                                и 📎 — ChatComposer; селекты усилия/адресата и
                                кнопки хода — слот AfterTextarea. *@
@@ -485,8 +490,8 @@
                                     }
                                     @* Управление активностью чата — в одном месте
                                        (паттерн чата агента: [Отправить][▶][⏹]). *@
-                                    <button class="btn btn-primary" title="@(UiState.Uploads > 0 ? "Загружаются вложения… — дождитесь окончания загрузки." : "Отправить сообщение агенту (Enter). Сообщение попадёт в inbox и разбудит агента — будет обработано на ближайшем ходе.")"
-                                            disabled="@(UiState.Uploads > 0)"
+                                    <button class="btn btn-primary" title="@(Node.Session is null || Supervisor.SelectionFor(Node.Session).Blocked ? ServerSelection.Hint : UiState.Uploads > 0 ? "Загружаются вложения… — дождитесь окончания загрузки." : "Отправить сообщение агенту (Enter). Сообщение попадёт в inbox и разбудит агента — будет обработано на ближайшем ходе.")"
+                                            disabled="@(UiState.Uploads > 0 || Node.Session is null || Supervisor.SelectionFor(Node.Session).Blocked)"
                                             @onclick="SendButton">@(UiState.Uploads > 0 ? "…" : "➤")</button>
                                     <button class="btn btn-continue" title="Продолжить: после сообщения ассистента — модель продолжит текст с места остановки; после вашего сообщения или результата тулза — обычный ход."
                                             disabled="@(!CanContinue())"
@@ -591,7 +596,7 @@
         }
 
         var id = new AgentId(Node.Id);
-        if (Supervisor.FindSession(id) is null)
+        if (Supervisor.FindSession(id) is not { } target || Supervisor.SelectionFor(target).Blocked)
         {
             return;
         }

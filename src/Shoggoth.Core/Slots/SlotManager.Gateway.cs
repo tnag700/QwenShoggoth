@@ -78,7 +78,7 @@ public sealed partial class SlotManager
     private bool Allows(ServerEndpoint endpoint) =>
         InSelectedMode(endpoint) && (!endpoint.ExactRouting || _capacity is { Fresh: true });
 
-    private bool IsCurrentGateway(ServerEndpoint endpoint)
+    private bool IsCurrentEndpoint(ServerEndpoint endpoint)
     {
         lock (_gate) return Current(endpoint);
     }

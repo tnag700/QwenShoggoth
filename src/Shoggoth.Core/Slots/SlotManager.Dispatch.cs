@@ -296,9 +296,16 @@ public sealed partial class SlotManager
                             if (_agentId is not null) _manager.Usage.Acquire(_agentId, _serverId, _gate.Capacity);
                         }
                         var assignment = new ExactSlot(grant.Device.Id, grant.Device.Generation,
-                            () => _manager.ValidateGrant(wait, grant), request.MarkDispatch,
-                            request.ReportDispatch is { } report
-                                ? () => report(_serverId, Endpoint.Model, waited, retryDelay) : null)
+                            () =>
+                            {
+                                CheckServerPermission();
+                                _manager.ValidateGrant(wait, grant);
+                            }, request.MarkDispatch,
+                            () =>
+                            {
+                                request.ReportDispatch?.Invoke(_serverId, Endpoint.Model, waited, retryDelay);
+                                ReportRoute?.Invoke($"{_serverId} (владелец {grant.Device.Owner}, слот {grant.Device.Id})");
+                            })
                         { LoadModel = grant.Cold };
                         var addressed = request with { Assignment = assignment, Model = Endpoint.Model,
                             AllowImages = wait.Needs.Images, ReportGatewayPosition = null };

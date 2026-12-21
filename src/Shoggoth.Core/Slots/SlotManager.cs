@@ -326,6 +326,33 @@ public sealed partial class SlotManager
         }
     }
 
+    // В режиме совместимости шлюз тоже не использует ExactRouting.
+    private IOrderedEnumerable<ServerEndpoint> AutoOrder(IEnumerable<ServerEndpoint> pool) =>
+        pool.OrderBy(e => e.GatewayManaged)
+            .ThenByDescending(HasFreeSlot)
+            .ThenBy(e => e.Id, StringComparer.Ordinal);
+
+    /// <summary>Порядок кандидатов до проверки требований хода. Не занимает слот и не расходует пробу.</summary>
+    public IReadOnlyList<string> CandidateIds(ServerSelection selection)
+    {
+        if (selection.Blocked) return [];
+        var listed = selection.Listed ?? [];
+        lock (_gate)
+        {
+            // Отключение скрывает кандидата, но сохраняет его место в настройках.
+            var available = _endpoints.Where(IsAvailable).ToArray();
+            var ids = available.Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
+            var preferred = new List<string>();
+            foreach (var id in listed)
+            {
+                if (ids.Remove(id)) preferred.Add(id);
+            }
+            if (listed.Count > 0 && !selection.ExpandList) return preferred;
+            var pool = available.Where(e => ids.Contains(e.Id));
+            return [.. preferred, .. AutoOrder(pool).Select(e => e.Id)];
+        }
+    }
+
     private ServerEndpoint Baseline(string? pin, out ServerEndpoint[] ordered, TurnRequirements? requirements = null)
     {
         // Авто-порядок пула: прямые серверы раньше гейтвея, внутри группы —
@@ -334,10 +361,7 @@ public sealed partial class SlotManager
         // при занятом устройстве), а цикл ниже запускается только когда
         // primary — прямой сервер. Это авто-путь (preference пуст): ранжирование
         // непустого мягкого списка делает SelectFromPreference, а здесь — только пул.
-        ordered = _endpoints.Where(IsAvailable)
-            .OrderBy(e => e.ExactRouting)
-            .ThenByDescending(HasFreeSlot)
-            .ThenBy(e => e.Id, StringComparer.Ordinal).ToArray();
+        ordered = AutoOrder(_endpoints.Where(IsAvailable)).ToArray();
         var primary = ordered.FirstOrDefault(e => e.Id == pin)
             ?? ordered.FirstOrDefault()
             ?? throw new InvalidOperationException("Нет доступных LLM endpoint'ов (все Down/выключены или список пуст)");
@@ -515,7 +539,8 @@ public sealed partial class SlotManager
         SelectFromPreference(preference, requirements, strategy, skipBusy, soft, current: null);
 
     private ServerEndpoint? SelectFromPreference(IReadOnlyList<string>? preference, TurnRequirements? requirements,
-        CompactionStrategy strategy, bool skipBusy, bool soft, SlotLeaseLlmClient? current)
+        CompactionStrategy strategy, bool skipBusy, bool soft, SlotLeaseLlmClient? current,
+        List<string>? reasons = null)
     {
         lock (_gate)
         {
@@ -525,11 +550,7 @@ public sealed partial class SlotManager
                 // без device-routing Baseline: прямые раньше гейтвея (его
                 // занятость живёт в удалённом пуле устройств, а не в локальном
                 // гейте — HasFreeSlot для него врёт), затем Id.
-                return _endpoints.Where(IsAvailable)
-                    .OrderBy(e => e.ExactRouting)
-                    .ThenByDescending(HasFreeSlot)
-                    .ThenBy(e => e.Id, StringComparer.Ordinal)
-                    .FirstOrDefault();
+                return AutoOrder(_endpoints.Where(IsAvailable)).FirstOrDefault();
             }
 
             // Позиции в словарь (первое вхождение побеждает) — как в
@@ -550,17 +571,18 @@ public sealed partial class SlotManager
             // пуле устройств, а не в локальном гейте — HasFreeSlot для него
             // врёт), внутри группы свободные слоты вперёд, затем Id.
             var ordered = soft
-                ? listed.Concat(_endpoints
-                    .Where(e => !position.ContainsKey(e.Id))
-                    .OrderBy(e => e.ExactRouting)
-                    .ThenByDescending(HasFreeSlot)
-                    .ThenBy(e => e.Id, StringComparer.Ordinal))
+                ? listed.Concat(AutoOrder(_endpoints.Where(e => !position.ContainsKey(e.Id))))
                 : listed;
 
             // Оцениваем кандидатов в порядке (skipBusy: Busy → Skip).
-            var evaluated = ordered
-                .Select(e => (Endpoint: e, Verdict: ApplySkipBusy(EvaluateCandidate(e, requirements, current, out _), skipBusy)))
-                .ToArray();
+            var evaluated = new List<(ServerEndpoint Endpoint, CandidateVerdict Verdict)>();
+            foreach (var endpoint in ordered)
+            {
+                var verdict = EvaluateCandidate(endpoint, requirements, current, out var reason);
+                if (skipBusy && verdict == CandidateVerdict.Busy) reason += ", пропускаем";
+                reasons?.Add($"{endpoint.Id} — {reason}");
+                evaluated.Add((endpoint, ApplySkipBusy(verdict, skipBusy)));
+            }
 
             if (strategy == CompactionStrategy.FirstWithoutCompaction)
             {
@@ -620,10 +642,11 @@ public sealed partial class SlotManager
 
     /// <summary>Endpoint + клиент для агента с приоритетами серверов.</summary>
     public (ServerEndpoint Endpoint, ILlmClient Client) ResolveWithEndpointFromPreference(
-        IReadOnlyList<string>? preference, int slotPriority, string? agentId = null, TurnRequirements? requirements = null, bool soft = false)
+        IReadOnlyList<string>? preference, int slotPriority, string? agentId = null, TurnRequirements? requirements = null,
+        bool soft = false, Func<ServerSelection>? selectionProvider = null)
     {
         var endpoint = ResolveEndpointFromPreference(preference, requirements, soft: soft);
-        return (endpoint, Wrap(endpoint, slotPriority, agentId));
+        return (endpoint, Wrap(endpoint, slotPriority, agentId, selectionProvider));
     }
 
     /// <summary>
@@ -753,8 +776,16 @@ public sealed partial class SlotManager
     /// не падает.
     /// </summary>
     public (ServerEndpoint Endpoint, ILlmClient Client)? TryResolveFromAllowed(
-        IReadOnlyList<string>? allowedIds, int slotPriority, string? actorId = null)
+        IReadOnlyList<string>? allowedIds, int slotPriority, string? actorId = null) =>
+        TryResolveBackground(() => new ServerSelection(ServerListSource.Background, allowedIds, false, true),
+            slotPriority, actorId);
+
+    internal (ServerEndpoint Endpoint, ILlmClient Client)? TryResolveBackground(
+        Func<ServerSelection> selectionProvider, int slotPriority, string? actorId)
     {
+        var selection = selectionProvider();
+        if (selection.Blocked) return null;
+        var allowedIds = selection.Listed;
         ServerEndpoint? endpoint;
         lock (_gate)
         {
@@ -764,12 +795,7 @@ public sealed partial class SlotManager
                 // прямые раньше гейтвея — его занятость живёт в удалённом пуле
                 // устройств, а не в локальном гейте; внутри группы свободные
                 // слоты вперёд, затем Id).
-                endpoint = _endpoints
-                    .Where(IsAvailable)
-                    .OrderBy(e => e.ExactRouting)
-                    .ThenByDescending(HasFreeSlot)
-                    .ThenBy(e => e.Id, StringComparer.Ordinal)
-                    .FirstOrDefault();
+                endpoint = AutoOrder(_endpoints.Where(IsAvailable)).FirstOrDefault();
             }
             else
             {
@@ -785,8 +811,9 @@ public sealed partial class SlotManager
                 endpoint = _endpoints
                     .Where(e => IsAvailable(e) && position.ContainsKey(e.Id))
                     .OrderBy(e => position[e.Id])
-                    .ThenBy(e => e.Id, StringComparer.Ordinal)
                     .FirstOrDefault();
+                if (endpoint is null && selection.ExpandList)
+                    endpoint = AutoOrder(_endpoints.Where(IsAvailable)).FirstOrDefault();
             }
             if (endpoint is not null) ClaimProbe(endpoint);
         }
@@ -798,7 +825,7 @@ public sealed partial class SlotManager
 
         try
         {
-            return (endpoint, Wrap(endpoint, slotPriority, actorId));
+            return (endpoint, Wrap(endpoint, slotPriority, actorId, selectionProvider));
         }
         catch (InvalidOperationException)
         {
@@ -893,7 +920,8 @@ public sealed partial class SlotManager
         return true;
     }
 
-    private ILlmClient Wrap(ServerEndpoint endpoint, int slotPriority, string? agentId)
+    private ILlmClient Wrap(ServerEndpoint endpoint, int slotPriority, string? agentId,
+        Func<ServerSelection>? selectionProvider = null)
     {
         // Гейт читаем под тем же локом, что и мутации endpoint'ов: иначе
         // конкурентный RemoveEndpoint даст KeyNotFoundException.
@@ -911,7 +939,7 @@ public sealed partial class SlotManager
                 gate,
                 slotPriority,
                 agentId,
-                this);
+                this) { SelectionProvider = selectionProvider };
         }
     }
 
@@ -940,6 +968,8 @@ public sealed partial class SlotManager
 
         /// <summary>Клиент для хода: слот уже удерживается, повторной аренды на стрим нет.</summary>
         public ILlmClient Client => _client;
+        internal Func<ServerSelection>? SelectionProvider { set => _client.SelectionProvider = value; }
+        internal Action<string>? ReportRoute { set => _client.ReportRoute = value; }
 
         /// <summary>Id endpoint'а (для LastServerId / подписей сообщений).</summary>
         public string ServerId => _client.ServerId;
@@ -953,14 +983,19 @@ public sealed partial class SlotManager
         internal string? RequestedPin { get; init; }
         internal (CompactionStrategy Strategy, bool SkipBusy, bool Soft) Selection { get; set; }
 
-        internal TurnSlotLease ForPreference(IReadOnlyList<string> preference, int slotPriority, string? agentId, bool soft = false)
+        internal TurnSlotLease ForPreference(IReadOnlyList<string> preference, int slotPriority, string? agentId,
+            bool soft, List<string> reasons)
         {
             lock (_owner._gate)
             {
                 var selection = (Strategy: Selection.Strategy, SkipBusy: Selection.SkipBusy, Soft: soft);
                 var target = _owner.SelectFromPreference(
-                    preference, Requirements, selection.Strategy, selection.SkipBusy, selection.Soft, _client);
-                if (target is null) return this;
+                    preference, Requirements, selection.Strategy, selection.SkipBusy, selection.Soft, _client, reasons);
+                if (target is null)
+                {
+                    if (soft || preference.Contains(ServerId)) return this;
+                    throw new ServerListUnavailableException("Новый список не разрешает текущий сервер. Ожидаем доступный.");
+                }
                 if (target != Endpoint)
                     return _owner.AcquirePreferredEndpoint(target, slotPriority, agentId, Requirements, selection, _client);
 
@@ -1063,6 +1098,20 @@ public sealed partial class SlotManager
 
         /// <summary>Id endpoint'а, на который взята аренда.</summary>
         public string ServerId => _serverId;
+        internal Func<ServerSelection>? SelectionProvider { get; set; }
+        internal Action<string>? ReportRoute { get; set; }
+
+        // Список мог измениться в очереди, в том числе между двумя адресными попытками.
+        private bool CanSendToServer() => SelectionProvider?.Invoke().Permits(_serverId) ?? true;
+
+        // После сетевой паузы список может остаться прежним, а сам маршрут уже выключен.
+        private bool CanRetryOnServer() => CanSendToServer() && _manager.IsCurrentEndpoint(Endpoint);
+
+        private void CheckServerPermission()
+        {
+            if (!CanSendToServer())
+                throw new ServerListUnavailableException("Выбранный сервер больше не разрешён.");
+        }
 
         /// <summary>Слот сейчас удерживается этим клиентом (для holdSlot-режима)?</summary>
         public bool IsSlotHeld => Volatile.Read(ref _slotHeld) == 1;
@@ -1091,13 +1140,13 @@ public sealed partial class SlotManager
 
         /// <summary>Счёт токенов — прозрачно внутреннему клиенту (если умеет).</summary>
         public Task<int?> CountTokensAsync(string text, CancellationToken cancellationToken = default) =>
-            _manager.RouteAllows(_serverId) && _inner is ITokenCounter counter
+            CanSendToServer() && _manager.RouteAllows(_serverId) && _inner is ITokenCounter counter
                 ? counter.CountTokensAsync(text, cancellationToken)
                 : Task.FromResult<int?>(null);
 
         /// <summary>Реальный n_ctx — прозрачно внутреннему клиенту (если умеет).</summary>
         public Task<int?> ProbeContextTokensAsync(CancellationToken cancellationToken = default) =>
-            _manager.RouteAllows(_serverId) && _inner is IContextProber prober
+            CanSendToServer() && _manager.RouteAllows(_serverId) && _inner is IContextProber prober
                 ? prober.ProbeContextTokensAsync(cancellationToken)
                 : Task.FromResult<int?>(null);
 
@@ -1170,8 +1219,11 @@ public sealed partial class SlotManager
             {
                 // Между выбором сервера и получением слота пользователь мог
                 // переключить маршрут. Уже начатый поток не прерываем.
-                if (!_manager.RouteAllows(_serverId) || _gateway && !_manager.IsCurrentGateway(Endpoint))
+                if (!_manager.RouteAllows(_serverId) || _gateway && !_manager.IsCurrentEndpoint(Endpoint))
                     throw new InvalidOperationException("Маршрут изменён. Выберите сервер заново.");
+                CheckServerPermission();
+                request = request with { RetryAllowed = CanRetryOnServer };
+                ReportRoute?.Invoke(_gateway ? $"{_serverId} (шлюз, совместимость)" : $"{_serverId} (напрямую)");
                 request.Observation?.Dispatch(_serverId, request.Model, _gateway);
                 try
                 {

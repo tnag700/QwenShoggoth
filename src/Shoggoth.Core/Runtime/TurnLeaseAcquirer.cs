@@ -18,8 +18,7 @@ namespace Shoggoth.Core.Runtime;
 public sealed class TurnLeaseAcquirer
 {
     private readonly SlotManager _slots;
-    private readonly Func<AgentSession, IReadOnlyList<string>?> _effectivePreference;
-    private readonly Func<AgentSession, bool> _isSoft;
+    private readonly Func<AgentSession, ServerSelection> _selectionFor;
     private readonly IAgentStore? _store;
     private readonly IEventLog _events;
     private readonly ShelfManager _shelves;
@@ -27,16 +26,14 @@ public sealed class TurnLeaseAcquirer
 
     public TurnLeaseAcquirer(
         SlotManager slots,
-        Func<AgentSession, IReadOnlyList<string>?> effectivePreference,
-        Func<AgentSession, bool> isSoft,
+        Func<AgentSession, ServerSelection> selectionFor,
         IAgentStore? store,
         IEventLog events,
         ShelfManager shelves,
         Action raiseSessionsChanged)
     {
         _slots = slots;
-        _effectivePreference = effectivePreference;
-        _isSoft = isSoft;
+        _selectionFor = selectionFor;
         _store = store;
         _events = events;
         _shelves = shelves;
@@ -88,16 +85,18 @@ public sealed class TurnLeaseAcquirer
     private SlotManager.TurnSlotLease AcquireOrReuse(
         AgentSession session, TurnRequirements requirements, SlotManager.CompactionStrategy strategy, bool skipBusy)
     {
-        var preference = _effectivePreference(session);
-        var soft = _isSoft(session);
+        var selection = _selectionFor(session);
+        var preference = selection.Listed;
+        var soft = selection.ExpandList;
         // Тёплую аренду проверяем по тем же условиям нового хода, что и свежую.
         var held = session.TakeHeldSlot();
         if (held is { IsHeld: true })
         {
-            if (held.CanReuseForTurn(preference, requirements, strategy, skipBusy, soft)) return held;
+            if (!selection.Blocked && held.CanReuseForTurn(preference, requirements, strategy, skipBusy, soft)) return held;
             held.Release();
         }
 
+        selection.EnsureAllowed();
         var lease = _slots.AcquireTurnLeaseFromPreference(
             preference, session.Agent.SlotPriority, session.Agent.Id.Value, requirements, strategy, skipBusy, soft);
         try
