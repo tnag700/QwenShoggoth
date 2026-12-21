@@ -304,7 +304,8 @@ public sealed partial class SlotManager
                             () =>
                             {
                                 request.ReportDispatch?.Invoke(_serverId, Endpoint.Model, waited, retryDelay);
-                                ReportRoute?.Invoke($"{_serverId} (владелец {grant.Device.Owner}, слот {grant.Device.Id})");
+                                var load = grant.Cold ? ", загрузка по запросу" : "";
+                                ReportRoute?.Invoke($"{_serverId} (владелец {grant.Device.Owner}, слот {grant.Device.Id}{load})");
                             })
                         { LoadModel = grant.Cold };
                         var addressed = request with { Assignment = assignment, Model = Endpoint.Model,
@@ -351,7 +352,7 @@ public sealed partial class SlotManager
                             }
                             if (!moved)
                             {
-                                assignment.Complete();
+                                assignment.Complete(keepMarker: request.KeepDispatchUntilStepSaved);
                                 _manager.ReportLatency(grant.Key, Stopwatch.GetElapsedTime(grantedAt).TotalMilliseconds);
                                 _manager.ReportSuccess(_serverId);
                                 yield break;

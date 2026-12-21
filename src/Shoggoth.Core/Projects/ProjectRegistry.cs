@@ -174,9 +174,20 @@ public sealed class ProjectRegistry
                 return false;
             }
 
+            var previousName = container.Project.Name;
             container.Project.Name = name;
             container.Project.NameSource = ProjectNameSource.Auto;
-            _store.Save(container.Project);
+            try
+            {
+                _store.Save(container.Project);
+            }
+            catch
+            {
+                // Не выдаём несохранённое имя за уже применённое при повторе той же джобы.
+                container.Project.Name = previousName;
+                container.Project.NameSource = ProjectNameSource.Pending;
+                throw;
+            }
             ContainersChanged?.Invoke();
             return true;
         }

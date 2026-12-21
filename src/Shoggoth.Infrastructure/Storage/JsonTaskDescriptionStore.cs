@@ -29,17 +29,20 @@ public sealed class JsonTaskDescriptionStore : ITaskDescriptionStore
     {
         lock (_gate)
         {
-            var index = Snapshot.FindIndex(existing => existing.Id == version.Id);
+            // Повтор применения проверяет jobId в снимке. Несохранённая версия не должна считаться готовой.
+            var next = Snapshot.ToList();
+            var index = next.FindIndex(existing => existing.Id == version.Id);
             if (index >= 0)
             {
-                Snapshot[index] = version;
+                next[index] = version;
             }
             else
             {
-                Snapshot.Add(version);
+                next.Add(version);
             }
 
-            _store.Write(FileName, new VersionsFile { Versions = Snapshot });
+            _store.Write(FileName, new VersionsFile { Versions = next }, requireAtomicReplace: true);
+            _snapshot = next;
         }
     }
 

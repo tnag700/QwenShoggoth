@@ -651,8 +651,10 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
         {
             using var json = JsonDocument.Parse(body);
             return json.RootElement.ValueKind == JsonValueKind.Object
+                && json.RootElement.EnumerateObject().Count() == 1
                 && json.RootElement.TryGetProperty("error", out var error)
                 && error.ValueKind == JsonValueKind.Object
+                && error.EnumerateObject().Count() == 1
                 && error.TryGetProperty("message", out var message)
                 && message.ValueKind == JsonValueKind.String
                 && message.ValueEquals("all_slots_busy");

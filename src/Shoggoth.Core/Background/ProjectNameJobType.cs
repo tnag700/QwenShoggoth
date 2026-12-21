@@ -40,6 +40,7 @@ public sealed class ProjectNameJobType : IBackgroundJobType
     }
 
     public string Id => TypeId;
+    public bool CanReplayApply => true; // ApplyAutoName меняет только проект, всё ещё ожидающий имени.
 
     public string DisplayName => "Имя проекта";
 
@@ -83,7 +84,7 @@ public sealed class ProjectNameJobType : IBackgroundJobType
         var name = Sanitize(output);
         if (name.Length == 0)
         {
-            throw new InvalidOperationException($"Модель не вернула название: «{output.Trim()}»");
+            throw new InvalidOperationException("Модель не вернула название.");
         }
 
         var registry = _registry();

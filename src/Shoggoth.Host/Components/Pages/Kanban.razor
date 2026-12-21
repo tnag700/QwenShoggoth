@@ -35,6 +35,12 @@
         public List<TaskDescriptionVersion> Visible =>
             Versions.Where(v => !v.Hidden).ToList();
 
+        public void ShowVersion(string versionId)
+        {
+            var index = Visible.FindIndex(v => v.Id == versionId);
+            if (index >= 0) ViewIndex = index;
+        }
+
         public TaskDescriptionVersion? Viewed =>
             Visible.Count > 0 && ViewIndex >= 0 && ViewIndex < Visible.Count
                 ? Visible[ViewIndex]
@@ -233,17 +239,59 @@ else
                             }
 
                             <div class="card-beautify">
+                                @if (job?.Status == BackgroundJobStatus.Unknown)
+                                {
+                                    var result = st.Versions.FirstOrDefault(v => v.JobId == job.Id);
+                                    @if (result is null)
+                                    {
+                                        <div class="beautify-result" role="status">
+                                            <strong>Нет новой версии</strong>
+                                            Если текст выше всё ещё нужно изменить, введите инструкцию и нажмите «Бьютифай» ещё раз.
+                                        </div>
+                                    }
+                                    else if (result.Id == card.DescriptionVersionId)
+                                    {
+                                        <div class="beautify-result applied" role="status">
+                                            <strong>Описание обновлено</strong>
+                                        </div>
+                                    }
+                                    else
+                                    {
+                                        <div class="beautify-result saved" role="status">
+                                            <strong>Вариант сохранён</strong>
+                                            @if (result.Hidden)
+                                            {
+                                                <span>Этот вариант скрыт из истории.</span>
+                                            }
+                                            else if (st.Viewed?.Id == result.Id && !st.Editing)
+                                            {
+                                                <span>Вы смотрите этот вариант. Чтобы применить его, нажмите «сделать текущей».</span>
+                                            }
+                                            else
+                                            {
+                                                <span>Сейчас у карточки другое описание.</span>
+                                                @if (st.Editing)
+                                                {
+                                                    <span>Завершите правку, чтобы посмотреть вариант.</span>
+                                                }
+                                                else
+                                                {
+                                                    <button type="button" class="btn btn-xs"
+                                                            @onclick="() => st.ShowVersion(result.Id)">Показать вариант</button>
+                                                }
+                                            }
+                                        </div>
+                                    }
+                                }
                                 <textarea rows="2" @bind="st.BeautifyInstruction"
-                                          placeholder="Инструкция для бьютифая…"></textarea>
+                                          placeholder="Что изменить в описании?"></textarea>
                                 <div class="card-beautify-row">
                                     <button class="btn" @onclick="@(() => EditCard(card.Id, () => Beautify(card.Id, false)))">
                                         ✨ Бьютифай
                                     </button>
-                                    @if (job is not null)
+                                    @if (job is not null && job.Status != BackgroundJobStatus.Unknown)
                                     {
-                                        <span class="badge @JobBadgeClass(job)" title="@(job.LastError ?? "")">
-                                            джоба: @JobLabel(job)
-                                        </span>
+                                        <BackgroundJobBadge Job="job" />
                                     }
                                 </div>
                                 @if (st.BeautifyMessage is not null)
@@ -645,9 +693,7 @@ else
             KanbanBeautifyJobType.TypeId,
             payload,
             [new BackgroundJobStep { Instruction = st.BeautifyInstruction }]);
-        st.BeautifyMessage = reroll
-            ? "Реролл в очереди — выполнится на свободном слоте."
-            : "Бьютифай в очереди — выполнится на свободном слоте.";
+        st.BeautifyMessage = null;
     }
 
     // ── Статус джобы бьютифая на карточке (BACKGROUND_JOBS волна 3) ───────
@@ -657,8 +703,7 @@ else
         BackgroundJob? found = null;
         foreach (var job in Proj.Background.List())
         {
-            if (job.Type != KanbanBeautifyJobType.TypeId
-                || !PayloadMatchesTask(job.PayloadJson, taskId))
+            if (KanbanBeautifyJobType.TaskIdFor(job) != taskId)
             {
                 continue;
             }
@@ -671,43 +716,6 @@ else
 
         return found;
     }
-
-    private static bool PayloadMatchesTask(string payloadJson, string taskId)
-    {
-        try
-        {
-            return JsonSerializer
-                .Deserialize<BeautifyPayloadRef>(payloadJson, DomainJson.Options)?
-                .TaskId == taskId;
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
-
-    private sealed class BeautifyPayloadRef
-    {
-        public string TaskId { get; set; } = "";
-    }
-
-    private static string JobLabel(BackgroundJob job) => job.Status switch
-    {
-        BackgroundJobStatus.Queued => "в очереди",
-        BackgroundJobStatus.Running => "выполняется",
-        BackgroundJobStatus.Done => "готово",
-        BackgroundJobStatus.Failed => "ошибка",
-        BackgroundJobStatus.Unknown => "исход неизвестен",
-        _ => job.Status.ToString(),
-    };
-
-    private static string JobBadgeClass(BackgroundJob job) => job.Status switch
-    {
-        BackgroundJobStatus.Failed or BackgroundJobStatus.Unknown => "badge-down",
-        BackgroundJobStatus.Done => "badge-ok",
-        BackgroundJobStatus.Running => "badge-run",
-        _ => "",
-    };
 
     private static string SourceLabel(DescriptionVersionSource? source) => source switch
     {

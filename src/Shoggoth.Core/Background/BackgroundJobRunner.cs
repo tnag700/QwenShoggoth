@@ -19,9 +19,8 @@ namespace Shoggoth.Core.Background;
 /// поэтому джобы уступают агентам и подбирают только свободную ёмкость. Механика
 /// агентов не меняется (§5.2): «передача слота в бэклог» — через очередь приоритетов.
 ///
-/// Отказ: ре-энqueue с кулдауном (<see cref="BackgroundJobOptions.RetryCooldownSeconds"/>),
-/// кап попыток (<see cref="BackgroundJobOptions.MaxAttempts"/>) → Failed. «Нет доступного
-/// endpoint'а» — НЕ попытка (джоба ждёт). Отмена (shutdown) — ре-энqueue без учёта попытки.
+/// До первой успешной генерации возможен возврат в очередь. После неё ответ живёт только в
+/// памяти, поэтому повторить можно лишь безопасное применение в пределах текущей попытки.
 /// </summary>
 public sealed class BackgroundJobRunner
 {
@@ -80,56 +79,49 @@ public sealed class BackgroundJobRunner
     /// </summary>
     public async Task RunAsync(CancellationToken cancellationToken)
     {
-        // Аудит: семафор НЕ диспозим (без using). Задачи-исполнители — fire-and-
-        // forget (Task.Run с CancellationToken.None): при shutdown цикл выходит,
-        // а идущие джобы всё ещё вызывают semaphore.Release() в finally. Диспоз
-        // здесь дал бы ObjectDisposedException в этих finally (unobserved).
-        // AvailableWaitHandle не трогаем — у SemaphoreSlim нет ресурса, диспоз
-        // и так no-op, так что просто оставляем его жить до GC.
-        var semaphore = new SemaphoreSlim(Math.Max(1, _options.Concurrency));
-        while (!cancellationToken.IsCancellationRequested)
+        // При смене проекта не отдаём очередь новому раннеру до записи статусов старым.
+        var concurrency = Math.Max(1, _options.Concurrency);
+        var workers = new List<Task>();
+        try
         {
-            try
+            while (!cancellationToken.IsCancellationRequested)
             {
-                await semaphore.WaitAsync(cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break; // shutdown
-            }
+                workers.RemoveAll(task => task.IsCompleted);
+                if (workers.Count >= concurrency)
+                {
+                    await Task.WhenAny(workers);
+                    continue;
+                }
 
-            var job = _queue.TryDequeue(IsRunnable);
-            if (job is null)
-            {
-                semaphore.Release();
-                try
+                var job = _queue.TryDequeue(IsRunnable);
+                if (job is null)
                 {
                     await Task.Delay(PollInterval, cancellationToken);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
+                    continue;
                 }
 
-                continue;
+                // После TryDequeue даже отменённая задача должна записать свой конечный статус.
+                workers.Add(Task.Run(async () =>
+                {
+                    try
+                    {
+                        await ProcessJobAsync(job, cancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        // Отказ самого хранилища или журнала не должен останавливать остальные задачи.
+                        Console.Error.WriteLine($"Фоновая задача {job.Id}, сбой записи состояния: {ex.GetType().Name}");
+                    }
+                }, CancellationToken.None));
             }
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await ProcessJobAsync(job, cancellationToken);
-                }
-                catch (Exception)
-                {
-                    // ProcessJobAsync обрабатывает отказы сам; страховка — чтобы
-                    // упавшая джоба не оставила семафор занятым навсегда.
-                }
-                finally
-                {
-                    semaphore.Release();
-                }
-            }, CancellationToken.None);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Отмена во время опроса пустой очереди.
+        }
+        finally
+        {
+            await Task.WhenAll(workers);
         }
     }
 
@@ -156,7 +148,6 @@ public sealed class BackgroundJobRunner
         }
 
         var options = _options.GetOrAddType(job.Type);
-        var completedSteps = 0;
         try
         {
             var resolved = _slots.TryResolveBackground(
@@ -179,43 +170,42 @@ public sealed class BackgroundJobRunner
             var previous = "";
             for (var i = 0; i < job.Steps.Count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var prompt = type.BuildPrompt(job, i, job.Steps[i], previous, options);
                 var step = i;
-                previous = await CompleteAsync(client, endpoint.Model, options.SystemPrompt, prompt,
+                previous = await GenerateStepAsync(client, endpoint, options.SystemPrompt, prompt,
                     started => _queue.MarkDispatch(job.Id, step, started), cancellationToken);
-                completedSteps++;
+                _queue.CompleteStep(job.Id, step);
                 Emit(DomainEventTypes.JobStepDone, job, $"шаг {i + 1}/{job.Steps.Count} на {endpoint.Id}");
             }
 
-            await type.ApplyAsync(job, previous, endpoint.Id, cancellationToken);
+            await ApplyResultAsync(type, job, previous, endpoint.Id, cancellationToken);
             _queue.Complete(job.Id);
-            Emit(DomainEventTypes.JobDone, job, null);
         }
-        catch (Exception ex) when (ex is UnknownGenerationException || job.DispatchingStep is not null)
+        catch (Exception ex) when (ex is UnknownGenerationException || job.DispatchingStep is not null
+                                   || job.CompletedSteps > 0)
         {
+            // Ошибка может содержать ответ модели. Не пишем его в очередь, события или уведомления.
             _queue.MarkUnknown(job.Id);
             Emit(DomainEventTypes.JobFailed, job, job.LastError);
+            return;
         }
-        catch (ServerListUnavailableException ex)
+        catch (ServerListUnavailableException)
         {
-            // Очередь возобновляет задание с нуля. Не повторяем уже выполненные шаги на другом сервере.
-            if (completedSteps > 0)
-            {
-                _queue.Fail(job.Id, ex.Message, job.Attempts + 1);
-                Emit(DomainEventTypes.JobFailed, job, ex.Message);
-                return;
-            }
             _queue.Requeue(job.Id, countAttempt: false, TimeSpan.FromSeconds(_options.RetryCooldownSeconds), job.LastError);
+            return;
         }
         catch (SlotRejectedException ex)
         {
             _queue.Fail(job.Id, ex.Message, job.Attempts + 1);
             Emit(DomainEventTypes.JobFailed, job, ex.Message);
+            return;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // Shutdown — вернуть в очередь, попытку не тратить.
             _queue.Requeue(job.Id, countAttempt: false, cooldown: null, error: job.LastError);
+            return;
         }
         catch (Exception ex)
         {
@@ -233,12 +223,37 @@ public sealed class BackgroundJobRunner
                     TimeSpan.FromSeconds(_options.RetryCooldownSeconds),
                     ex.Message);
             }
+            return;
+        }
+
+        // Сбой уведомления после сохранённого Done не должен менять статус задачи.
+        Emit(DomainEventTypes.JobDone, job, null);
+    }
+
+    /// <summary>Повторяем только применение того же ответа, без аренды слота и без новой генерации.</summary>
+    internal async Task ApplyResultAsync(IBackgroundJobType type, BackgroundJob job, string output,
+        string endpointId, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await type.ApplyAsync(job, output, endpointId, cancellationToken);
+                return;
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                _queue.RecordApplyFailure(job.Id);
+                if (!type.CanReplayApply || job.Attempts >= _options.MaxAttempts) throw;
+            }
+            await Task.Delay(TimeSpan.FromSeconds(_options.RetryCooldownSeconds), cancellationToken);
         }
     }
 
-    private static async Task<string> CompleteAsync(
+    private static async Task<string> GenerateStepAsync(
         ILlmClient client,
-        string? model,
+        ServerEndpoint endpoint,
         string systemPrompt,
         string prompt,
         Action<bool> markDispatch,
@@ -256,18 +271,29 @@ public sealed class BackgroundJobRunner
         {
             Messages = messages,
             MarkDispatch = markDispatch,
-            Model = string.IsNullOrWhiteSpace(model) ? null : model,
+            KeepDispatchUntilStepSaved = true,
+            Model = string.IsNullOrWhiteSpace(endpoint.Model) ? null : endpoint.Model,
             Temperature = 0.4,
             MaxTokens = 4096,
         };
 
         var text = new StringBuilder();
-        await foreach (var chunk in client.StreamAsync(request, cancellationToken))
+        var received = false;
+        try
         {
-            if (chunk.Kind == LlmChunkKind.ContentDelta)
+            await foreach (var chunk in client.StreamAsync(request, cancellationToken))
             {
-                text.Append(chunk.Text);
+                received = true;
+                if (chunk.Kind == LlmChunkKind.ContentDelta) text.Append(chunk.Text);
             }
+        }
+        catch (LlmHttpStatusException ex) when (!endpoint.ExactRouting && !received
+            && ex is { StatusCode: 429, GatewayBusyRetryAfter: not null })
+        {
+            // Только подтверждённый all_slots_busy. Обычный HTTP 429 может вернуть
+            // сам движок, а при потере связи отсутствие чанков ничего не доказывает.
+            markDispatch(false);
+            throw;
         }
 
         return text.ToString();

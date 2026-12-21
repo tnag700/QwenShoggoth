@@ -27,6 +27,7 @@ public sealed class KanbanBeautifyJobType : IBackgroundJobType
     }
 
     public string Id => TypeId;
+    public bool CanReplayApply => true; // TaskDescriptionService проверяет jobId и исходную ревизию.
 
     public string DisplayName => "Бьютифай карточки";
 
@@ -102,6 +103,14 @@ public sealed class KanbanBeautifyJobType : IBackgroundJobType
             expectedRevision: job.DescriptionRevision,
             sourceVersionId: job.DescriptionSourceId);
         return Task.CompletedTask;
+    }
+
+    /// <summary>Идентификатор карточки для канбана и списка фоновых задач, если он известен.</summary>
+    public static string? TaskIdFor(BackgroundJob job)
+    {
+        if (job.Type != TypeId || string.IsNullOrWhiteSpace(job.PayloadJson)) return null;
+        var id = Parse(job.PayloadJson).TaskId;
+        return string.IsNullOrWhiteSpace(id) ? null : id;
     }
 
     private static BeautifyPayload Parse(string payloadJson)

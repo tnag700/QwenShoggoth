@@ -1,0 +1,16 @@
+@{
+    var (label, style) = Job.Status switch
+    {
+        BackgroundJobStatus.Queued => ("В очереди", ""),
+        BackgroundJobStatus.Running => ("Выполняется", "badge-run"),
+        BackgroundJobStatus.Done => ("Готово", "badge-ok"),
+        BackgroundJobStatus.Failed => ("Ошибка", "badge-down"),
+        BackgroundJobStatus.Unknown => ("Нужна проверка", "badge-run"),
+        _ => (Job.Status.ToString(), "")
+    };
+}
+<span class="badge @style" title="@Job.LastError">@label</span>
+
+@code {
+    [Parameter, EditorRequired] public BackgroundJob Job { get; set; } = default!;
+}
