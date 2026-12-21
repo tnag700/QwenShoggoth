@@ -1566,7 +1566,7 @@ public sealed class AgentSupervisor
         // хода: finally освобождает/удерживает migrator.CurrentLease.
         MigratingTurnClient? migrator = null;
         var holdLease = false;
-        string? compactionWarning = null;
+        string? turnWarning = null;
 
         // Отмена хода (P1): внешний токен + внутренний CTS для CancelTurn.
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1799,7 +1799,7 @@ public sealed class AgentSupervisor
                     RebuildRequestAfterCompaction();
                     trace.OverflowRetried();
                 }
-                catch (Exception ex) when (!migrator.CurrentLease.Endpoint.ExactRouting && IsRetryableTurnError(ex)
+                catch (Exception ex) when (IsRetryableTurnError(ex, migrator.CurrentLease.Endpoint)
                     && migrator.Retries.CanRetry
                     && !linkedCts.IsCancellationRequested)
                 {
@@ -1844,7 +1844,7 @@ public sealed class AgentSupervisor
             // (дедлок до SlotWaitTimeout).
             if (await _compactionCoordinator.MaybeCompactWithOutcomeAsync(session, linkedCts.Token, migrator)
                 == CompactionOutcome.Unknown)
-                compactionWarning = AgentCompactionCoordinator.UnknownSummary;
+                turnWarning = AgentCompactionCoordinator.UnknownSummary;
 
             // Чистовой текст = отчёт начальству (DIRECTOR_PROTOCOL, волна 1):
             // маршрутизируем финальный текст спавнеру. Пустой текст не rout-ится
@@ -1868,6 +1868,14 @@ public sealed class AgentSupervisor
                 // отмена) — слот освобождается в finally.
                 holdLease = route == FinalTextRoute.AnsweredHuman;
             }
+        }
+        catch (UnknownGenerationException ex) when (ex.InnerException is OperationCanceledException
+            && linkedCts.IsCancellationRequested)
+        {
+            // В журнале ход отменён, но для пользователя сохраняем предупреждение
+            // о возможном выполнении уже отправленного задания.
+            outcome.Canceled = true;
+            turnWarning = ex.Message;
         }
         catch (OperationCanceledException) when (!linkedCts.IsCancellationRequested)
         {
@@ -1932,7 +1940,7 @@ public sealed class AgentSupervisor
                 // показывает бейдж. Пара Error+At пишется под тем же локом, что
                 // и переход состояния, чтобы читатель под локом видел согласованную
                 // четвёрку (аудит: иначе рассинхрон Error/At между потоками).
-                if ((outcome.Error ?? compactionWarning) is { } diagnostic)
+                if ((outcome.Error ?? turnWarning) is { } diagnostic)
                 {
                     session.LastError = diagnostic;
                     session.LastErrorAt = DateTimeOffset.UtcNow;
@@ -1993,15 +2001,19 @@ public sealed class AgentSupervisor
     // — Политика ошибок хода (DIRECTOR_PROTOCOL волна 4, issue #48) —————————
 
     /// <summary>
-    /// Повторяемая ли ошибка хода: серверная (5xx/408/429 —
-    /// <see cref="LlmHttpStatusException"/> с <c>IsClientError=false</c>, вина
-    /// сервера, а не запроса; connection-сбои уже ретраит RetryingLlmClient до
-    /// первого чанка; 4xx — вина клиента, повтор бессмысленен) либо таймаут
-    /// ожидания слота (endpoint насыщенный, ход до модели не дошёл — issue #48).
+    /// Адресные повторы выполняет диспетчер слотов. В общем пуле шлюза
+    /// только all_slots_busy подтверждает отказ до назначения. Обычный 429
+    /// может прийти уже от движка. Локальный тайм-аут слота предшествует POST.
     /// </summary>
-    private static bool IsRetryableTurnError(Exception ex) =>
-        ex is SlotWaitTimeoutException
-            or LlmHttpStatusException { IsClientError: false };
+    private static bool IsRetryableTurnError(Exception ex, ServerEndpoint endpoint)
+    {
+        if (endpoint.ExactRouting) return false;
+        if (ex is SlotWaitTimeoutException) return true;
+        if (ex is not LlmHttpStatusException status) return false;
+        return endpoint.GatewayManaged
+            ? status is { StatusCode: 429, GatewayBusyRetryAfter: not null }
+            : !status.IsClientError;
+    }
 
     /// <summary>
     /// Персистентность разговора на конце хода (аудит: append-only история).

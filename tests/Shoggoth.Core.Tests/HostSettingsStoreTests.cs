@@ -22,6 +22,7 @@ public class HostSettingsStoreTests : IDisposable
         Assert.False(options.SavePrompts);
         // Idle-таймаут LLM-стрима: 120с дефолт (OpenAiLlmClient.DefaultIdleTimeout).
         Assert.Equal(120, options.LlmStreamIdleTimeoutSeconds);
+        Assert.Equal(720, options.GatewayHeadersTimeoutSeconds);
         // Глобальный потолок ходов: дефолт 300 (единственный источник потолка —
         // решение владельца 2026-12-14: пер-ролевые лимиты вредят автономии).
         Assert.Equal(300, options.MaxTurns);
@@ -54,6 +55,39 @@ public class HostSettingsStoreTests : IDisposable
 
         File.WriteAllText(path, """{ "maxTurns": -7 }""");
         Assert.Equal(300, HostSettingsStore.Load(path).MaxTurns);
+    }
+
+    [Theory]
+    [InlineData(-1, 720)]
+    [InlineData(0, 720)]
+    [InlineData(1, 1)]
+    [InlineData(132, 132)]
+    [InlineData(86400, 86400)]
+    [InlineData(86401, 720)]
+    public void GatewayHeaderTimeoutStaysFiniteWithIdleDisabled(int configured, int expected)
+    {
+        Directory.CreateDirectory(_root);
+        var path = Path.Combine(_root, "settings.json");
+        HostSettingsStore.Save(path, new HostRuntimeOptions
+        {
+            GatewayHeadersTimeoutSeconds = configured, LlmStreamIdleTimeoutSeconds = -1
+        });
+        var options = HostSettingsStore.Load(path);
+        Assert.Equal(expected, options.GatewayHeadersTimeoutSeconds);
+        Assert.Equal(-1, options.LlmStreamIdleTimeoutSeconds);
+    }
+
+    [Theory]
+    [InlineData(4_294_967, 4_294_967)]
+    [InlineData(4_294_968, 120)]
+    [InlineData(int.MaxValue, 120)]
+    public void IdleTimeoutFitsStreamCancellationTimer(int seconds, int expected)
+    {
+        var settings = new HostRuntimeOptions { LlmStreamIdleTimeoutSeconds = seconds };
+        settings.Sanitize();
+        Assert.Equal(expected, settings.LlmStreamIdleTimeoutSeconds);
+        using var timer = new CancellationTokenSource();
+        timer.CancelAfter(TimeSpan.FromSeconds(settings.LlmStreamIdleTimeoutSeconds));
     }
 
     [Fact]

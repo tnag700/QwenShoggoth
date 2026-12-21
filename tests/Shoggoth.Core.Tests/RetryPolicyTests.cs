@@ -225,12 +225,18 @@ public class RetryPolicyTests : IDisposable
             await foreach (var _ in client.StreamAsync(new LlmRequest { Messages = [] })) { }
         });
         var llm = new FlakyLlmClient(1, failure);
-        var supervisor = CreateSupervisor(llm, options =>
+        var (slots, endpoint) = CompatibilityGateway(llm);
+        var supervisor = CreateSupervisor(slots, new HostRuntimeOptions
         {
-            options.RetryBackoffBaseMs = 1;
-            options.RetryBackoffMaxMs = 300;
+            RetryBackoffBaseMs = 1, RetryBackoffMaxMs = 300
         });
         var id = supervisor.Spawn("worker", "Воркер");
+        supervisor.SessionsChanged += () =>
+        {
+            // После all_slots_busy повтор ждёт свежей сводки со свободным слотом.
+            if (llm.Attempts == 1 && supervisor.GetSession(id).WaitingForSlot)
+                slots.SyncGateway([(endpoint, 1)]);
+        };
         var watch = new System.Diagnostics.Stopwatch();
         llm.OnAttempt = n =>
         {
@@ -241,10 +247,81 @@ public class RetryPolicyTests : IDisposable
         Assert.Null(outcome.Error);
         Assert.Equal(2, llm.Attempts);
         Assert.InRange(watch.ElapsedMilliseconds, 250, 1800);
+        Assert.Equal(0, slots.GetGate(endpoint.Id)!.Active);
+    }
+
+    private sealed class GatewayFailure(int status, string body) : HttpMessageHandler
+    {
+        public const int ConnectionLost = 0;
+        public const int HttpTimeout = -1;
+
+        public int Posts { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Posts++;
+            if (status == HttpTimeout) throw new TaskCanceledException("Тайм-аут HTTP");
+            if (status == ConnectionLost) throw new HttpRequestException("Соединение потеряно после отправки");
+            return Task.FromResult(new HttpResponseMessage((System.Net.HttpStatusCode)status)
+            {
+                Content = new StringContent(body)
+            });
+        }
+    }
+
+    [Theory]
+    [InlineData(GatewayFailure.HttpTimeout, "")]
+    [InlineData(GatewayFailure.ConnectionLost, "")]
+    [InlineData(200, "")]
+    [InlineData(200, "data: {\"choices\":[{\"delta\":{\"content\":\"часть ответа\"}}]}\n\n")]
+    [InlineData(408, "")]
+    [InlineData(429, "{\"error\":{\"message\":\"engine_busy\"}}")]
+    [InlineData(504, "{\"error\":{\"message\":\"generation_timeout\"}}")]
+    [InlineData(502, "{\"error\":{\"message\":\"worker_lost_job\"}}")]
+    public async Task CompatibilityGateway_DoesNotReplayTransportOrTurn(int status, string body)
+    {
+        using var handler = new GatewayFailure(status, body);
+        using var client = new Shoggoth.Infrastructure.Llm.OpenAiLlmClient("https://gateway.invalid/v1", handler, gateway: true);
+        var (slots, endpoint) = CompatibilityGateway(new RetryingLlmClient(client, baseDelay: TimeSpan.Zero));
+        var supervisor = CreateSupervisor(slots, new HostRuntimeOptions
+        {
+            RetryMaxAttempts = 1, RetryBackoffBaseMs = 1, RetryBackoffMaxMs = 1
+        });
+        var id = supervisor.Spawn("worker", "Воркер");
+        supervisor.Send(id, "ping", wake: false);
+
+        var outcome = await supervisor.RunTurnAsync(id);
+
+        Assert.Equal(1, handler.Posts);
+        Assert.Contains(status == 429 ? "HTTP 429" : "Исход отправки на шлюз неизвестен", outcome.Error);
+        Assert.Equal(0, slots.GetGate(endpoint.Id)!.Active);
+        Assert.False(supervisor.GetSession(id).WaitingForSlot);
+    }
+
+    private static (SlotManager, ServerEndpoint) CompatibilityGateway(ILlmClient client)
+    {
+        var endpoint = new ServerEndpoint
+        {
+            Id = "remote", Model = "test", BaseUrl = "https://gateway.invalid/v1", GatewayManaged = true
+        };
+        var slots = new SlotManager([], _ => client);
+        slots.SyncGateway([(endpoint, 1)]);
+        return (slots, endpoint);
     }
 
     private AgentSupervisor CreateSupervisor(
         ILlmClient llm, Action<HostRuntimeOptions>? configure, HostRuntimeOptions? existing = null)
+    {
+        var slots = new SlotManager(
+            [new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1" }],
+            _ => llm);
+        var options = existing ?? new HostRuntimeOptions();
+        configure?.Invoke(options);
+        return CreateSupervisor(slots, options);
+    }
+
+    private AgentSupervisor CreateSupervisor(SlotManager slots, HostRuntimeOptions options)
     {
         var root = Path.Combine(
             Path.GetTempPath(), "shoggoth_retry_" + Guid.NewGuid().ToString("N")[..8]);
@@ -253,11 +330,6 @@ public class RetryPolicyTests : IDisposable
         var events = new FileEventLog(store);
         _disposables.Add(events);
         var kanban = new KanbanService(new JsonTaskBoard(store), events);
-        var slots = new SlotManager(
-            [new ServerEndpoint { Id = "test", BaseUrl = "http://test/v1" }],
-            _ => llm);
-        var options = existing ?? new HostRuntimeOptions();
-        configure?.Invoke(options);
         var supervisor = new AgentSupervisor(
             new InMemoryToolRegistry(), events, kanban, slots, hostOptions: options);
         supervisor.RegisterProfile(new AgentProfile { Id = "worker", Name = "Worker" });

@@ -15,7 +15,7 @@ public sealed partial class OpenAiLlmClient
     private static readonly TimeSpan QueuePollInterval = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan QueueStatusReadTimeout = TimeSpan.FromSeconds(2);
 
-    // Один билет на попытку HTTP, в том числе при повторах RetryingLlmClient.
+    // Билет отслеживает позицию одного POST и не защищает от повторной отправки.
     // Обычные серверы и запросы без наблюдателя сохраняют исходный протокол.
     private async Task<HttpResponseMessage> SendForStreamAsync(
         HttpRequestMessage request, Action<int?>? report, CancellationToken token)

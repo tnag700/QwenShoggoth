@@ -57,10 +57,12 @@ public sealed class AutoRoutingTests
         }
     }
 
-    private static SlotManager Setup(Receiver receiver, int count = 1)
+    private static SlotManager Setup(Receiver receiver, int count = 1,
+        TimeSpan? headersTimeout = null, TimeSpan? idleTimeout = null)
     {
         var slots = new SlotManager([], ep => new RetryingLlmClient(
-            new OpenAiLlmClient(ep.BaseUrl, receiver, gateway: true), baseDelay: TimeSpan.Zero));
+            new OpenAiLlmClient(ep.BaseUrl, receiver, timeout: headersTimeout,
+                idleTimeout: idleTimeout, gateway: true), baseDelay: TimeSpan.Zero));
         var devices = Enumerable.Range(1, count).Select(i => Device(i, "a")).ToArray();
         slots.SyncGateway([(Endpoint(count: count), count)], Snapshot(devices));
         return slots;
@@ -82,6 +84,129 @@ public sealed class AutoRoutingTests
         await Assert.ThrowsAsync<UnknownGenerationException>(() => Drain(slots.Resolve("a")));
         Assert.Single(receiver.Paths);
         Assert.Equal(0, slots.GetGate("a")!.Active);
+    }
+
+    [Fact]
+    public async Task GatewayHeaderDeadlineStopsOnePostEvenWithIdleDisabled()
+    {
+        var receiver = new Receiver();
+        var slots = Setup(receiver, headersTimeout: TimeSpan.FromMilliseconds(150), idleTimeout: TimeSpan.Zero);
+        using var turn = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var failure = await Assert.ThrowsAsync<UnknownGenerationException>(() => Drain(slots.Resolve("a"), turn.Token));
+
+        Assert.False(turn.IsCancellationRequested);
+        Assert.Contains("заголовков", failure.Message);
+        Assert.Single(receiver.Paths);
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+        Assert.Equal((1, 1), slots.GatewayAvailability());
+    }
+
+    [Fact]
+    public async Task SlotAndIdleDeadlinesDoNotLimitColdStartAfterDispatch()
+    {
+        var receiver = new Receiver();
+        var slots = Setup(receiver, idleTimeout: TimeSpan.FromMilliseconds(50));
+        slots.SlotWaitTimeout = TimeSpan.FromMilliseconds(100);
+        using var turn = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var pending = Drain(slots.Resolve("a"), turn.Token);
+        await Task.Delay(200);
+        receiver.Blocked.SetResult();
+        await pending;
+        Assert.Single(receiver.Paths);
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+    }
+
+    private sealed class SilentStream : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Conflict)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task SilentGatewayErrorBodyCannotHoldSlotOrAuthorizeRetry(HttpStatusCode status)
+    {
+        var receiver = new Receiver
+        {
+            Reply = _ => new HttpResponseMessage(status) { Content = new StreamContent(new SilentStream()) }
+        };
+        var slots = Setup(receiver, headersTimeout: TimeSpan.FromMilliseconds(150), idleTimeout: TimeSpan.Zero);
+        using var turn = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+        var failure = await Assert.ThrowsAsync<UnknownGenerationException>(() => Drain(slots.Resolve("a"), turn.Token));
+
+        Assert.False(turn.IsCancellationRequested);
+        Assert.Contains($"HTTP {(int)status}", failure.Message);
+        Assert.Single(receiver.Paths);
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+    }
+
+    [Fact]
+    public async Task OversizedGatewayErrorCannotAuthorizeRetry()
+    {
+        var receiver = new Receiver { Reply = _ => Response(HttpStatusCode.Conflict, Busy + new string(' ', 65536)) };
+        var slots = Setup(receiver);
+        slots.SlotWaitTimeout = TimeSpan.FromSeconds(1);
+
+        var failure = await Assert.ThrowsAsync<UnknownGenerationException>(() => Drain(slots.Resolve("a")));
+
+        Assert.Contains("HTTP 409", failure.Message);
+        Assert.Single(receiver.Paths);
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+    }
+
+    [Theory]
+    [InlineData(true, "HTTP 504")]
+    [InlineData(false, "простоя")]
+    public async Task GatewayTimeoutAndSilentStreamHaveDistinctCauses(bool gatewayTimeout, string reason)
+    {
+        var receiver = new Receiver { Reply = _ => gatewayTimeout
+            ? Response(HttpStatusCode.GatewayTimeout, "private text")
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new SilentStream()) } };
+        var slots = Setup(receiver, idleTimeout: TimeSpan.FromMilliseconds(100));
+        using var turn = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var failure = await Assert.ThrowsAsync<UnknownGenerationException>(() => Drain(slots.Resolve("a"), turn.Token));
+
+        Assert.False(turn.IsCancellationRequested);
+        Assert.Contains(reason, failure.Message);
+        Assert.DoesNotContain("private text", failure.Message);
+        Assert.Single(receiver.Paths);
+        Assert.Equal(0, slots.GetGate("a")!.Active);
+        Assert.Equal((1, 1), slots.GatewayAvailability());
+    }
+
+    [Fact]
+    public async Task SupervisorCancellationAfterDispatchLeavesWarningWithoutFailingTurn()
+    {
+        using var turn = new CancellationTokenSource();
+        var receiver = new Receiver { Reply = _ =>
+        {
+            turn.Cancel();
+            throw new OperationCanceledException(turn.Token);
+        } };
+        var slots = Setup(receiver);
+        var root = Directory.CreateTempSubdirectory("shoggoth-supervisor");
+        try
+        {
+            var supervisor = Supervisor(root.FullName, slots);
+            var agent = supervisor.Spawn("worker", "Worker");
+            supervisor.Send(agent, "ping", wake: false);
+            var outcome = await supervisor.RunTurnAsync(agent, turn.Token);
+            Assert.True(outcome.Canceled);
+            Assert.Null(outcome.Error);
+            Assert.Contains("отмен", supervisor.GetSession(agent).LastError);
+            Assert.Single(receiver.Paths);
+            Assert.Equal(0, slots.GetGate("a")!.Active);
+            Assert.Equal((1, 1), slots.GatewayAvailability());
+        }
+        finally { root.Delete(true); }
     }
 
     [Fact]

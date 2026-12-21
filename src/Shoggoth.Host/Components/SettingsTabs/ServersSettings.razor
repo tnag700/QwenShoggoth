@@ -205,72 +205,81 @@
             </div>
         </div>
         <div class="panel">
-            <h2>Рантайм (серверно, config/settings.json)</h2>
-            <label class="checkbox-row" title="Записывать в history.jsonl полный промпт-снапшот на каждую итерацию.">
+            <h2>Запросы к моделям</h2>
+            <label class="checkbox-row" title="Открыть сохранённый текст можно кнопкой «Промпт» в чате.">
                 <input type="checkbox" @bind="SavePrompts" @bind:after="PersistSavePrompts" />
-                Сохранять снапшоты промптов (кнопка «промпт» в чате)
+                Сохранять полный промпт каждого запроса
             </label>
-            <p class="muted">
-                Полный промпт — копия растущего чата на каждую итерацию: запись в
-                историю раздувает history.jsonl. Дефолт — выкл. Действует на новые
-                сообщения (старые снапшоты не ретроактивны).
+            <p class="muted">В историю попадёт копия всего чата на каждом шаге. Это увеличит размер файла history.jsonl. Настройка действует только для новых сообщений.</p>
+            <div class="request-settings">
+                <label title="При достижении лимита агент остановится. Значение −1 отключает ограничение.">
+                    Ходов на задачу (−1 без лимита)
+                    <input type="number" class="@SettingsFormHelpers.InvalidClass(SettingsFormHelpers.IsUnlimitedCap(MaxTurns))"
+                           @bind="MaxTurns" @bind:after="PersistMaxTurns" />
+                </label>
+                <label title="От отправки запроса до HTTP-заголовков. Включает очередь на шлюзе и холодную загрузку модели. Отмена хода прерывает ожидание раньше.">
+                    Ожидание ответа шлюза, с (1–86400)
+                    <input type="number" aria-describedby="request-timeout-help" min="1" max="86400" class="@SettingsFormHelpers.InvalidClass(GatewayHeadersTimeout is >= 1 and <= 86400)"
+                           @bind="GatewayHeadersTimeout" @bind:after="PersistGatewayHeadersTimeout" />
+                </label>
+                <label title="После получения HTTP-заголовков ограничивает ожидание очередной строки SSE, включая первую. Значение -1 отключает только этот таймер.">
+                    Пауза в потоке, с (−1 без лимита)
+                    <input type="number" aria-describedby="request-timeout-help" min="-1" max="@HostRuntimeOptions.MaxStreamIdleSeconds"
+                           class="@SettingsFormHelpers.InvalidClass(HostRuntimeOptions.IsValidStreamIdleTimeout(LlmIdleTimeout))"
+                           @bind="LlmIdleTimeout" @bind:after="PersistLlmIdleTimeout" />
+                </label>
+                <label title="Что делать при ошибке сервера или нехватке слотов.">
+                    При ошибке запроса
+                    <select @bind="RetryMode" @bind:after="PersistRetryPolicy">
+                        <option value="failfast">Остановиться</option>
+                        <option value="bounded">Повторить несколько раз</option>
+                        <option value="persistent">Ждать до истечения срока</option>
+                    </select>
+                </label>
+                @if (RetryMode == "bounded")
+                {
+                    <label title="Сколько раз повторить ход при серверной ошибке / нехватке слотов, прежде чем объявить ошибку (0 = без повторов).">
+                        Число повторов
+                        <input type="number" class="@SettingsFormHelpers.InvalidClass(RetryMaxAttempts is >= 0 and <= 1000)"
+                               @bind="RetryMaxAttempts" @bind:after="PersistRetryPolicy" />
+                    </label>
+                }
+                @if (RetryMode == "persistent")
+                {
+                    <label title="Сколько минут ждать освобождения слота, прежде чем остановиться.">
+                        Предел ожидания, мин
+                        <input type="number" class="@SettingsFormHelpers.InvalidClass(PersistentRetryMaxMinutes is >= 1 and <= 1440)"
+                               @bind="PersistentRetryMaxMinutes" @bind:after="PersistRetryPolicy" />
+                    </label>
+                }
+                <label title="После каждой неудачной попытки пауза удваивается до заданного максимума.">
+                    Начальная пауза, мс
+                    <input type="number" class="@SettingsFormHelpers.InvalidClass(RetryBackoffBaseMs is >= 1 and <= 60000)"
+                           @bind="RetryBackoffBaseMs" @bind:after="PersistRetryPolicy" />
+                </label>
+                <label title="Задержка между попытками не превысит это значение.">
+                    Максимальная пауза, мс
+                    <input type="number" class="@SettingsFormHelpers.InvalidClass(RetryBackoffMaxMs is >= 1 and <= 600000)"
+                           @bind="RetryBackoffMaxMs" @bind:after="PersistRetryPolicy" />
+                </label>
+                <label title="Сколько секунд одна аренда ждёт свободного серверного слота, прежде чем ход получит SlotWaitTimeoutException (дальше решает политика ретраев).">
+                    Ожидание слота, с
+                    <input type="number" class="@SettingsFormHelpers.InvalidClass(SlotWaitTimeoutSeconds is >= 1 and <= 86400)"
+                           @bind="SlotWaitTimeoutSeconds" @bind:after="PersistRetryPolicy" />
+                </label>
+                <label title="Как выбирать сервер при явном списке приоритетов, если ход не влезает в контекст: «сжимать на первом» — строгий порядок (сжимаем/ждём на первом сервере, способном обслужить ход); «сначала без сжатия» — берём сервер, где полный ход влезает целиком, и лишь если такого нет — сжимаем на первом.">
+                    Стратегия сжатия
+                    <select @bind="CompactionStrategy" @bind:after="PersistServerSelection">
+                        <option value="compress_on_first_match">сжимать на первом (строгий порядок)</option>
+                        <option value="first_without_compaction">сначала без сжатия</option>
+                    </select>
+                </label>
+            </div>
+            <p class="muted" id="request-timeout-help">
+                <strong>Ожидание ответа шлюза</strong> включает очередь и запуск модели до получения заголовков.
+                <strong>Пауза в потоке</strong> ограничивает ожидание первой и каждой следующей строки ответа.
+                Значение −1 отключает только второй таймер.
             </p>
-            <label title="Сколько итераций модели (ходов) разрешено на задачу. Защита от бесконечных циклов: исчерпал — агент останавливается. Глобальный потолок — единственный: пер-профильных лимитов нет (решение владельца 2026-12-14 — пер-ролевые лимиты ходов вредят автономии). -1 — без лимита (зацикливание ловим другими способами).">
-                Макс. ходов на задачу (-1 = без лимита)
-                <input type="number" class="@SettingsFormHelpers.InvalidClass(SettingsFormHelpers.IsUnlimitedCap(MaxTurns))"
-                       @bind="MaxTurns" @bind:after="PersistMaxTurns" />
-            </label>
-            <label title="Сколько секунд LLM-стрим может молчать, прежде чем соединение оборвётся (зависший SSE-стрим не должен вечно держать слот). -1 = без таймаута (ждать сколько нужно; отмена хода всё равно убивает запрос). Действует на новые генерации: закэшированные клиенты подменяются.">
-                Idle-таймаут LLM-стрима, с (-1 = без таймаута)
-                <input type="number" class="@SettingsFormHelpers.InvalidClass(SettingsFormHelpers.IsUnlimitedCap(LlmIdleTimeout))"
-                       @bind="LlmIdleTimeout" @bind:after="PersistLlmIdleTimeout" />
-            </label>
-            <label title="Что делать с ходом при серверной ошибке (5xx) или нехватке серверных слотов (issue #48): fail-fast — падение на первой ошибке; bounded — бюджет повторов с бэкоффом; persistent — повторять, пока слот не освободится (с капом по времени).">
-                Политика ретраев хода
-                <select @bind="RetryMode" @bind:after="PersistRetryPolicy">
-                    <option value="failfast">fail-fast: падать на первой ошибке</option>
-                    <option value="bounded">bounded: бюджет повторов с бэкоффом</option>
-                    <option value="persistent">persistent: долбиться, пока слот не освободится</option>
-                </select>
-            </label>
-            @if (RetryMode == "bounded")
-            {
-                <label title="Сколько раз повторить ход при серверной ошибке / нехватке слотов, прежде чем объявить ошибку (0 = без повторов).">
-                    Бюджет повторов, шт
-                    <input type="number" class="@SettingsFormHelpers.InvalidClass(RetryMaxAttempts is >= 0 and <= 1000)"
-                           @bind="RetryMaxAttempts" @bind:after="PersistRetryPolicy" />
-                </label>
-            }
-            @if (RetryMode == "persistent")
-            {
-                <label title="Сколько минут ход долбится до освобождения слота, прежде чем объявить ошибку (кап от бесконечных циклов).">
-                    Кап persistent-ретраев, мин
-                    <input type="number" class="@SettingsFormHelpers.InvalidClass(PersistentRetryMaxMinutes is >= 1 and <= 1440)"
-                           @bind="PersistentRetryMaxMinutes" @bind:after="PersistRetryPolicy" />
-                </label>
-            }
-            <label title="База экспоненциального бэкоффа между ретраями хода, мс (200 → 400 → 800…).">
-                Бэкофф-база, мс
-                <input type="number" class="@SettingsFormHelpers.InvalidClass(RetryBackoffBaseMs is >= 1 and <= 60000)"
-                       @bind="RetryBackoffBaseMs" @bind:after="PersistRetryPolicy" />
-            </label>
-            <label title="Кэп экспоненциального бэкоффа между ретраями хода, мс.">
-                Бэкофф-кэп, мс
-                <input type="number" class="@SettingsFormHelpers.InvalidClass(RetryBackoffMaxMs is >= 1 and <= 600000)"
-                       @bind="RetryBackoffMaxMs" @bind:after="PersistRetryPolicy" />
-            </label>
-            <label title="Сколько секунд одна аренда ждёт свободного серверного слота, прежде чем ход получит SlotWaitTimeoutException (дальше решает политика ретраев).">
-                Таймаут ожидания слота, с
-                <input type="number" class="@SettingsFormHelpers.InvalidClass(SlotWaitTimeoutSeconds is >= 1 and <= 86400)"
-                       @bind="SlotWaitTimeoutSeconds" @bind:after="PersistRetryPolicy" />
-            </label>
-            <label title="Как выбирать сервер при явном списке приоритетов, если ход не влезает в контекст: «сжимать на первом» — строгий порядок (сжимаем/ждём на первом сервере, способном обслужить ход); «сначала без сжатия» — берём сервер, где полный ход влезает целиком, и лишь если такого нет — сжимаем на первом.">
-                Стратегия сжатия
-                <select @bind="CompactionStrategy" @bind:after="PersistServerSelection">
-                    <option value="compress_on_first_match">сжимать на первом (строгий порядок)</option>
-                    <option value="first_without_compaction">сначала без сжатия</option>
-                </select>
-            </label>
             <label class="checkbox-row" title="Пропускать совместимый, но занятый сервер (нет свободного устройства) и переходить к следующему в списке приоритетов, вместо ожидания на нём. Выкл — ждём на первом (порядок свят).">
                 <input type="checkbox" @bind="SkipBusyServers" @bind:after="PersistServerSelection" />
                 Пропускать занятые серверы
@@ -307,6 +316,7 @@
         // Серверная настройка рантайма (мутабельный синглтон HostRuntimeOptions).
         SavePrompts = HostOptions.SavePrompts;
         LlmIdleTimeout = HostOptions.LlmStreamIdleTimeoutSeconds;
+        GatewayHeadersTimeout = HostOptions.GatewayHeadersTimeoutSeconds;
         MaxTurns = HostOptions.MaxTurns;
         RetryMode = RetryModes.Normalize(HostOptions.RetryMode);
         RetryMaxAttempts = HostOptions.RetryMaxAttempts;
@@ -531,6 +541,7 @@
 
     private bool SavePrompts;
     private int LlmIdleTimeout;
+    private int GatewayHeadersTimeout;
     private int MaxTurns;
 
     // Политика ретраев хода (issue #48): серверные настройки рантайма
@@ -558,11 +569,25 @@
             : "Сохранение промптов выключено.");
     }
 
+    private async Task PersistGatewayHeadersTimeout()
+    {
+        if (GatewayHeadersTimeout is < 1 or > 86_400)
+        {
+            GatewayHeadersTimeout = HostOptions.GatewayHeadersTimeoutSeconds;
+            await OnStatus.InvokeAsync("Укажите срок ожидания заголовков шлюза от 1 до 86400 секунд.");
+            return;
+        }
+
+        HostOptions.GatewayHeadersTimeoutSeconds = GatewayHeadersTimeout;
+        HostSettingsStore.Save(Paths.SettingsFile, HostOptions);
+        await OnStatus.InvokeAsync($"Новые запросы будут ждать заголовки шлюза до {GatewayHeadersTimeout} с.");
+    }
+
     private async Task PersistLlmIdleTimeout()
     {
-        if (LlmIdleTimeout is 0 or < -1)
+        if (!HostRuntimeOptions.IsValidStreamIdleTimeout(LlmIdleTimeout))
         {
-            await OnStatus.InvokeAsync("Ошибка: idle-таймаут LLM-стрима — положительное значение (секунды) или -1 (без таймаута).");
+            await OnStatus.InvokeAsync($"Укажите паузу от 1 до {HostRuntimeOptions.MaxStreamIdleSeconds} секунд или −1 для отключения лимита.");
             LlmIdleTimeout = HostOptions.LlmStreamIdleTimeoutSeconds; // откат поля
             return;
         }
@@ -573,8 +598,8 @@
         HostOptions.LlmStreamIdleTimeoutSeconds = LlmIdleTimeout;
         HostSettingsStore.Save(Paths.SettingsFile, HostOptions);
         await OnStatus.InvokeAsync(LlmIdleTimeout < 0
-            ? "Idle-таймаут LLM-стрима выключен (действует на новые генерации)."
-            : $"Idle-таймаут LLM-стрима: {LlmIdleTimeout}с (действует на новые генерации).");
+            ? "Для новых запросов ограничение паузы в потоке отключено."
+            : $"Для новых запросов пауза в потоке ограничена {LlmIdleTimeout} с.");
     }
 
     private async Task PersistMaxTurns()

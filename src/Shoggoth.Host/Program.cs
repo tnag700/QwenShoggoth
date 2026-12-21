@@ -294,33 +294,34 @@ Func<string, byte[]?> ResolveAttachment = relative =>
 // комбинацию. Новый HttpClient на каждый LLM-вызов — исчерпание сокетов
 // (TIME_WAIT) под многоагентной нагрузкой. RetryingLlmClient (stateless):
 // connection-level retry с бэкоффом (DESIGN §5.1, волна 2, P2-5).
-// Idle-таймаут в ключе (config/settings.json): правка из UI порождает новый
-// клиент на следующих генерациях; записи со СТАРЫМ idle остаются в кэше до
-// вытеснения endpoint'а (onClientEvict ниже) — правки idle редки, утечка
-// ограничена одним HttpClient на правку на endpoint.
+// Тайм-ауты входят в ключ. Новые генерации получают обновлённые настройки,
+// старые клиенты остаются в кэше до вытеснения endpoint'а (onClientEvict).
 var llmClients = new System.Collections.Concurrent.ConcurrentDictionary<string, OpenAiLlmClient>(
     StringComparer.Ordinal);
 // Один URL может использоваться с разными правилами отправки контекста.
-static string LlmClientCacheKey(ServerEndpoint endpoint, int idleSeconds) =>
+static string LlmClientCacheKey(ServerEndpoint endpoint, int idleSeconds, int? gatewayHeadersSeconds) =>
     endpoint.BaseUrl + "\u0000" + (endpoint.ApiKey ?? string.Empty)
-    + (endpoint.GatewayManaged ? "\u0000gateway" : "") + "\u0000idle:" + idleSeconds;
+    + (gatewayHeadersSeconds.HasValue ? "\u0000gateway:" + gatewayHeadersSeconds : "") + "\u0000idle:" + idleSeconds;
 var modelProfiles = new ModelProfiles(Path.Combine(configDirectory, "model-profiles.json"));
 if (modelProfiles.LoadError is { } profileError) Notice("model-profiles", profileError);
 builder.Services.AddSingleton<SlotManager>(services => new SlotManager(
     serverEndpoints,
-    endpoint => new RetryingLlmClient(
-        llmClients.GetOrAdd(
-            LlmClientCacheKey(endpoint, hostOptions.LlmStreamIdleTimeoutSeconds),
+    endpoint =>
+    {
+        // Ключ и клиент должны видеть одни значения даже при правке из UI.
+        var idleSeconds = hostOptions.LlmStreamIdleTimeoutSeconds;
+        int? headersSeconds = endpoint.GatewayManaged ? hostOptions.GatewayHeadersTimeoutSeconds : null;
+        var client = llmClients.GetOrAdd(
+            LlmClientCacheKey(endpoint, idleSeconds, headersSeconds),
             _ => new OpenAiLlmClient(
                 endpoint.BaseUrl,
+                timeout: headersSeconds is int seconds ? TimeSpan.FromSeconds(seconds) : null,
                 attachmentResolver: ResolveAttachment,
                 apiKey: endpoint.ApiKey,
                 gateway: endpoint.GatewayManaged,
-                // -1 = без idle-таймаута (TimeSpan.Zero — выключен в клиенте);
-                // валидацию мусора делает HostSettingsStore.Sanitize при загрузке.
-                idleTimeout: hostOptions.LlmStreamIdleTimeoutSeconds < 0
-                    ? TimeSpan.Zero
-                    : TimeSpan.FromSeconds(hostOptions.LlmStreamIdleTimeoutSeconds)))),
+                idleTimeout: idleSeconds < 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(idleSeconds)));
+        return new RetryingLlmClient(client);
+    },
     // Таймаут ожидания слота из config/settings.json (issue #48): насыщенный
     // endpoint не вешает ход вечно; по исчерпании — SlotWaitTimeoutException,
     // которую политика ретраев хода решает судьба хода.

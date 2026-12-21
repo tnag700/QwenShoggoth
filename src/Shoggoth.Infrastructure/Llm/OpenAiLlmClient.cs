@@ -51,7 +51,15 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
                                 : new HttpClient(handler, disposeHandler: false);
         _disposeHttp = handler is null;
         _http.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
-        if (timeout.HasValue)
+        // ResponseHeadersRead ограничивает отправку и ожидание заголовков.
+        // Внешний токен хода действует на всех этапах, включая чтение SSE.
+        if (gateway)
+        {
+            var headersTimeout = timeout ?? TimeSpan.FromSeconds(HostRuntimeOptions.DefaultGatewayHeadersTimeoutSeconds);
+            if (headersTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
+            _http.Timeout = headersTimeout;
+        }
+        else if (timeout.HasValue)
         {
             _http.Timeout = timeout.Value;
         }
@@ -70,9 +78,53 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
         _attachmentResolver = attachmentResolver;
     }
 
-    public async IAsyncEnumerable<LlmChunk> StreamAsync(
+    public IAsyncEnumerable<LlmChunk> StreamAsync(
         LlmRequest request,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
+    {
+        if (_gateway && request.Assignment is null)
+            return StreamPooledGatewayAsync(request, cancellationToken);
+
+        return StreamCoreAsync(request, cancellationToken);
+    }
+
+    // В общем пуле новый POST создаёт новое задание даже при обрыве до первого чанка.
+    // Сообщаем об этом до сетевых повторов и повторов хода. Для адресной отправки
+    // исход определяет SlotManager по маркеру ExactSlot и подтверждённому отказу.
+    private async IAsyncEnumerable<LlmChunk> StreamPooledGatewayAsync(
+        LlmRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await using var stream = StreamCoreAsync(request, cancellationToken).GetAsyncEnumerator();
+        while (true)
+        {
+            bool moved;
+            try
+            {
+                moved = await stream.MoveNextAsync();
+            }
+            catch (Exception ex) when (IsUnknownGatewayOutcome(ex, cancellationToken))
+            {
+                throw new UnknownGenerationException(ex);
+            }
+            if (!moved) yield break;
+            yield return stream.Current;
+        }
+    }
+
+    private static bool IsUnknownGatewayOutcome(Exception error, CancellationToken token) =>
+        error switch
+        {
+            LlmStreamErrorException => false, // Явная ошибка движка уже содержит диагностику.
+            OperationCanceledException => !token.IsCancellationRequested,
+            LlmHttpStatusException status => status.StatusCode is 408 or >= 500,
+            HttpRequestException or IOException or LlmStreamTruncatedException or LlmStreamTimeoutException => true,
+            _ => false,
+        };
+
+    private async IAsyncEnumerable<LlmChunk> StreamCoreAsync(
+        LlmRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var assignment = request.Assignment;
         if (assignment is not null && !_gateway)
@@ -96,9 +148,15 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
             : await _http.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
+            // Статуса достаточно для диагностики, тело ошибки может зависнуть.
+            if (_gateway && response.StatusCode == System.Net.HttpStatusCode.GatewayTimeout)
+                throw new LlmHttpStatusException(504, "Шлюз вернул HTTP 504.");
+
             // Тело ошибки сервера — ценная диагностика (400 с описанием проблемы
             // запроса); без него остаётся только «StatusCode: 400».
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            var body = _gateway
+                ? await ReadGatewayErrorAsync(response, cancellationToken)
+                : await response.Content.ReadAsStringAsync(cancellationToken);
             if (_gateway && response.StatusCode == System.Net.HttpStatusCode.TooManyRequests
                 && AllGatewaySlotsBusy(body))
             {
@@ -192,6 +250,26 @@ public sealed partial class OpenAiLlmClient : ILlmClient, ITokenCounter, IContex
         {
             throw new LlmStreamTruncatedException(
                 "LLM-стрим оборвался без finish_reason (EOF без [DONE])");
+        }
+    }
+
+    // ResponseHeadersRead уже остановил HTTP-таймер. Не держим слот ради
+    // диагностики и не разбираем обрезанный JSON как разрешение на повтор.
+    private async Task<string> ReadGatewayErrorAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var limit = TimeSpan.FromSeconds(5);
+        deadline.CancelAfter(_http.Timeout < limit ? _http.Timeout : limit);
+        try
+        {
+            await response.Content.LoadIntoBufferAsync(64 * 1024, deadline.Token);
+            return await response.Content.ReadAsStringAsync(deadline.Token);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or IOException)
+        {
+            token.ThrowIfCancellationRequested();
+            var status = (int)response.StatusCode;
+            throw new LlmHttpStatusException(status, $"Шлюз вернул HTTP {status}. Тело ошибки не получено полностью.");
         }
     }
 
