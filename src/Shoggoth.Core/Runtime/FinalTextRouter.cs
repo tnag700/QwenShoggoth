@@ -5,6 +5,7 @@ using Shoggoth.Core.Chat;
 using Shoggoth.Core.Events;
 using Shoggoth.Core.Serialization;
 using Shoggoth.Core.Storage;
+using Shoggoth.Core.Tools;
 
 namespace Shoggoth.Core.Runtime;
 
@@ -89,7 +90,15 @@ public sealed class FinalTextRouter
         AgentSession session,
         string text,
         bool isUserTurn,
-        string? senderDiagnostic = null)
+        string? senderDiagnostic = null) =>
+        Route(session, text, isUserTurn, senderDiagnostic, workerChecks: null);
+
+    internal FinalTextRoute Route(
+        AgentSession session,
+        string text,
+        bool isUserTurn,
+        string? senderDiagnostic,
+        WorkerTurnChecks? workerChecks)
     {
         session.LastReport = text;
         var actor = Actors.Agent(session.Agent.Id.Value);
@@ -142,7 +151,7 @@ public sealed class FinalTextRouter
             return FinalTextRoute.DirectorChat; // Это сам директор.
         }
 
-        if (_findSession(spawner) is null)
+        if (_findSession(spawner) is not { } recipient)
         {
             return FinalTextRoute.DirectorChat; // Спавнер мёртв (сирота), реатач делает Kill.
         }
@@ -152,6 +161,10 @@ public sealed class FinalTextRouter
         // или убить лишнего, не вызывая list_agents на каждый отчёт.
         var statusBlock = BuildSubordinateStatus(spawner, session.Agent.Id, senderDiagnostic);
         var reportText = statusBlock.Length == 0 ? text : text + "\n\n" + statusBlock;
+        if (workerChecks is not null && recipient.Profile.EffectiveRole is AgentRole.Manager or AgentRole.Director)
+        {
+            reportText += "\n\n" + workerChecks.Summary();
+        }
 
         // CHAT_STYLE_EDGES: отчёт наверх — связь «подчиненный → директор» для
         // восходящего импульса щупальца в /workspace. Нисходящие (сообщение

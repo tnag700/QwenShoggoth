@@ -22,6 +22,8 @@ public sealed class ToolContext
 {
     public required AgentId AgentId { get; init; }
 
+    internal WorkerTurnChecks? WorkerChecks { get; init; }
+
     /// <summary>
     /// Профиль агента хода (ROLE_TOOL_ACCESS): тулзы, чьи описания/каталоги
     /// они рендерят (activate_shelf, индекс полок), фильтруют список тулз по

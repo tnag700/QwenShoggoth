@@ -76,14 +76,16 @@ public sealed class RoslynDiagnosticsTool : ITool
     {
         using var document = ToolArguments.Parse(argumentsJson);
         var args = ToolBinding.Bind<Args>(document);
-        var (service, resolveError) = _target.Resolve(context);
-        if (service is null)
-        {
-            return resolveError!;
-        }
-
+        var hasErrors = false;
+        var complete = false;
         try
         {
+            var (service, resolveError) = _target.Resolve(context);
+            if (service is null)
+            {
+                return resolveError!;
+            }
+
             var solution = await service.GetSolutionAsync(cancellationToken);
             
             // Если указан файл — диагностика только для него
@@ -128,12 +130,17 @@ public sealed class RoslynDiagnosticsTool : ITool
                                 Path.GetFullPath(d.Location.SourceTree.FilePath).Equals(fullPath, StringComparison.OrdinalIgnoreCase))
                     .ToList();
 
+                hasErrors = fileDiagnostics.Any(d => d.Severity == DiagnosticSeverity.Error);
+                complete = context.WorkerChecks is not null && compilation.SyntaxTrees.Any(tree =>
+                    !string.IsNullOrEmpty(tree.FilePath) &&
+                    Path.GetFullPath(tree.FilePath).Equals(fullPath, StringComparison.OrdinalIgnoreCase));
                 return FormatDiagnostics(fileDiagnostics, args.FilePath);
             }
             else
             {
                 // Вся solution — только ошибки (предупреждений может быть тысячи)
                 var errors = new List<Diagnostic>();
+                var compiled = 0;
                 foreach (var project in solution.Projects)
                 {
                     var compilation = await project.GetCompilationAsync(cancellationToken);
@@ -141,9 +148,12 @@ public sealed class RoslynDiagnosticsTool : ITool
                     {
                         errors.AddRange(compilation.GetDiagnostics(cancellationToken)
                             .Where(d => d.Severity == DiagnosticSeverity.Error));
+                        hasErrors = errors.Count > 0;
+                        compiled++;
                     }
                 }
 
+                complete = compiled > 0 && compiled == solution.ProjectIds.Count;
                 if (errors.Count == 0)
                 {
                     return "Ошибок компиляции не найдено.";
@@ -152,9 +162,13 @@ public sealed class RoslynDiagnosticsTool : ITool
                 return FormatDiagnostics(errors, "проект");
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             return $"Error: {ex.Message}";
+        }
+        finally
+        {
+            context.WorkerChecks?.RecordDiagnostics(!string.IsNullOrWhiteSpace(args.FilePath), hasErrors, complete);
         }
     }
 
