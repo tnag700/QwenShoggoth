@@ -31,34 +31,22 @@ public sealed record EfficiencyHistory(int Total, int Window, int Tools, int Ans
         var tools = 0;
         var answers = 0;
         var points = new List<EfficiencyPoint>(messages.Count - start);
-        ChatMessage? assistant = null;
-        var position = 0;
-        for (var i = start; i < messages.Count; i++)
+        foreach (var (message, assistant, position) in ToolResultPairs.Enumerate(messages, start))
         {
-            var message = messages[i];
             var evidence = message.Evidence;
             if (message.Role != ChatRole.Tool)
             {
-                position = 0;
-                assistant = null;
                 if (message.Role != ChatRole.Assistant) continue;
                 answers++;
-                assistant = message;
                 if (evidence is not { Outcome: CallOutcome.Generation } || !evidence.Valid()) continue;
                 points.Add(new(message.Id, message.Id, 0, null, null, evidence));
                 continue;
             }
 
-            // Не искать по одному call_id. Начало пакета могло остаться за границей окна.
             tools++;
-            position++;
-            if (assistant?.ToolCalls is not { } calls || position > calls.Count ||
-                calls[position - 1] is not { } call || string.IsNullOrEmpty(call.Id) ||
-                call.Id != message.ToolCallId)
-            {
-                assistant = null;
-                continue;
-            }
+            if (assistant is null) continue;
+            var calls = assistant.ToolCalls;
+            var call = calls[position - 1];
             if (evidence is null || !evidence.Valid() || evidence.Outcome == CallOutcome.Generation) continue;
             var output = message.OutputReceipt;
             // При записи history.jsonl секреты заменяются и без AutoCap.

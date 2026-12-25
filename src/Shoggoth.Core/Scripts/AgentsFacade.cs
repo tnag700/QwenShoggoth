@@ -259,6 +259,31 @@ public sealed class AgentsFacade
         return Lookup(idOrName);
     }
 
+    [ScriptApiDoc("Read recent messages by agent id or name. Requires read_agent. Examples: describe_api(domain='agents.history').")]
+    public AgentHistory History(string agent)
+    {
+        RequireTool(ToolNames.ReadAgent);
+        return ReadHistory(RequireHandle(agent));
+    }
+
+    [ScriptApiDoc("Read the same history by handle. Query the snapshot locally and return only relevant rows.")]
+    public AgentHistory History(AgentHandle agent)
+    {
+        RequireTool(ToolNames.ReadAgent);
+        return ReadHistory(agent);
+    }
+
+    private AgentHistory ReadHistory(AgentHandle agent)
+    {
+        var session = RequireSession(agent);
+        if (_caller is { } caller)
+        {
+            _supervisor.Links.Record(caller.Value, session.Agent.Id.Value, DateTimeOffset.UtcNow);
+        }
+
+        return AgentHistory.Capture(session);
+    }
+
     private static AgentInfo Info(AgentSession session) => new(
         session.Agent.Id,
         session.Agent.Name,

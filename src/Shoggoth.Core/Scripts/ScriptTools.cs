@@ -19,10 +19,11 @@ namespace Shoggoth.Core.Scripts;
 /// </summary>
 [Tool(
     ToolNames.AgentsApi,
-    "Run a C# script against the agents domain API (spawn/send/todo/kill/list). " +
+    "Run a C# script against the agents domain API (spawn/send/todo/kill/list/history). " +
     "Composes management actions in code instead of many tool calls: loops, conditions, " +
     "local variables. Injected: agents (AgentsFacade), Out (ScriptOutput for images). " +
-    "The return value becomes the tool text. Use describe_api to see the surface. " +
+    "Return text directly, e.g. return agents.History(\"W1\").Messages.LastOrDefault(m => m.Tool == \"read_file\")?.Content; " +
+    "For history queries and statistics see describe_api(domain='agents.history'). " +
     "Role hierarchy and tool policy are enforced by the runtime.")]
 public sealed class AgentsApiTool : ITool
 {
@@ -107,7 +108,7 @@ public sealed class DescribeApiTool : ITool
 
     public sealed class Args
     {
-        [ToolParameter("Domain name: agents.")]
+        [ToolParameter("agents for methods, agents.history for message queries and examples.")]
         public string Domain { get; set; } = FacadeDocs.AgentsDomain;
     }
 

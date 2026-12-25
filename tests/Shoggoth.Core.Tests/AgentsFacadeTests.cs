@@ -1,4 +1,5 @@
 using Shoggoth.Core.Agents;
+using Shoggoth.Core.Chat;
 using Shoggoth.Core.Events;
 using Shoggoth.Core.Llm;
 using Shoggoth.Core.Runtime;
@@ -56,6 +57,127 @@ public class AgentsFacadeTests : IDisposable
 
     private AgentsFacade Facade(AgentHandle caller) =>
         new(_supervisor, _todos, caller.Id);
+
+    [Fact]
+    public void History_MatchesByBatchPosition_AndDoesNotExposeLiveMessages()
+    {
+        var facade = Facade(Caller("director"));
+        var worker = Caller("worker");
+        var conversation = _supervisor.GetSession(worker.Id).Conversation;
+        var text = new string('x', 600) + "Timeout";
+        conversation.AddRange([
+            new ChatMessage
+            {
+                Id = 20, Role = ChatRole.Assistant, Reasoning = "private", PromptSnapshot = "private",
+                Usage = new LlmUsage(100, 8),
+                ToolCalls = [new ToolCall { Id = "dup", Name = "read_file" },
+                    new ToolCall { Id = "dup", Name = "custom_tool", ArgumentsJson = "private" }]
+            },
+            new ChatMessage { Id = 21, Role = ChatRole.Tool, ToolCallId = "dup", Content = "one" },
+            new ChatMessage
+            {
+                Id = 22, Role = ChatRole.Tool, ToolCallId = "dup", Content = text, DurationMs = 42,
+                Evidence = new MessageEvidence(1, CallOutcome.Timeout, text.Length, text.Length)
+            }
+        ]);
+
+        var history = facade.History("WORKER-caller");
+        Assert.Equal(history.Statistics(), facade.History(worker).Statistics());
+        conversation[^1].Content = "changed";
+        Assert.Equal(3, history.Messages.Count);
+        Assert.Equal(100, history.Messages[0].PromptTokens);
+        Assert.Equal(8, history.Messages[0].CompletionTokens);
+        Assert.Equal("read_file", history.Messages[1].Tool);
+        Assert.Null(history.Messages[1].Outcome);
+        var match = Assert.Single(history.Search("timeout"));
+        Assert.Equal("custom_tool", match.Tool);
+        Assert.Equal("Timeout", match.Outcome);
+        Assert.Equal(42, match.DurationMs);
+        Assert.Equal(text, history.Read(22));
+        Assert.Null(history.Read(19));
+        Assert.DoesNotContain(text, match.ToString());
+        Assert.DoesNotContain("private", System.Text.Json.JsonSerializer.Serialize(history));
+        Assert.Contains("toolResults=2 measured=1", history.Statistics());
+        Assert.Contains("custom_tool=1", history.Statistics());
+    }
+
+    [Fact]
+    public void History_WindowDoesNotPairOrphanWithEarlierCall()
+    {
+        var facade = Facade(Caller("director"));
+        var worker = Caller("worker");
+        var conversation = _supervisor.GetSession(worker.Id).Conversation;
+        conversation.Add(new ChatMessage
+        {
+            Id = 10, Role = ChatRole.Assistant, ToolCalls = [new ToolCall { Id = "id", Name = "shell" }]
+        });
+        conversation.Add(new ChatMessage { Id = 11, Role = ChatRole.Tool, ToolCallId = "id" });
+        for (var i = 1; i < EfficiencyHistory.Limit; i++)
+            conversation.Add(new ChatMessage { Id = 11 + i, Role = ChatRole.User });
+
+        var history = facade.History(worker);
+        Assert.True(history.HasEarlierMessages);
+        Assert.Equal(EfficiencyHistory.Limit, history.Messages.Count);
+        Assert.Null(history.Read(10));
+        Assert.Null(history.Messages[0].Tool);
+        Assert.Contains("?=1", history.Statistics());
+    }
+
+    [Fact]
+    public void History_RequiresReadAgent_ForBothOverloads()
+    {
+        var director = Caller("director");
+        _supervisor.GetSession(director.Id).Profile.DeniedTools = [ToolNames.ReadAgent];
+        var worker = Caller("worker");
+        var facade = Facade(director);
+        Assert.Throws<InvalidOperationException>(() => facade.History(worker));
+        Assert.Throws<InvalidOperationException>(() => facade.History("worker-caller"));
+    }
+
+    [Fact]
+    public async Task History_ToolRejectsWorkerAndRespectsDirectorPolicy()
+    {
+        var api = new AgentsApiTool(_supervisor, _todos);
+        var worker = Caller("worker");
+        var director = Caller("director");
+        _supervisor.GetSession(director.Id).Profile.DeniedTools = [ToolNames.ReadAgent];
+        const string query = """{"code":"return agents.History(\"worker-caller\");"}""";
+        var denied = await api.ExecuteAsync(query, new ToolContext { AgentId = director.Id });
+        Assert.StartsWith("Error:", denied);
+        Assert.Contains("read_agent", denied);
+        Assert.StartsWith("Error:", await api.ExecuteAsync(query, new ToolContext { AgentId = worker.Id }));
+    }
+
+    [Fact]
+    public async Task History_ExamplesFromDescribeApi_RunAsDirector_AndStayOutOfCompactIndex()
+    {
+        var director = Caller("director");
+        var worker = _supervisor.Spawn("worker", "W1", spawnedBy: director.Id);
+        _supervisor.GetSession(worker).Conversation.AddRange([
+            new ChatMessage { Id = 41, Role = ChatRole.Assistant, Usage = new LlmUsage(10, 7),
+                ToolCalls = [new ToolCall { Id = "a", Name = "read_file" }] },
+            new ChatMessage { Id = 42, Role = ChatRole.Tool, ToolCallId = "a", Content = "Timeout here" }
+        ]);
+        var context = new ToolContext { AgentId = director.Id };
+        var docs = await new DescribeApiTool().ExecuteAsync("""{"domain":"agents.history"}""", context);
+        var examples = docs.Split('\n').Where(line => line.StartsWith("return agents.History(")).ToArray();
+        Assert.DoesNotContain("return agents.History(", DomainApiIndex.Render(AgentRole.Director));
+        var api = new AgentsApiTool(_supervisor, _todos);
+        var results = new List<string>();
+        foreach (var code in examples)
+        {
+            var args = System.Text.Json.JsonSerializer.Serialize(new { code });
+            results.Add(await api.ExecuteAsync(args, context));
+        }
+
+        Assert.Equal(6, results.Count);
+        Assert.Contains("read_file=1", results[0]);
+        Assert.Contains("#42 Tool read_file", results[1]);
+        Assert.Equal("Timeout here", results[2]);
+        Assert.Equal("42", results[3]);
+        Assert.Equal("Timeout here", results[4]);
+        Assert.Equal("7", results[5]);
+    }
 
     [Fact]
     public async Task Spawn_DirectorCaller_CreatesWorker()
