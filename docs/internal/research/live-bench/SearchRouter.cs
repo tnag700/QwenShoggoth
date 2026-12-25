@@ -71,7 +71,7 @@ sealed class SearchRouter(CodeEvidence evidence, string root)
         return review + "\nСохрани установленные по коду имена из черновика. Граф может быть неполным.\n" + extra;
     }
 
-    async Task<string[]?> LinesAsync(string file, int line, CancellationToken token)
+    internal async Task<string[]?> LinesAsync(string file, int line, CancellationToken token)
     {
         if (line < 1 || file.Contains('\\') || file.Split('/').Contains("..")) return null;
         var path = Path.Combine(root, file);

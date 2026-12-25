@@ -46,9 +46,10 @@ sealed class CodeEvidence(IToolRegistry backend, ToolContext context) : ITool
     }
 
     // Only the question is available to retrieval. Never use the rubric or scenario ID.
-    public async Task<string> StartAsync(string question, CancellationToken token)
+    public async Task<string> StartAsync(string question, CancellationToken token, SeenSource? seen = null)
     {
         var evidence = new List<string> { await SearchAsync(question, "before", token) };
+        var snippets = "";
         var identifiers = Regex.Matches(question, @"[A-Za-z][A-Za-z0-9]+(?:[._][A-Za-z][A-Za-z0-9]+)*")
             .Select(m => m.Value).Where(n => n.Contains('_') || n.Any(char.IsUpper)).Distinct().Take(4);
         foreach (var id in identifiers)
@@ -59,6 +60,7 @@ sealed class CodeEvidence(IToolRegistry backend, ToolContext context) : ITool
                 : Path.GetFileNameWithoutExtension(id.EndsWith(".razor") ? id : id.Split('.').Last());
             var raw = await CallAsync("before", "cw_get_context",
                 new { project_path = root, symbol = name, wait_for_index = true, budget_tokens = 650 }, token);
+            if (seen != null) snippets += await seen.DeclarationAsync(name, raw, 1400 - snippets.Length, token);
             var locations = Hits(raw);
             evidence.Add(locations);
             var match = Regex.Match(locations, @"^(src/[^:\n]+):(\d+) ");
@@ -81,7 +83,7 @@ sealed class CodeEvidence(IToolRegistry backend, ToolContext context) : ITool
         var body = string.Join('\n', evidence.SelectMany(e => e.Split('\n')).Where(l => l.Length > 0).Distinct());
         if (body.Length == 0) Fallback = true;
         if (body.Length > 3400) body = body[..3400] + "\n[truncated]";
-        return "CodeWaymark. Статические ориентиры, возможны пропуски. Используй номера строк для проверки.\n" + body;
+        return "CodeWaymark. Статические ориентиры, возможны пропуски. Используй номера строк для проверки.\n" + body + snippets;
     }
 
     public async Task<string> ExecuteAsync(string argumentsJson, ToolContext _, CancellationToken token = default)
