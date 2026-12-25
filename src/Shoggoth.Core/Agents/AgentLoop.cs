@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
 using Shoggoth.Core.Chat;
 using Shoggoth.Core.Events;
 using Shoggoth.Core.Llm;
@@ -334,6 +335,21 @@ public sealed class AgentLoop
                         continue;
                     }
 
+                    // Сначала модель должна увидеть результат делегирования. Иначе при
+                    // ошибке спавна она уснёт без исполнителя или пропустит хвост батча.
+                    if (call.Name == TerminalTools.YieldUntilMessage
+                        && (request.Profile is null || toolCalls.Count != 1 || !HasEmptyArguments(call)))
+                    {
+                        batch.Add(new BatchResult
+                        {
+                            CallId = call.Id,
+                            CallName = call.Name,
+                            Result = "Error: yield_until_message requires a manager or director. Call it alone with {}.",
+                            Outcome = CallOutcome.InvalidArguments,
+                        });
+                        continue;
+                    }
+
                     // Плейсхолдер-ответ, чтобы разговор оставался well-formed
                     // (модель видит, что вызов маршрутизирован, а не повис).
                     // Добиваем ВСЕ оставшиеся вызовы батча (волна 2, P1-1):
@@ -596,6 +612,21 @@ public sealed class AgentLoop
         }
 
         yield return new AgentErrorEvent($"reached iteration limit ({request.MaxIterations})");
+    }
+
+    // Не подтверждаем ожидание с неподдерживаемым таймером или фильтром сообщений.
+    private static bool HasEmptyArguments(ToolCall call)
+    {
+        try
+        {
+            using var arguments = ToolArguments.Parse(call.ArgumentsJson);
+            return arguments.RootElement.ValueKind == JsonValueKind.Object
+                && !arguments.RootElement.EnumerateObject().Any();
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static bool StopsBatch(string name) =>

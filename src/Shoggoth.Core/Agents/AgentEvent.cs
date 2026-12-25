@@ -39,7 +39,7 @@ public sealed record ToolCallFinishedEvent(string Name, string Result, long? Dur
 public sealed record ToolOutputEvent(string CallId, string Chunk) : AgentEvent;
 
 /// <summary>
-/// Вызвана терминальная тулза (сейчас единственная — send_message).
+/// Вызвана терминальная тулза (отправка сообщения или тихое завершение хода).
 /// Цикл её не исполняет — маршрутизирует супервайзер (DESIGN.md §4.3).
 /// </summary>
 public sealed record TerminalToolCalledEvent(string Name, string ArgumentsJson) : AgentEvent;

@@ -29,7 +29,7 @@ else
     <div class="toolbar">
         <span class="badge state-@session.Agent.State"
               title="Состояние агента: Idle — простой; Running — идёт ход; Waiting — ждёт сообщений inbox; Dead — агент уничтожен">
-            @session.Agent.State
+            @(session.WaitingForMessage ? "Ждёт сообщения" : session.Agent.State.ToString())
         </span>
         @if (AgentEfficiencyReport.QueueFor(Projects, Slots, session) is { } wait)
         {

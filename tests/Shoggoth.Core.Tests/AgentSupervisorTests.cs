@@ -555,6 +555,106 @@ public class AgentSupervisorTests : IDisposable
     }
 
     [Fact]
+    public async Task YieldUntilMessage_ReleasesSingleSlot_ThenWorkerReportResumesManager()
+    {
+        var slots = new SlotManager(
+            [new ServerEndpoint { Id = "single", BaseUrl = "http://test/v1", MaxParallel = 1 }],
+            _ => _llm);
+        var supervisor = new AgentSupervisor(_tools, _events, slots);
+        supervisor.RegisterProfile(new AgentProfile { Id = "director" });
+        supervisor.RegisterProfile(new AgentProfile { Id = "lead", Role = AgentRole.Manager });
+        supervisor.RegisterProfile(new AgentProfile { Id = "worker" });
+        var director = supervisor.Spawn("director", "Director");
+        var manager = supervisor.Spawn("lead", "Manager", spawnedBy: director);
+        var worker = supervisor.Spawn("worker", "Worker", spawnedBy: manager);
+        var session = supervisor.GetSession(manager);
+        session.LastReport = "previous";
+        session.FinalAnswerToUser = true;
+        _llm.EnqueueToolCall(TerminalTools.YieldUntilMessage, "{}")
+            .EnqueueText("worker result")
+            .EnqueueText("verified result");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var yielded = await supervisor.RunTurnAsync(manager, timeout.Token);
+        Assert.Null(yielded.Error);
+        Assert.Null(yielded.FinalText);
+        Assert.Equal(TerminalTools.YieldUntilMessage, yielded.TerminalTool);
+        Assert.Contains(_llm.Requests.Single().Tools, t => t.Name == TerminalTools.YieldUntilMessage);
+        Assert.Equal("previous", session.LastReport);
+        Assert.Empty(supervisor.GetSession(director).Inbox);
+        Assert.Empty(slots.Usage.List());
+        Assert.Equal(AgentState.Idle, session.Agent.State);
+        Assert.True(session.WaitingForMessage);
+        var history = session.ConversationSnapshot();
+        Assert.Equal(history[^2].ToolCalls.Single().Id, history[^1].ToolCallId);
+
+        await supervisor.RunUntilIdleAsync(manager, timeout.Token);
+        Assert.Single(_llm.Requests);
+        await supervisor.RunTurnAsync(worker, timeout.Token);
+        await supervisor.RunUntilIdleAsync(manager, timeout.Token);
+        Assert.Equal(3, _llm.Requests.Count);
+        Assert.Contains(_llm.Requests[2].Messages, m => m.Content.Contains("worker result"));
+        Assert.Contains("verified result", Assert.Single(supervisor.GetSession(director).Inbox).Text);
+        Assert.False(session.WaitingForMessage);
+        Assert.Empty(slots.Usage.List());
+    }
+
+    [Fact]
+    public async Task YieldUntilMessage_DoesNotPromiseAnUnsupportedTimeout()
+    {
+        var id = _supervisor.Spawn("director", "Director");
+        _llm.EnqueueToolCall(TerminalTools.YieldUntilMessage, """{"timeout":5}""").EnqueueText("done");
+
+        var outcome = await _supervisor.RunTurnAsync(id);
+
+        Assert.Null(outcome.TerminalTool);
+        Assert.Equal("done", outcome.FinalText);
+        Assert.False(_supervisor.GetSession(id).WaitingForMessage);
+    }
+
+    [Fact]
+    public async Task YieldUntilMessage_IncomingDuringExit_DeliveredOnce()
+    {
+        var id = _supervisor.Spawn("director", "Dir");
+        _supervisor.Send(id, "start", wake: false);
+        _llm.EnqueueToolCall(TerminalTools.YieldUntilMessage, "{}").EnqueueText("received");
+        _supervisor.OnAgentEvent += (agent, ev) =>
+        {
+            if (ev is TerminalToolCalledEvent { Name: TerminalTools.YieldUntilMessage })
+                _supervisor.Send(agent, "arrived during yield", wake: false);
+        };
+
+        await _supervisor.RunUntilIdleAsync(id);
+        await _supervisor.RunUntilIdleAsync(id);
+
+        Assert.Equal(2, _llm.Requests.Count);
+        Assert.Single(_llm.Requests[1].Messages, m => m.Content.Contains("arrived during yield"));
+        Assert.Empty(_supervisor.GetSession(id).Inbox);
+    }
+
+    [Theory]
+    [InlineData(AgentRole.Worker, false)]
+    [InlineData(AgentRole.Manager, true)]
+    [InlineData(AgentRole.Director, true)]
+    public async Task YieldUntilMessage_Unauthorized_NotAdvertisedOrRouted(AgentRole role, bool denied)
+    {
+        _supervisor.RegisterProfile(new AgentProfile
+        {
+            Id = "custom",
+            Role = role,
+            DeniedTools = denied ? [TerminalTools.YieldUntilMessage] : [],
+        });
+        var id = _supervisor.Spawn("custom", "Agent");
+        _llm.EnqueueToolCall(TerminalTools.YieldUntilMessage, "{}").EnqueueText("done");
+
+        var outcome = await _supervisor.RunTurnAsync(id);
+
+        Assert.DoesNotContain(_llm.Requests[0].Tools, t => t.Name == TerminalTools.YieldUntilMessage);
+        Assert.Null(outcome.TerminalTool);
+        Assert.Equal("done", outcome.FinalText);
+    }
+
+    [Fact]
     public async Task SendMessage_RoutesToTargetInbox()
     {
         var alice = _supervisor.Spawn("worker", "Alice");

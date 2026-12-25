@@ -68,6 +68,22 @@ public sealed class AgentSession
     /// <summary>Ход идёт (гвард «один ход на агента», DESIGN.md §16.1).</summary>
     public bool Running => Volatile.Read(ref _running) != 0;
 
+    /// <summary>Последний ход явно уступил слот. История сохраняет этот признак и после рестарта.</summary>
+    public bool WaitingForMessage
+    {
+        get
+        {
+            if (Running || Agent.State != AgentState.Idle) return false;
+            lock (ConversationGate)
+            {
+                return Conversation.Count >= 2
+                    && Conversation[^1] is { Role: ChatRole.Tool, Evidence.Outcome: CallOutcome.Routed } result
+                    && Conversation[^2].ToolCalls is [{ Name: TerminalTools.YieldUntilMessage } call]
+                    && call.Id == result.ToolCallId;
+            }
+        }
+    }
+
     /// <summary>
     /// Атомарный вход в ход (Interlocked): второй конкурентный вызов получает false —
     /// гвард «один ход на агента» не check-then-act, а compare-and-swap.
@@ -277,7 +293,7 @@ public sealed class TurnOutcome
 
     public string? Error { get; set; }
 
-    /// <summary>Какая терминальная тулза вызвана (сейчас единственная — send_message).</summary>
+    /// <summary>Какая терминальная тулза завершила ход.</summary>
     public string? TerminalTool { get; set; }
 
     public string? TerminalArguments { get; set; }
@@ -1676,7 +1692,10 @@ public sealed class AgentSupervisor
                             case TerminalToolCalledEvent terminal:
                                 outcome.TerminalTool = terminal.Name;
                                 outcome.TerminalArguments = terminal.ArgumentsJson;
-                                _router.RouteTerminal(session, terminal);
+                                // При yield ничего не отправляем. Уже пришедшее сообщение
+                                // заберёт RunUntilIdleAsync после освобождения аренды.
+                                if (terminal.Name != TerminalTools.YieldUntilMessage)
+                                    _router.RouteTerminal(session, terminal);
                                 break;
                             case AgentErrorEvent error:
                                 outcome.Error ??= error.Message;
@@ -1752,7 +1771,8 @@ public sealed class AgentSupervisor
             // ещё не освобождена (finally ниже), и на сервере с MaxParallel=1
             // отдельный клиент компакции встал бы в очередь за этим же слотом
             // (дедлок до SlotWaitTimeout).
-            if (await _compactionCoordinator.MaybeCompactWithOutcomeAsync(session, linkedCts.Token, migrator)
+            if (outcome.TerminalTool != TerminalTools.YieldUntilMessage
+                && await _compactionCoordinator.MaybeCompactWithOutcomeAsync(session, linkedCts.Token, migrator)
                 == CompactionOutcome.Unknown)
                 turnWarning = AgentCompactionCoordinator.UnknownSummary;
 
@@ -3154,8 +3174,7 @@ public sealed class AgentSupervisor
             definitions.Add(definition);
         }
 
-        // Терминальные тулзы — примитивы коммуникации: рекламируются всегда,
-        // кроме явно запрещённых DeniedTools (AllowedTools их не фильтрует).
+        // Терминальные тулзы учитывают роль и DeniedTools, но не AllowedTools.
         foreach (var definition in TerminalTools.Definitions)
         {
             if (ToolPolicy.IsTerminalAllowed(profile, definition.Name))

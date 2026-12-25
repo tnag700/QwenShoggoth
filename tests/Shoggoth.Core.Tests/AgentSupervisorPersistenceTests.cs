@@ -206,6 +206,29 @@ public class AgentSupervisorPersistenceTests : IDisposable
     }
 
     [Fact]
+    public async Task RestoreSessions_YieldWaitsForInputAndResumesFromPersistedInbox()
+    {
+        var supervisor = WithDirector();
+        var id = supervisor.Spawn("director", "Director");
+        _llm.EnqueueToolCall(TerminalTools.YieldUntilMessage, "{}").EnqueueText("resumed");
+        await supervisor.RunTurnAsync(id);
+
+        var idle = WithDirector();
+        idle.RestoreSessions();
+        Assert.True(idle.GetSession(id).WaitingForMessage);
+        await idle.RunUntilIdleAsync(id);
+        Assert.Single(_llm.Requests);
+        idle.Send(id, "continue after restart", wake: false);
+
+        var resumed = WithDirector();
+        resumed.RestoreSessions();
+        await resumed.RunUntilIdleAsync(id);
+        Assert.Equal(2, _llm.Requests.Count);
+        Assert.Single(_llm.Requests[1].Messages, m => m.Content.Contains("continue after restart"));
+        Assert.False(resumed.GetSession(id).WaitingForMessage);
+    }
+
+    [Fact]
     public async Task RestoreSessions_RebuildsConversationAndState()
     {
         var supervisor = CreateSupervisor();

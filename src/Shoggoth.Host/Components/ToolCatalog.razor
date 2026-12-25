@@ -18,8 +18,8 @@
 <p class="muted">
     Каталог всех тулз и эффективный доступ по профилям. Клик по ✓/✗ — переключить доступ
     тулзы для роли (сохраняется сразу); ✓/✗ в шапке роли — разрешить/запретить всё.
-    Терминальные тулзы (*) — примитивы коммуникации: AllowedTools и stance их не фильтруют,
-    только DeniedTools. Клик по строке (имя/описание) — схема параметров.
+    Для терминальных тулз (*) действуют ограничения роли и DeniedTools.
+    Клик по строке (имя/описание) — схема параметров.
     Размер в байтах — JSON определений при прямой отправке через OpenAI API.
     Фактический размер для конкретного запроса виден в чате при наличии статистики.
 </p>
@@ -97,6 +97,11 @@
             </td>
             @foreach (var profile in Profiles)
             {
+                @if (tool.IsTerminal && !ToolPolicy.SupportsTerminal(profile, tool.Definition.Name))
+                {
+                    <td title="Недоступно для этой роли">—</td>
+                    continue;
+                }
                 var allowed = IsAllowed(tool, profile);
                 <td class="access-cell"
                     title="@(allowed ? "Запретить" : "Разрешить") «@tool.Definition.Name» для роли «@profile.Id»"

@@ -6,20 +6,30 @@ namespace Shoggoth.Core.Agents;
 /// <summary>
 /// Терминальные тулзы (DESIGN.md §4.3): завершают ход, слот снимается.
 /// Цикл их не исполняет — эмитит TerminalToolCalledEvent, а маршрутизирует
-/// супервайзер: send_message → inbox получателя. Чистовой текст хода (модель
-/// ответила без тулз) маршрутизирует начальству RouteFinalText
+/// супервайзер: send_message → inbox получателя, yield_until_message → выход без отправки.
+/// Чистовой текст хода (модель ответила без тулз) маршрутизирует начальству RouteFinalText
 /// (DIRECTOR_PROTOCOL, волна 1) — report_done/ask_director удалены.
 /// </summary>
 public static class TerminalTools
 {
     public const string SendMessage = ToolNames.SendMessage;
+    public const string YieldUntilMessage = ToolNames.YieldUntilMessage;
 
     public static bool IsTerminal(string name) =>
-        name == SendMessage;
+        name is SendMessage or YieldUntilMessage;
 
     /// <summary>Определения, рекламируемые модели помимо реестра тулз.</summary>
     public static IReadOnlyList<ToolDefinition> Definitions { get; } =
     [
+        new()
+        {
+            Name = YieldUntilMessage,
+            Description = "End this turn silently and release your slot. After delegating work, " +
+                          "use this alone when you have no independent action left. The next incoming " +
+                          "message (including a worker reply or failure) resumes you. Do not poll, " +
+                          "sleep or repeat the assignment. Once you have the result, report it in final text.",
+            ParametersJsonSchema = """{"type":"object","properties":{},"additionalProperties":false}""",
+        },
         new()
         {
             Name = SendMessage,

@@ -118,5 +118,6 @@ public static class ToolNames
     // report_done/ask_director удалены (DIRECTOR_PROTOCOL, волна 1): чистовой
     // текст хода маршрутизирует начальству RouteFinalText.
     public const string SendMessage = "send_message";
+    public const string YieldUntilMessage = "yield_until_message";
 
 }

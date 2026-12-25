@@ -783,6 +783,31 @@ public class AgentLoopTests
     }
 
     [Fact]
+    public async Task YieldUntilMessage_MixedBatch_RejectsYieldAndExecutesRemainingTool()
+    {
+        var client = new TwoCallLlmClient(
+            (0, "yield", TerminalTools.YieldUntilMessage, "{}"),
+            (1, "image", "stage", """{"n":1}"""));
+        var registry = new InMemoryToolRegistry();
+        registry.Register(new StageImageTool());
+        var conversation = new List<ChatMessage>();
+
+        var events = await CollectAsync(new AgentLoopRequest
+        {
+            Conversation = conversation,
+            Llm = client,
+            Profile = new AgentProfile { Id = "director" },
+            ToolRegistry = registry,
+            Tools = [new ToolDefinition { Name = "stage", Description = "test" }],
+            Context = NewContextWithStaging(),
+        });
+
+        Assert.DoesNotContain(events, e => e is TerminalToolCalledEvent);
+        Assert.Contains(conversation, m => m.ToolCallId == "yield" && m.Content.Contains("alone"));
+        Assert.Contains(conversation, m => m.Role == ChatRole.User && m.Attachments?.Count == 1);
+    }
+
+    [Fact]
     public async Task StagedImages_TerminalToolInBatch_NoInjection()
     {
         // Терминальная тулза в том же батче завершает ход — инжекта нет

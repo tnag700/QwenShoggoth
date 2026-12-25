@@ -7,8 +7,7 @@ namespace Shoggoth.Core.Tools;
 /// DeniedTools — чёрный список (применяется ПЕРЕД белым), AllowedTools — белый
 /// список, stance (<see cref="AgentProfile.EffectiveStance"/>) — дефолт для тулз без
 /// явного override. Терминальные тулзы — примитивы коммуникации: AllowedTools и stance
-/// их не фильтрует, только DeniedTools (send_message должен оставаться доступным
-/// даже роли «запретить всё» — иначе агент не сможет отчитаться).
+/// их не фильтруют. Учитываются роль и DeniedTools.
 /// </summary>
 public static class ToolPolicy
 {
@@ -32,12 +31,17 @@ public static class ToolPolicy
         return profile.EffectiveStance == ToolStance.Allow;
     }
 
+    /// <summary>Ограничение роли, которое нельзя снять настройками профиля.</summary>
+    public static bool SupportsTerminal(AgentProfile profile, string toolName) =>
+        toolName != ToolNames.YieldUntilMessage || profile.EffectiveRole is AgentRole.Manager or AgentRole.Director;
+
     /// <summary>
     /// Разрешена ли терминальная тулза профилю. Stance НЕ применяется: терминальные
-    /// тулзы — примитивы коммуникации, доступны по умолчанию (только DeniedTools).
+    /// тулзы учитывают DeniedTools. Тихое ожидание доступно только руководителям.
     /// </summary>
     public static bool IsTerminalAllowed(AgentProfile profile, string toolName) =>
-        !profile.DeniedTools.Contains(toolName, StringComparer.OrdinalIgnoreCase);
+        SupportsTerminal(profile, toolName)
+        && !profile.DeniedTools.Contains(toolName, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Переключение эффективного доступа тулзы (ROLE_TOOL_ACCESS §1): сетка — «умный
