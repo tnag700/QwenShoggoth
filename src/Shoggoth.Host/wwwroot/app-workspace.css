@@ -2336,6 +2336,8 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
    .ws-file-unpin: приглушённый, на hover красный. */
 .ws-node-close {
     flex-shrink: 0;
+    /* Единообразное положение: крестик прижат к правому краю шапки любой ноды. */
+    margin-left: auto;
     background: none;
     border: none;
     color: var(--muted);
@@ -2434,8 +2436,10 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
     height: 12px;
     border-radius: 50%;
     background-color: var(--muted);
-    background-image: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.5), transparent 45%);
-    box-shadow: inset -1px -2px 3px rgba(0, 0, 0, 0.35), 0 1px 3px rgba(0, 0, 0, 0.4);
+    /* Блик и затемнение края одним градиентом: inset-тень на каждой горошине
+       была paint-нагрузкой на плотной доске, градиент даёт тот же объём бесплатно. */
+    background-image: radial-gradient(circle at 35% 30%, #fff8, transparent 45%, #0004 80%);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
     transition: left 0.7s cubic-bezier(0.35, 0, 0.25, 1),
                 top 0.7s cubic-bezier(0.35, 0, 0.25, 1),
                 background-color 0.7s ease,
@@ -2478,8 +2482,7 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
 
 /* Классика: «В работе» чуть светится, остальные остаются плоскими. */
 .style-classic .pea-InProgress {
-    box-shadow: 0 0 6px color-mix(in srgb, var(--pea-glow) 45%, transparent),
-                inset -1px -2px 3px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--pea-glow) 45%, transparent);
 }
 
 .pea-Backlog { background-color: var(--muted); --pea-glow: var(--muted); }
@@ -2509,8 +2512,8 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
 /* ── KANBAN_VISIBILITY волна 5: стили ноды-доски ────────────────────────────
    База (classic) — .board-vessel/.board-pea выше. Класс style-* на аквариуме
    (BoardNode вешает `style-{BoardStyle}`) переопределяет внешний вид: ёмкость
-   (вода / мембрана / жёлоб), свечение горошин, кастики, морфинг блобов. Плавание
-   (transform) — board.js, читает data-board-style и подкручивает параметры. */
+   (вода / мембрана / жёлоб), свечение горошин, кастики. Плавание (transform) —
+   board.js, читает data-board-style и подкручивает параметры. */
 
 /* — Аквариум: глубоководный резервуар (вода, кастики, свечение пузырьков) — */
 /* --fill: уровень «воды» от числа карточек (BoardNode.FillFor, inline).
@@ -2605,8 +2608,7 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
 }
 
 .style-aquarium .board-pea {
-    box-shadow: 0 0 7px color-mix(in srgb, var(--pea-glow) 65%, transparent),
-                inset -1px -2px 3px rgba(0, 0, 0, 0.3);
+    box-shadow: 0 0 7px color-mix(in srgb, var(--pea-glow) 65%, transparent);
 }
 
 /* — Споры: органическая мембрана + дышащие блобы — */
@@ -2623,34 +2625,13 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
     box-shadow: inset 0 0 18px rgba(0, 0, 0, 0.5);
 }
 
-/* Блоб: морфинг border-radius (форма) + свечение. Дыхание squash&stretch
-   — board.js. --blob-delay / --blob-duration из BoardNode (хэш id):
-   блобы морфятся не в такт и с разной скоростью. */
+/* Ядро и подсветка запечены в градиент: морфинг border-radius и размытые
+   тени перерисовывались каждый кадр на всех горошинах сразу. «Дыхание»
+   осталось на transform из board.js (squash&stretch) — это дёшево. */
 .style-spores .board-pea {
-    animation: board-blob var(--blob-duration, 5s) ease-in-out var(--blob-delay, 0s) infinite;
-    box-shadow: 0 0 8px color-mix(in srgb, var(--pea-glow) 55%, transparent),
-                inset -1px -2px 3px rgba(0, 0, 0, 0.35);
-}
-
-/* Ядро споры (::before — ::after занят пульсом Review/Blocked). */
-.style-spores .board-pea::before {
-    content: '';
-    position: absolute;
-    left: 34%;
-    top: 32%;
-    width: 30%;
-    height: 30%;
-    border-radius: 50%;
-    background: color-mix(in srgb, var(--pea-glow) 85%, #fff);
-    box-shadow: 0 0 4px color-mix(in srgb, var(--pea-glow) 80%, transparent);
-    opacity: 0.85;
-    pointer-events: none;
-}
-
-@keyframes board-blob {
-    0%, 100% { border-radius: 62% 38% 58% 42% / 42% 62% 38% 58%; }
-    33% { border-radius: 38% 62% 42% 58% / 58% 42% 62% 38%; }
-    66% { border-radius: 55% 45% 52% 48% / 48% 55% 45% 52%; }
+    box-shadow: none;
+    background-image: radial-gradient(circle closest-side at 48% 46%,
+        #fffa, #fff6 30%, #fff3 32%, transparent 75%, #0004 115%);
 }
 
 /* — Бездна: тёмные жёлоба + биолюминесценция — */
@@ -2701,34 +2682,28 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
     to { background-position: 0 59px, 21px 88px; }
 }
 
-/* Биолюминесценция: пульс свечения у всех горошин, не только Review/Blocked.
-   Фаза — --pulse-delay из BoardNode. */
+/* На плотной доске широкие тени соседей перекрываются: ореол компактный.
+   Биолюминесценция — пульсацией прозрачности: opacity — compositor-свойство,
+   в отличие от анимации box-shadow, перерисовывавшей тень каждый кадр.
+   Фаза — --pulse-delay из BoardNode, горошины не синхронны. */
 .style-abyss .board-pea {
-    animation: board-abyss-glow 4s ease-in-out var(--pulse-delay, 0s) infinite;
+    box-shadow: 0 0 6px 2px var(--pea-glow);
+    animation: board-abyss-pulse 4s ease-in-out var(--pulse-delay, 0s) infinite;
 }
 
-@keyframes board-abyss-glow {
-    0%, 100% {
-        box-shadow: 0 0 10px color-mix(in srgb, var(--pea-glow) 55%, transparent),
-                    0 0 20px color-mix(in srgb, var(--pea-glow) 25%, transparent),
-                    inset -1px -2px 3px rgba(0, 0, 0, 0.4);
-    }
-    50% {
-        box-shadow: 0 0 16px color-mix(in srgb, var(--pea-glow) 90%, transparent),
-                    0 0 34px color-mix(in srgb, var(--pea-glow) 50%, transparent),
-                    inset -1px -2px 3px rgba(0, 0, 0, 0.4);
-    }
+@keyframes board-abyss-pulse {
+    0%, 100% { opacity: 0.72; }
+    50% { opacity: 1; }
 }
 
-/* prefers-reduced-motion (паритет с остальной канвой): каустика, морфинг
-   блобов и дрейф горошин — мгновенно/статично, пока не включён
+/* prefers-reduced-motion (паритет с остальной канвой): каустика, пульс
+   бездны и дрейф горошин — мгновенно/статично, пока не включён
    motion-override («игнорировать уменьшение движения»). */
 @media (prefers-reduced-motion: reduce) {
     html:not(.motion-override) .style-aquarium .board-vessel::after,
     html:not(.motion-override) .style-aquarium .board-bubble,
     html:not(.motion-override) .style-abyss .board-vessel::after,
     html:not(.motion-override) .style-abyss .board-pea,
-    html:not(.motion-override) .style-spores .board-pea,
     html:not(.motion-override) .pea-Review::after,
     html:not(.motion-override) .ws-task-chip-dot {
         animation: none;
@@ -2894,11 +2869,6 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
     background: linear-gradient(180deg, transparent, var(--warn), transparent);
     opacity: 0.7;
     pointer-events: none;
-}
-
-/* Кнопка «×» (скрыть ноду) — прижата вправо в шапке. */
-.ws-todo-close {
-    margin-left: auto;
 }
 
 /* Живой хвост лога: моноширинный, фикс-высота, скролл. */

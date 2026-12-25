@@ -48,9 +48,6 @@ public partial class UiSettings
     // и attention.js, и этот чекбокс).
     private int _notificationsMax = 10;
     private string _notificationsPosition = "top";
-    // Стиль отображения TODO-плана агента (T-5): «canvas» — нода на канвасе
-    // (дефолт), «panel» — панель (историческое поведение). UiPrefs.TodoStyle.
-    private string _todoStyle = "canvas";
     private bool _attentionSounds = true;
     private const string AttentionMuteKey = "shoggoth.attention-mute-v1";
     // ── Внимание (USER_ATTENTION волны 1–3) ──────────────────────────────

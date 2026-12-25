@@ -54,13 +54,6 @@
             Действует только на /agents/{id}/chat: /workspace всегда показывает
             полный ход агента (tool-вызовы — часть истории ноды).
         </p>
-        <div class="setting-row" title="Как показывать TODO-план агента (todo.json). «Окно» — отдельная нода на канвасе «Пространства» (тентакль с записной книжкой): висит рядом с агентом, при todo_write вспыхивает. «Панель» — панель над чатом/в карточке (историческое поведение). Бейдж «☑ TODO» и пункт меню «⋮ → TODO-план» уважают настройку.">
-            <span class="setting-label">TODO-план агента</span>
-            <select @bind="_todoStyle" @bind:after="PersistUiPrefs">
-                <option value="canvas">окно на канвасе (нода «тентакль с записной книжкой»)</option>
-                <option value="panel">панель (историческое поведение)</option>
-            </select>
-        </div>
     </div>
     <div class="panel">
         <h2>Пространство</h2>

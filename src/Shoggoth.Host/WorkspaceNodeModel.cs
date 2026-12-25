@@ -79,7 +79,6 @@ public sealed class WorkspaceNodeUi
     // скрыто, чтобы панель не занимала лишнего места.
     public bool PrioritiesExtraOpen;
     public bool MemoryOpen;
-    public bool TodoOpen;
     public bool FilesOpen;
     public bool ProcessesOpen;
     public bool EventsOpen;

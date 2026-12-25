@@ -24,7 +24,8 @@
                ParentId="@ParentId"
                AutoX="@AutoX"
                AutoY="@AutoY"
-               CssClass="ws-node ws-node-board">
+               CssClass="ws-node ws-node-board"
+               OnClose="OnClose">
     <Header>
         <span class="ws-node-title">📋 Канбан</span>
     </Header>
@@ -59,7 +60,7 @@
                        href="@($"/tasks/{pea.Id}")"
                        aria-label="@pea.Title"
                        data-task-id="@pea.Id"
-                       style="left:@(pea.X)px; top:@(pea.Y)px; width:@(pea.Size)px; height:@(pea.Size)px; --blob-delay:@pea.BlobDelay; --blob-duration:@pea.BlobDuration; --pulse-delay:@pea.PulseDelay"
+                       style="left:@(pea.X)px; top:@(pea.Y)px; width:@(pea.Size)px; height:@(pea.Size)px; --pulse-delay:@pea.PulseDelay"
                        title="@pea.Title"></a>
                 }
             </div>
@@ -72,6 +73,10 @@
     [Parameter] public string? ParentId { get; init; }
     [Parameter] public double AutoX { get; init; }
     [Parameter] public double AutoY { get; init; }
+
+    /// <summary>«✕» в шапке — скрыть ноду-доску (полный unmount). Обрабатывает
+    /// страница (HideAuxNode); возврат — тумблером «Канбан» в меню «⋮» агента.</summary>
+    [Parameter] public EventCallback OnClose { get; set; }
 
     /// <summary>Все карточки доски (снимок KanbanV2.List()).</summary>
     [Parameter] public IReadOnlyList<V2Card> Cards { get; set; } = [];
@@ -118,15 +123,14 @@
     ];
 
     /// <summary>Горошина: id задачи (= @key), тултип, статус, позиция, диаметр
-    /// по приоритету и задержки/длительность анимаций (фаза от хэша id, чтобы
-    /// блобы/пульс не были синхронизированы — CSS читает --blob-delay /
-    /// --blob-duration / --pulse-delay).</summary>
+    /// и задержка пульса (фаза от хэша id, чтобы пульсы не были синхронизированы —
+    /// CSS читает --pulse-delay).</summary>
     // X/Y — int: дробное double интерполировалось бы в Razor с разделителем
     // текущей культуры (в ru-RU запятая: «111,000…px») — CSS такое значение
     // отбрасывает и горошина падает на top/left:0.
     private sealed record Pea(
         int Id, string Title, CardStatus Status, int X, int Y,
-        int Size, string BlobDelay, string BlobDuration, string PulseDelay);
+        int Size, string PulseDelay);
 
     /// <summary>
     /// Позиции горошин. Сортировка по id — стабильный порядок в дереве: при
@@ -217,11 +221,8 @@
             var y = Math.Clamp(startY + row * rowH + (rowH - size) / 2 + jy,
                 HeaderH, AquariumH - size);
 
-            // Отрицательные задержки = разброс фаз (сборка строк вручную —
-            // без зависимости от текущей культуры при форматировании).
-            var blobDelay = "-" + (hash % 5) + "s";
-            var blobTenths = 40 + ((hash >> 6) % 31); // 4.0–7.0 с
-            var blobDuration = (blobTenths / 10) + "." + (blobTenths % 10) + "s";
+            // Отрицательная задержка = разброс фаз пульса (сборка строки
+            // вручную — без зависимости от текущей культуры при форматировании).
             var pulseTenths = (hash >> 5) % 24;
             var pulseDelay = "-" + (pulseTenths / 10) + "." + (pulseTenths % 10) + "s";
             yield return new Pea(
@@ -231,8 +232,6 @@
                 (int)Math.Round(x),
                 (int)Math.Round(y),
                 size,
-                blobDelay,
-                blobDuration,
                 pulseDelay);
         }
     }

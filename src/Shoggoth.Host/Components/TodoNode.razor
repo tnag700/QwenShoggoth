@@ -13,15 +13,14 @@
                FlowIn="@FlowIn"
                AutoX="@AutoX"
                AutoY="@AutoY"
-               CssClass="ws-node ws-node-todo">
+               CssClass="ws-node ws-node-todo"
+               OnClose="OnClose">
     <Header>
         <span class="ws-node-title">📓 TODO-план</span>
         @if (Todo is { Items.Count: > 0 })
         {
             <small class="muted">@Todo.DoneCount/@Todo.Items.Count</small>
         }
-        <button class="btn btn-icon ws-todo-close" title="Скрыть ноду (открыть снова — кнопка «☑ TODO» в шапке агента)"
-                @onclick="() => OnClose.InvokeAsync()" @onclick:stopPropagation="true">×</button>
     </Header>
     <Body>
         <AgentTodoPanel AgentId="@AgentId" ShowClose="false" />

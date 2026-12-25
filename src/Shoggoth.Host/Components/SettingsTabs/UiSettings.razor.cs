@@ -304,7 +304,6 @@ public partial class UiSettings
             _attentionStickerSize = Math.Clamp(prefs.AttentionStickerSize, 24, 160);
             _notificationsMax = Math.Clamp(prefs.NotificationsMax, 3, 50);
             _notificationsPosition = prefs.NotificationsPosition == "bottom" ? "bottom" : "top";
-            _todoStyle = prefs.TodoStyle == "panel" ? "panel" : "canvas";
             // Звук внимания: хранится инверсией (mute=true → звук выкл).
             // attention.js читает ключ через JSON.parse: сырое true/false →
             // boolean, любая кавычковая строка → truthy («заглушено»). Чекбокс
@@ -353,7 +352,6 @@ public partial class UiSettings
                     AttentionStickerSize = _attentionStickerSize,
                     NotificationsMax = _notificationsMax,
                     NotificationsPosition = _notificationsPosition,
-                    TodoStyle = _todoStyle,
                 }));
             await OnStatus.InvokeAsync("Настройка сохранена (этот браузер).");
         }

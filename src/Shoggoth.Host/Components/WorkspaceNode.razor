@@ -18,6 +18,11 @@
      style="left:@(Fmt(AutoX))px; top:@(Fmt(AutoY))px;@(ExtraStyle)">
     <div class="ws-node-header" @onclick:stopPropagation="@StopHeaderClicks">
         @Header
+        @if (OnClose.HasDelegate)
+        {
+            <button class="ws-node-close" aria-label="Закрыть ноду" title="Закрыть ноду"
+                    @onclick="() => OnClose.InvokeAsync()">✕</button>
+        }
     </div>
     @Body
     @if (Resizable)
@@ -72,6 +77,12 @@
     /// меню в хедере (нода агента). У «тихих» нод (файлы, браузер) не нужно.
     /// </summary>
     [Parameter] public bool StopHeaderClicks { get; set; }
+
+    /// <summary>Опциональный «✕» в шапке: если HasDelegate — рисуется кнопка
+    /// закрытия. Страница решает, как прятать ноду (полный unmount, а не
+    /// display:none). workspace.js не начинает драг от кнопки (pointerdown на
+    /// button/a/input игнорируется), поэтому клик доходит до @onclick.</summary>
+    [Parameter] public EventCallback OnClose { get; set; }
 
     /// <summary>Инвариантное форматирование координаты: AutoX/AutoY могут быть
     /// дробными ((a+b)/2 в авто-лейауте), интерполяция double с разделителем

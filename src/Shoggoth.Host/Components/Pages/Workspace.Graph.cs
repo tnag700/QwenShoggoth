@@ -146,7 +146,7 @@ public partial class Workspace
         // Нода TODO-плана (T-5, «тентакль с записной книжкой»): отдельная
         // сущность на канвасе рядом с агентом. Показ: у агента есть план
         // ИЛИ юзер открыл ноду вручную (ToggleTodoNode → TodoForced).
-        // Закрытие («×» в шапке ноды): HiddenTodoNodes — юзер спрятал ноду;
+        // Закрытие («×» в шапке ноды): _todoNodesHidden — юзер спрятал ноду;
         // кнопка «☑ TODO» в шапке агента скрывает/показывает (переоткрытие).
         // Ребро агент→todo рисует workspace.js по data-parent; flow-in
         // (агент→todo при todo_write) даёт пульс-вспышку при изменении плана.
@@ -173,7 +173,8 @@ public partial class Workspace
         // Нода закреплённых файлов — привязана к директору (или корню).
         var directorId = Supervisor.DirectorId?.Value
             ?? nodes.FirstOrDefault()?.Id;
-        if (Pinned.List().Count > 0 || directorId is not null)
+        if ((Pinned.List().Count > 0 || directorId is not null)
+            && !_hiddenAuxNodes.Contains("__files"))
         {
             nodes.Add(new WorkspaceNodeModel
             {
@@ -186,10 +187,12 @@ public partial class Workspace
 
         // KANBAN_VISIBILITY волна 3: нода-доска «аквариум» — канбан как
         // плавающие горошины. Проектный синглтон, креплён к директору (как
-        // 📌 файлы). По умолчанию видима ПОСТОЯННО (решение владельца
-        // 2026-12-19); событийная видимость с linger и конфиг «директор —
-        // постоянно / остальные — временно» — возможное развитие, не дефолт.
-        if (directorId is not null)
+        // 📌 файлы), видима ПОСТОЯННО (решение владельца 2026-12-19);
+        // событийная видимость с linger («у других агентов всплывает на
+        // короткий срок») — возможное развитие, не дефолт. Юзер может
+        // выключить вручную («×» в шапке или тумблер «Канбан» в меню «⋮») —
+        // тогда ноду не рендерим вовсе (_hiddenAuxNodes).
+        if (directorId is not null && !_hiddenAuxNodes.Contains("__board"))
         {
             nodes.Add(new WorkspaceNodeModel
             {
@@ -252,32 +255,37 @@ public partial class Workspace
     }
 
     /// <summary>
-    /// T-5: открыть/закрыть ноду TODO-плана агента на канвасе. Кнопка «☑ TODO»
-    /// в шапке агента управляет флагом принудительного открытия (TodoForced):
-    /// нода рисуется, если у агента ЕСТЬ план ИЛИ она открыта вручную. Если юзер
-    /// скрыл ноду («×» в шапке ноды) — кнопка переоткрывает её. Без плана
-    /// кнопка работает как тумблер (открыть/закрыть); при наличии плана нода
-    /// видна, пока её не скрыли «×» (план сам по себе держит ноду открытой).
+    /// T-5: тумблер ноды TODO-плана агента на канвасе. Нода рисуется, если у
+    /// агента ЕСТЬ план ИЛИ она открыта вручную. Кнопка — полный переключатель:
+    /// нода видима → скрыть; скрыта → показать (принудительно, чтобы рисовалась
+    /// и без плана). «×» в шапке ноды тоже скрывает.
     /// </summary>
     private void ToggleTodoNode(string agentId)
     {
-        if (_todoNodesHidden.Contains(agentId))
+        if (IsTodoNodeVisible(agentId))
         {
-            // Скрыта кнопкой «×» — переоткрываем.
-            _todoNodesHidden.Remove(agentId);
-            _todoNodesOpendown.Add(agentId);
-        }
-        else if (_todoNodesOpendown.Contains(agentId))
-        {
-            _todoNodesOpendown.Remove(agentId);
+            // Нода видима — скрываем.
+            _todoNodesHidden.Add(agentId);
         }
         else
         {
+            // Скрыта — показываем (принудительно, чтобы рисовалась и без плана).
+            _todoNodesHidden.Remove(agentId);
             _todoNodesOpendown.Add(agentId);
         }
 
         Rebuild();
         StateHasChanged();
+    }
+
+    /// <summary>Рисуется ли нода TODO агента на канвасе сейчас: есть план или
+    /// её открыли вручную, и её не скрыли. Нужно для статуса отображения ✓/✗
+    /// в меню «На канве».</summary>
+    private bool IsTodoNodeVisible(string agentId)
+    {
+        var hasTodo = Todos.Get(new AgentId(agentId)) is { Items.Count: > 0 };
+        return (hasTodo || _todoNodesOpendown.Contains(agentId))
+               && !_todoNodesHidden.Contains(agentId);
     }
 
     /// <summary>Т-5: скрыть ноду TODO («×» в шапке ноды). Открывается заново
@@ -286,6 +294,26 @@ public partial class Workspace
     {
         _todoNodesHidden.Add(agentId);
         _todoNodesOpendown.Remove(agentId);
+        Rebuild();
+        StateHasChanged();
+    }
+
+    /// <summary>Показать/скрыть синглтон-ноду канвы (Канбан «__board», Закреплённые
+    /// файлы «__files») — тумблер в меню «⋮» агент-ноды. Скрытая ноду не рендерится
+    /// вовсе (unmount), повторный клик возвращает её на канву.</summary>
+    private void ToggleAuxNode(string nodeId)
+    {
+        if (!_hiddenAuxNodes.Add(nodeId))
+            _hiddenAuxNodes.Remove(nodeId);
+        Rebuild();
+        StateHasChanged();
+    }
+
+    /// <summary>Скрыть синглтон-ноду канвы «×» в её шапке. Возврат — тумблером
+    /// в меню «⋮» агент-ноды.</summary>
+    private void HideAuxNode(string nodeId)
+    {
+        _hiddenAuxNodes.Add(nodeId);
         Rebuild();
         StateHasChanged();
     }

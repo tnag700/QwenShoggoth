@@ -140,6 +140,11 @@ public partial class Workspace
     /// </summary>
     private readonly HashSet<string> _todoNodesHidden = [];
 
+    /// <summary>Синглтон-ноды канвы («__board», «__files»), скрытые «×» в шапке
+    /// или тумблером в меню агента. Переживает Rebuild — нода не рисуется, пока
+    /// юзер её не вернёт (полный unmount, а не display:none).</summary>
+    private readonly HashSet<string> _hiddenAuxNodes = [];
+
     private List<WorkspaceNodeModel> Nodes = [];
     private CanvasRefresh? _streamRefresh;
     private ProjectContainer? _streamProject;
@@ -179,12 +184,6 @@ public partial class Workspace
     /// не рендерится.
     /// </summary>
     private bool InlineToolResults = true;
-
-    /// <summary>
-    /// Стиль отображения TODO (UiPrefs.TodoStyle): «canvas» — нода на канвасе
-    /// (дефолт), «panel» — панель над нодой (историческое поведение).
-    /// </summary>
-    private string TodoStyle = "canvas";
 
     /// <summary>
     /// Канбан-чип над нодой (UiPrefs.ShowTaskChip, KANBAN_VISIBILITY волна 1):
@@ -265,7 +264,6 @@ public partial class Workspace
                 var prefsJson = await JS.InvokeAsync<string?>("getItem", UiPrefs.StorageKey);
                 var prefs = UiPrefs.Parse(prefsJson);
                 ShowSignatures = prefs.ShowSignatures;
-                TodoStyle = prefs.TodoStyle == "panel" ? "panel" : "canvas";
                 HideWorkspaceTools = prefs.HideToolMessages; // вынос hide-tools и в workspace
                 InlineToolResults = prefs.InlineToolResults; // CHAT_VISUALS волна 2
                 ShowTaskChip = prefs.ShowTaskChip; // KANBAN_VISIBILITY волна 1

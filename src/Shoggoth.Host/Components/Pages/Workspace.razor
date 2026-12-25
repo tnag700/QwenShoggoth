@@ -32,7 +32,8 @@
                                ParentId="@node.ParentId"
                                AutoX="@node.AutoX"
                                AutoY="@node.AutoY"
-                               CssClass="ws-node ws-node-files">
+                               CssClass="ws-node ws-node-files"
+                               OnClose='() => HideAuxNode("__files")'>
                     <Header>
                         <span class="ws-node-title">📌 Закреплённые файлы</span>
                     </Header>
@@ -131,7 +132,8 @@
                            AutoX="@node.AutoX"
                            AutoY="@node.AutoY"
                            Cards="@(Board?.List() ?? [])"
-                           BoardStyle="@_boardStyle" />
+                           BoardStyle="@_boardStyle"
+                           OnClose='() => HideAuxNode("__board")' />
             }
             else
             {
@@ -143,14 +145,16 @@
                        HideWorkspaceTools="HideWorkspaceTools"
                        InlineToolResults="InlineToolResults"
                        ShowTaskChip="ShowTaskChip"
-                       TodoStyle="TodoStyle"
                        OnKillRequest="KillAgentAsync"
                        OnOpenBrowser="OpenBrowserOverlay"
                        OnOpenNodeSettings="OpenNodeSettings"
                        OnOpenProcessLog="OnProcessLog"
                        OnToggleTodoNode="ToggleTodoNode"
                        OnTogglePriorities="() => TogglePriorities(node.Id)"
-                       OnLoadOlder="() => LoadOlder(node.Id)" />
+                       OnLoadOlder="() => LoadOlder(node.Id)"
+                       OnToggleAuxNode="ToggleAuxNode"
+                       IsAuxNodeHidden="id => _hiddenAuxNodes.Contains(id)"
+                       IsTodoNodeVisible="IsTodoNodeVisible" />
             }
         }
         @* Панели «приоритеты» — НАД нодой, вне неё (компонент PrioritiesPanel). *@
