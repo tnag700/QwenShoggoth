@@ -1,0 +1,5 @@
+﻿id,seed,arm,draft_checks,original_checks,original_review_tokens,replay_checks,replay_ms,prompt,completion,cached,total
+impact,731,D,1 1 1 1 0,0 0 0 0 0,18762,1 1 1 0 1,10403,1874,2046,0,3920
+impact,731,E,1 1 1 1 0,0 0 0 0 0,9465,1 1 1 0 0,8580,1564,1787,0,3351
+impact,732,D,1 1 1 1 0,0 0 0 0 0,14263,1 1 1 0 0,9824,1707,2016,0,3723
+impact,732,E,1 1 1 1 0,0 0 0 0 0,10651,1 1 1 0 1,10152,1732,2057,0,3789
