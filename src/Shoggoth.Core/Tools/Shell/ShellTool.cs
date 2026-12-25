@@ -150,17 +150,9 @@ public sealed class ShellTool : ITool
     {
         // Живая консоль (TOOL_VISIBILITY волна 3): ReportOutput привязан
         // AgentLoop'ом к callId вызова — стримим вывод в UI по мере чтения.
-        ShellRunResult? result = null;
-        try
-        {
-            result = await _shell.RunAsync(
-                workDir, command, interpreter, timeout, cancellationToken,
-                context.ReportOutput, isBuild);
-        }
-        finally
-        {
-            if (isBuild) context.WorkerChecks?.RecordBuild(result, successExitCode);
-        }
+        var result = await _shell.RunAsync(
+            workDir, command, interpreter, timeout, cancellationToken,
+            context.ReportOutput, isBuild);
 
         if (result.TimedOut)
         {

@@ -1602,15 +1602,13 @@ public sealed class AgentSupervisor
                 BeginGeneration = trace.BeginGeneration
             };
 
-            // Пересборка запроса при компакции продолжает тот же ход.
-            var checks = session.Profile.EffectiveRole == AgentRole.Worker ? new WorkerTurnChecks() : null;
             var request = BuildLoopRequest(
                 session,
                 migrator,
                 string.IsNullOrWhiteSpace(turnLease.Endpoint.Model) ? null : turnLease.Endpoint.Model,
                 turnLease.ServerId,
                 turnLease.Endpoint.Vision, tools, gatewayCatalog, systemPrompt,
-                checks, RefreshPromptParts);
+                RefreshPromptParts);
 
             // После миграции — обновить атрибуцию хода (модель/слот подписей
             // сообщений) и записать фолбэк/LastServerId (та же анти-спам-логика,
@@ -1634,7 +1632,7 @@ public sealed class AgentSupervisor
                     string.IsNullOrWhiteSpace(turnLease.Endpoint.Model) ? null : turnLease.Endpoint.Model,
                     turnLease.ServerId,
                     turnLease.Endpoint.Vision, tools, gatewayCatalog, systemPrompt,
-                    checks, RefreshPromptParts);
+                    RefreshPromptParts);
                 request.OnEmptyRetry = trace.EmptyRetried;
                 request.OnToolMeasured = trace.ToolFinished;
             }
@@ -1794,8 +1792,7 @@ public sealed class AgentSupervisor
                     isUserTurn: !hasNonHumanSource,
                     // #136: результат текущего хода — для строки отправителя в блоке
                     // статуса (LastError обновится только в finally, после маршрутизации).
-                    senderDiagnostic: outcome.Error ?? turnWarning,
-                    workerChecks: checks);
+                    senderDiagnostic: outcome.Error ?? turnWarning);
 
                 // SLOT_LIFETIME: слот держим ТОЛЬКО когда ответ ушёл человеку, а
                 // отчитываться ещё есть кому (воркер/менеджер с живым спавнером) —
@@ -2966,7 +2963,6 @@ public sealed class AgentSupervisor
         IReadOnlyList<ToolDefinition> tools,
         string? gatewayCatalog,
         string? systemPrompt,
-        WorkerTurnChecks? checks,
         Func<IReadOnlyCollection<string>, AgentLoopPromptRefresh?>? refreshPrompt = null)
     {
         var agentId = session.Agent.Id;
@@ -2993,7 +2989,7 @@ public sealed class AgentSupervisor
             // Политика профиля применяется при исполнении тулз (H-1), а не
             // только при их рекламировании в промпте.
             Profile = session.Profile,
-            Context = CreateToolContext(session, checks),
+            Context = CreateToolContext(session),
             ToolOutputCaps = _toolLimits?.AutoCap,
             // ROSLYN.md волна 1: снапшот настроек Roslyn-диагностики (действует
             // со следующего хода — как ToolOutputCaps/Profile).
@@ -3048,13 +3044,12 @@ public sealed class AgentSupervisor
     /// картинок («глаза модели», TOOL_EXPANSION волна E). internal — шов для
     /// тестов дефолтного WorkDir (папка проекта как WorkDir агента по умолчанию).
     /// </summary>
-    internal ToolContext CreateToolContext(AgentSession session, WorkerTurnChecks? checks = null)
+    internal ToolContext CreateToolContext(AgentSession session)
     {
         var agentId = session.Agent.Id;
         var context = new ToolContext
         {
             AgentId = agentId,
-            WorkerChecks = checks,
             // Профиль агента — для фильтрации описаний тулз по политике доступа
             // (activate_shelf/индекс полок, issue #135).
             Profile = session.Profile,

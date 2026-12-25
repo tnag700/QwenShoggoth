@@ -8,8 +8,6 @@ using Shoggoth.Core.Runtime;
 using Shoggoth.Core.Slots;
 using Shoggoth.Core.Testing;
 using Shoggoth.Core.Tools;
-using Shoggoth.Core.Tools.Shell;
-using Shoggoth.Infrastructure.Shell;
 using Shoggoth.Infrastructure.Storage;
 using Xunit;
 
@@ -45,69 +43,6 @@ public class AgentSupervisorTests : IDisposable
             Name = "Director",
             SystemPrompt = "Ты — директор.",
         });
-    }
-
-    [Fact]
-    public async Task WorkerReport_IncludesObservedFailureDespiteClaim_OnlyForCurrentTurn()
-    {
-        if (!OperatingSystem.IsWindows()) return;
-
-        Directory.CreateDirectory(_root);
-        _tools.Register(new ShellTool(new ToolLimitsOptions(), new ShellService(), new DetachedProcessManager()));
-        var slots = new SlotManager(
-            [new ServerEndpoint { Id = "single", BaseUrl = "http://test/v1", MaxParallel = 1 }],
-            _ => _llm);
-        var supervisor = new AgentSupervisor(_tools, _events, slots, projectWorkDir: () => _root);
-        supervisor.RegisterProfile(new AgentProfile { Id = "lead", Role = AgentRole.Manager });
-        supervisor.RegisterProfile(new AgentProfile { Id = "worker" });
-        var manager = supervisor.Spawn("lead", "Manager");
-        var worker = supervisor.Spawn("worker", "Worker", spawnedBy: manager);
-        _llm.EnqueueToolCall("shell", """{"command":"echo private-output & exit /b 7","is_build":true}""")
-            .EnqueueToolCall("shell", """{"command":"echo retry","is_build":true}""")
-            .EnqueueText("Все тесты прошли")
-            .EnqueueText("Проверю")
-            .EnqueueToolCall("shell", """{"command":"echo PASS"}""")
-            .EnqueueText("Готово");
-
-        await supervisor.RunTurnAsync(worker);
-        Assert.Equal("Все тесты прошли", supervisor.GetSession(worker).LastReport);
-        var report = Assert.Single(supervisor.GetSession(manager).Inbox).Text;
-        Assert.Contains("exit=0 ×1", report);
-        Assert.Contains("FAIL ×1 (последний сбой exit=7)", report);
-        Assert.DoesNotContain("private-output", report);
-        await supervisor.RunUntilIdleAsync(manager);
-        Assert.Equal(4, _llm.Requests.Count);
-        Assert.Single(_llm.Requests.Last().Messages, m => m.Content.Contains("FAIL ×1"));
-
-        await supervisor.RunTurnAsync(worker);
-        var next = Assert.Single(supervisor.GetSession(manager).Inbox).Text;
-        Assert.Contains("UNKNOWN — нет данных", next);
-        Assert.DoesNotContain("FAIL", next);
-        Assert.DoesNotContain("exit=0", next);
-    }
-
-    [Fact]
-    public async Task WorkerChecks_OnlyReachReviewingParent_NotHumanOrManagerReport()
-    {
-        _supervisor.RegisterProfile(new AgentProfile { Id = "lead", Role = AgentRole.Manager });
-        var director = _supervisor.Spawn("director", "Director");
-        var worker = _supervisor.Spawn("worker", "Worker", spawnedBy: director);
-        var manager = _supervisor.Spawn("lead", "Manager", spawnedBy: director);
-        _llm.EnqueueText("Ответ человеку").EnqueueText("Отчёт").EnqueueText("Решение менеджера");
-
-        var session = _supervisor.GetSession(worker);
-        session.FinalAnswerToUser = true;
-        await _supervisor.RunTurnAsync(worker);
-        Assert.Equal("Ответ человеку", session.LastReport);
-        var inbox = _supervisor.GetSession(director).Inbox;
-        Assert.Empty(inbox);
-
-        _supervisor.Send(worker, "Проверь", "agent:" + director.Value, wake: false);
-        await _supervisor.RunTurnAsync(worker);
-        Assert.Contains("UNKNOWN — нет данных", Assert.Single(inbox).Text);
-        await _supervisor.RunTurnAsync(manager);
-        Assert.Equal(2, inbox.Count);
-        Assert.DoesNotContain("UNKNOWN", inbox.Last().Text);
     }
 
     [Fact]

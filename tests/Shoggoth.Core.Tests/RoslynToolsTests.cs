@@ -70,38 +70,6 @@ public sealed class RoslynToolsTests : IDisposable
 
     private static ToolContext Context() => new() { AgentId = AgentId.New() };
 
-    [Fact]
-    public async Task Diagnostics_PropagatesCancellation_WithoutConfirmingSuccess()
-    {
-        var tool = new RoslynDiagnosticsTool(_target, new ToolLimitsOptions());
-        var checks = new WorkerTurnChecks();
-        var context = new ToolContext { AgentId = AgentId.New(), WorkerChecks = checks };
-        using var stop = new CancellationTokenSource();
-        stop.Cancel();
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tool.ExecuteAsync("{}", context, stop.Token));
-        Assert.Contains("Roslyn (решение) UNKNOWN ×1", checks.Summary());
-    }
-
-    [Fact]
-    public async Task Diagnostics_TracksFileAndSolutionSeparately_AndMissingFileIsUnknown()
-    {
-        File.WriteAllText(Path.Combine(_root, "B.cs"), "class Broken { MissingType value; }");
-        var tool = new RoslynDiagnosticsTool(_target, new ToolLimitsOptions());
-        var checks = new WorkerTurnChecks();
-        var context = new ToolContext { AgentId = AgentId.New(), WorkerChecks = checks };
-
-        await tool.ExecuteAsync("""{"file_path":"A.cs"}""", context);
-        await tool.ExecuteAsync("""{"file_path":"missing.cs"}""", context);
-        await tool.ExecuteAsync("{}", context);
-
-        var summary = checks.Summary();
-        Assert.Contains("Roslyn (файл) PASS ×1, UNKNOWN ×1", summary);
-        Assert.Contains("Roslyn (решение) FAIL ×1", summary);
-        Assert.DoesNotContain("MissingType", summary);
-        Assert.DoesNotContain("missing.cs", summary);
-    }
-
     // ─────────────────────────── навигация/анализ ───────────────────────────
 
     [Fact]
