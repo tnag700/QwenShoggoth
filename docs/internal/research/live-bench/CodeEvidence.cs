@@ -19,7 +19,7 @@ sealed class CodeEvidence(IToolRegistry backend, ToolContext context) : ITool
         ParametersJsonSchema = """{"type":"object","properties":{"query":{"type":"string"},"file":{"type":"string"}},"required":["query"]}"""
     };
 
-    async Task<string> CallAsync(string phase, string name, object args, CancellationToken token)
+    internal async Task<string> CallAsync(string phase, string name, object args, CancellationToken token)
     {
         var clock = Stopwatch.StartNew();
         var input = JsonSerializer.Serialize(args);

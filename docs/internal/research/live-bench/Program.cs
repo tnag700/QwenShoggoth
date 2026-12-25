@@ -11,10 +11,17 @@ using Shoggoth.Core.Tools.Files;
 using Shoggoth.Core.Tools.Roslyn;
 using Shoggoth.Infrastructure.Llm;
 
+if (args is ["--audit-snippets", var checkout, var trials])
+{
+    await SnippetAudit.RunAsync(checkout, trials);
+    return;
+}
+
 var replay = args.Length == 4 && args[0] == "--review";
 var hintOnly = args.Length == 5 && args[4] == "--hint";
 var stable = args.Length == 5 && args[4] == "--stable";
-var automatic = stable || (args.Length == 5 && args[4] == "--auto");
+var redirect = args.Length == 5 && args[4] == "--redirect";
+var automatic = redirect || stable || (args.Length == 5 && args[4] == "--auto");
 if (args.Length != 4 && !hintOnly && !automatic)
     throw new ArgumentException("Expected paths to target checkout, MCP executable, cases.json and output directory. Or --review, trial directory, cases.json and output directory.");
 
@@ -69,6 +76,7 @@ for (int round = 0; round < (hintOnly ? 1 : 2); round++)
         {
             string[] sequences = ["ADE", "DEA", "EAD"];
             var sequence = sequences[i % 3];
+            if (redirect) sequence = sequence.Replace('E', 'G');
             order = (round == 0 ? sequence.AsEnumerable() : sequence.Reverse()).Select(c => c.ToString()).ToArray();
         }
         if (stable) order = ["F"];
@@ -110,7 +118,8 @@ async Task RunAsync(Scenario task, string arm, int seed, string path)
         """;
     using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(4));
     var timer = Stopwatch.StartNew();
-    var evidence = arm is "D" or "E" or "F" ? new CodeEvidence(registry, context) : null;
+    var evidence = arm is "D" or "E" or "F" or "G" ? new CodeEvidence(registry, context) : null;
+    var router = arm == "G" ? new SearchRouter(evidence!, root) : null;
     var brief = evidence == null ? null : await evidence.StartAsync(task.Question, deadline.Token);
     var trialRegistry = registry;
     ILlmClient client = llm;
@@ -123,7 +132,7 @@ async Task RunAsync(Scenario task, string arm, int seed, string path)
     {
         trialRegistry = new InMemoryToolRegistry();
         var guided = arm is "E" or "F" ? evidence : null;
-        var grep = new SourceTool(new GrepTool(limits), guided);
+        var grep = new SourceTool(new GrepTool(limits), guided, router);
         var read = new SourceTool(new ReadFileTool(limits), guided);
         trialRegistry.Register(grep);
         trialRegistry.Register(read);
@@ -181,6 +190,7 @@ async Task RunAsync(Scenario task, string arm, int seed, string path)
             }
         }
     }
+    long reviewMs = 0;
     string? draft = null, reviewNote = null;
     try
     {
@@ -191,9 +201,11 @@ async Task RunAsync(Scenario task, string arm, int seed, string path)
             reviewNote = await evidence.ReviewAsync(task.Question, deadline.Token);
             if (reviewNote != null && answer != null && failure == null && usage.Count < 12)
             {
+                var reviewClock = Stopwatch.StartNew();
                 draft = answer;
                 answer = null;
-                if (stable)
+                if (router != null) reviewNote = await router.WithSourceAsync(reviewNote, deadline.Token);
+                if (stable || router != null)
                 {
                     var editor = FinalReview(llm, model, seed, task.Question, draft, reviewNote);
                     await CollectAsync(editor);
@@ -205,6 +217,7 @@ async Task RunAsync(Scenario task, string arm, int seed, string path)
                     await CollectAsync(Request(true));
                     responses = conversation.Count(m => m.Role == ChatRole.Assistant);
                 }
+                reviewMs = reviewClock.ElapsedMilliseconds;
             }
         }
     }
@@ -218,7 +231,7 @@ async Task RunAsync(Scenario task, string arm, int seed, string path)
     }
     timer.Stop();
     var result = new { task.Id, arm, seed, model, ms = timer.ElapsedMilliseconds, responses,
-        usage, calls, results, answer, failure, brief, draft, reviewNote, evidence = evidence?.Events };
+        usage, calls, results, answer, failure, brief, draft, reviewNote, reviewMs, routes = router?.Decisions, evidence = evidence?.Events };
     await File.WriteAllTextAsync(path, JsonSerializer.Serialize(result, json));
     Console.WriteLine($" | {timer.Elapsed.TotalSeconds:F1}s | {answer?.Length} chars | {failure}");
     if (failure != null && usage.Count == 0) throw new InvalidOperationException(failure);

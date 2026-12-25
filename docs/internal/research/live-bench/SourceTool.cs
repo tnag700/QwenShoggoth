@@ -5,7 +5,7 @@ using Shoggoth.Core.Tools.Files;
 
 // The built-in grep also scans generated .codewaymark cards unless the glob is scoped.
 // Use identical file boundaries for the control and both treatments.
-sealed class SourceTool(ITool inner, CodeEvidence? guided) : ITool
+sealed class SourceTool(ITool inner, CodeEvidence? guided, SearchRouter? router = null) : ITool
 {
     public ToolDefinition Definition => inner.Definition;
     int count;
@@ -27,6 +27,11 @@ sealed class SourceTool(ITool inner, CodeEvidence? guided) : ITool
             return await inner.ExecuteAsync(argumentsJson, context, token);
         }
         var pattern = args["include"]?.GetValue<string>()?.Replace('\\', '/').Trim() ?? "";
+        if (router != null && args["pattern"]?.GetValue<string>() is { Length: > 0 } query)
+        {
+            var snippets = await router.SearchAsync(query, pattern, token);
+            if (snippets != null) return snippets;
+        }
         if (InSources(pattern)) return await inner.ExecuteAsync(argumentsJson, context, token);
         if (pattern.Length == 0) pattern = "*";
         if (!pattern.Contains('/')) pattern = "**/" + pattern;
