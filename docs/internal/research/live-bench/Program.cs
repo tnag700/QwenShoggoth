@@ -22,7 +22,8 @@ var hintOnly = args.Length == 5 && args[4] == "--hint";
 var stable = args.Length == 5 && args[4] == "--stable";
 var redirect = args.Length == 5 && args[4] == "--redirect";
 var remember = args.Length == 5 && args[4] == "--seen";
-var automatic = remember || redirect || stable || (args.Length == 5 && args[4] == "--auto");
+var isolated = args.Length == 5 && args[4] == "--isolated";
+var automatic = isolated || remember || redirect || stable || (args.Length == 5 && args[4] == "--auto");
 if (args.Length != 4 && !hintOnly && !automatic)
     throw new ArgumentException("Expected paths to target checkout, MCP executable, cases.json and output directory. Or --review, trial directory, cases.json and output directory.");
 
@@ -77,6 +78,7 @@ for (int round = 0; round < (hintOnly ? 1 : 2); round++)
         {
             string[] sequences = ["ADE", "DEA", "EAD"];
             var sequence = sequences[i % 3];
+            if (isolated) sequence = sequence.Replace('E', 'I');
             if (redirect || remember) sequence = sequence.Replace('E', remember ? 'H' : 'G');
             order = (round == 0 ? sequence.AsEnumerable() : sequence.Reverse()).Select(c => c.ToString()).ToArray();
         }
@@ -119,7 +121,7 @@ async Task RunAsync(Scenario task, string arm, int seed, string path)
         """;
     using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(4));
     var timer = Stopwatch.StartNew();
-    var evidence = arm is "D" or "E" or "F" or "G" or "H" ? new CodeEvidence(registry, context) : null;
+    var evidence = arm is "D" or "E" or "F" or "G" or "H" or "I" ? new CodeEvidence(registry, context) : null;
     var router = arm is "G" or "H" ? new SearchRouter(evidence!, root) : null;
     var seen = arm == "H" ? new SeenSource(evidence!, router!, root, limits.AutoCap.ThresholdChars) : null;
     var brief = evidence == null ? null : await evidence.StartAsync(task.Question, deadline.Token, seen);
@@ -207,7 +209,7 @@ async Task RunAsync(Scenario task, string arm, int seed, string path)
                 draft = answer;
                 answer = null;
                 if (router != null) reviewNote = await router.WithSourceAsync(reviewNote, deadline.Token);
-                if (stable || router != null)
+                if (stable || router != null || arm == "I")
                 {
                     var material = seen != null && draft.Contains("<tool_call>")
                         ? "Черновой ответ отсутствует. Запрос инструмента не доказывает его исполнение."
