@@ -1,0 +1,202 @@
+@implements IDisposable
+@using Shoggoth.Core.Agents
+@using Shoggoth.Core.Runtime
+@using Shoggoth.Core.Slots
+@inject LiveHub Hub
+@inject SlotManager Slots
+
+@* Живой стрим текущего хода: размышления + печатающийся ответ + статус тулза.
+   Вынесен из AgentNode и AgentChat (было ДВЕ копии разметки — расходились).
+   Ключевое отличие от «стрим внутри ноды/страницы»: компонент сам подписан на
+   Hub.StreamChanged и перерисовывает ТОЛЬКО себя. Тик стрима больше не будит
+   страницу (Hub.CanvasChanged удалён из LiveHub) — раньше каждый токен пересбирал
+   весь граф и копировал разговоры всех нод. Троттлинг реpaint'а адаптивный:
+   интервал плавает внутри [ThrottleMin, ThrottleMax] по времени рендера (EMA) —
+   страница передаёт диапазон ноды или чата из UiPrefs (Настройки → Интерфейс →
+   Производительность интерфейса). *@
+@{
+    var live = Hub.GetStream(Session.Agent.Id);
+    var liveTool = Hub.GetCurrentTool(Session.Agent.Id);
+}
+@if (live is { } stream && (stream.Content.Length > 0 || stream.Reasoning.Length > 0))
+{
+    <div class="chat-message role-assistant streaming" style="@AccentStyle">
+        @if (ShowSignatures && LiveSignature is { } liveSig)
+        {
+            <div class="chat-signature role-assistant"
+                 title="Профиль, модель и слот, которые генерируют ответ прямо сейчас">
+                @liveSig
+            </div>
+        }
+        @if (stream.Reasoning.Length > 0)
+        {
+            <details class="reasoning" open="@(stream.Content.Length == 0)">
+                <summary>Думает…</summary>
+                <pre>@stream.Reasoning</pre>
+            </details>
+        }
+        <div class="chat-content markdown">
+            @((MarkupString)AgentMarkdown.Render(stream.Content))
+            @* Курсор — только пока текст реально печатается: если исполняется
+               тулз, модель уже не генерирует (фазы хода — пузыри разделены). *@
+            @if (liveTool is null)
+            {
+                <span class="cursor">▍</span>
+            }
+        </div>
+    </div>
+}
+@if (liveTool is { } tool && !HideTools)
+{
+    @* Живой статус тулза (TOOL_VISIBILITY волна 3): терминальный пузырёк —
+       команда, живой вывод (чанки ToolOutputEvent), таймер от старта. На
+       завершении результат приходит в историю разговора, статус снимается. *@
+    <div class="chat-message role-tool streaming-tool"
+         title="Тулз исполняется прямо сейчас — по завершении результат появится в разговоре">
+        <div class="tool-live-head">
+            <span class="tool-running">→ @tool.Name</span>
+            <span class="muted tool-live-timer">@FormatElapsed(tool.StartedAt)</span>
+            <span class="muted">выполняется…</span>
+        </div>
+        @if (!string.IsNullOrWhiteSpace(tool.ArgumentsJson))
+        {
+            <pre class="tool-live-args">@ToolCallText.UnescapeForDisplay(tool.ArgumentsJson)</pre>
+        }
+        @if (tool.Output.Length > 0)
+        {
+            <pre class="tool-live-output">@tool.Output</pre>
+        }
+    </div>
+}
+@if (ShowEmpty && live is null && liveTool is null)
+{
+    <p class="muted ws-empty">Пусто.</p>
+}
+
+@code {
+    [Parameter, EditorRequired] public AgentSession Session { get; set; } = default!;
+    [Parameter] public string? AccentStyle { get; set; }
+    [Parameter] public bool ShowSignatures { get; set; }
+    /// <summary>Скрывать живой статус тулза (режим «без инструментов»). В ноде
+    /// /workspace не передаётся — там тулзы часть истории ноды; в отдельном чате
+    /// AgentChat передаёт hideToolMessages.</summary>
+    [Parameter] public bool HideTools { get; set; }
+    /// <summary>Показывать «Пусто.» когда нет ни истории, ни стрима (страница
+    /// передаёт count своей истории).</summary>
+    [Parameter] public bool ShowEmpty { get; set; }
+    /// <summary>Профайлер чата (AgentChat): замерить время рендера стрима.</summary>
+    [Parameter] public Action<System.Diagnostics.Stopwatch>? OnRender { get; set; }
+
+    /// <summary>
+    /// Адаптивный троттлинг (мс): интервал реpaint'а плавает внутри [ThrottleMin,
+    /// ThrottleMax] по времени рендера (EMA) — быстрый рендер → Min (чаще),
+    /// тяжёлый → Max (реже). Страница передаёт диапазон ноды (/workspace) или
+    /// чата (/agents/…/chat) из UiPrefs. Жёсткий пол 100 мс — частота StreamChanged
+    /// у LiveHub (ниже событий всё равно не приходит).
+    /// </summary>
+    [Parameter] public int ThrottleMin { get; set; } = 250;
+    [Parameter] public int ThrottleMax { get; set; } = 250;
+
+    // Адаптивный троттлинг: мутабельный интервал (CanvasRefresh берёт интервал в
+    // конструкторе и не умеет плавать). EMA времени рендера → интервал в [min,max].
+    // volatile: OnStream приходит из фонового потока LiveHub-таймера, AdaptInterval
+    // пишется на sync-контексте (InvokeAsync) — нужна видимость между потоками.
+    // Гонка «два потока оба прошли порог → двойной repaint» безвредна (троттлинг
+    // приблизительный, лишний StateHasChanged не вреден).
+    private volatile int _currentIntervalMs;
+    private volatile int _lastRepaintMs;
+    private double _renderEmaMs;
+    private bool _disposed;
+    // Секундомер полного цикла реpaint'а: стартует в Repaint (перед
+    // StateHasChanged), останавливается в OnAfterRender. StateHasChanged лишь
+    // СТАВИТ компонент в очередь рендера и сразу возвращается — мерять время
+    // вокруг него бессмысленно (получалась константа ~микросекунды, EMA
+    // стремилась к нулю и интервал прижимался к Min). Полный цикл
+    // StateHasChanged → OnAfterRender = постановка в очередь + BuildRenderTree
+    // + diff + применение — то, что реально стоит реpaint'а.
+    private System.Diagnostics.Stopwatch? _renderWatch;
+
+    protected override void OnInitialized()
+    {
+        _currentIntervalMs = Math.Max(100, Math.Min(ThrottleMin, ThrottleMax));
+        Hub.StreamChanged += OnStream;
+    }
+
+    private void OnStream(AgentId id)
+    {
+        if (id != Session.Agent.Id || _disposed) return;
+        var now = Environment.TickCount;  // int: wrap ~24.9 дней, разницы корректны
+        if (now - _lastRepaintMs < _currentIntervalMs) return;  // троттлинг
+        _lastRepaintMs = now;
+        Repaint();
+    }
+
+    private void Repaint() => InvokeAsync(() =>
+    {
+        if (_disposed) return;
+        _renderWatch = System.Diagnostics.Stopwatch.StartNew();
+        StateHasChanged();
+    });
+
+    /// <summary>Конец цикла рендера: секундомер, запущенный в Repaint, меряет
+    /// ЗДЕСЬ полный реpaint (очередь + BuildRenderTree + diff + применение), а не
+    /// стоимость постановки в очередь. Отсюда адаптивный интервал и честное время
+    /// для профайлера (NoteRender больше не показывает ~0 мс на каждый тик).</summary>
+    protected override void OnAfterRender(bool firstRender)
+    {
+        base.OnAfterRender(firstRender);
+        var sw = _renderWatch;
+        if (sw is null) return;
+        _renderWatch = null;
+        sw.Stop();
+        OnRender?.Invoke(sw);
+        AdaptInterval(sw.Elapsed.TotalMilliseconds);
+    }
+
+    /// <summary>EMA времени рендера → интервал в [min, max]: рендер <=2 мс → min
+    /// (самый отзывчивый), >=10 мс → max (экономный), между — линейно. EMA (0.8/0.2)
+    /// сглаживает всплески, чтобы интервал не дёргался от одного тяжёлого кадра.</summary>
+    private void AdaptInterval(double renderMs)
+    {
+        _renderEmaMs = _renderEmaMs <= 0 ? renderMs : _renderEmaMs * 0.8 + renderMs * 0.2;
+        var lo = Math.Max(100, Math.Min(ThrottleMin, ThrottleMax));
+        var hi = Math.Max(lo, Math.Max(ThrottleMin, ThrottleMax));
+        var factor = Math.Clamp((_renderEmaMs - 2.0) / 8.0, 0.0, 1.0);
+        _currentIntervalMs = (int)(lo + (hi - lo) * factor);
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        Hub.StreamChanged -= OnStream;
+    }
+
+    /// <summary>
+    /// Подпись живого стрима: профиль + слот/модель текущего хода. LastServerId —
+    /// реально использованный endpoint; модель — из конфигурации серверов (в самом
+    /// сообщении их ещё нет — оно генерируется).
+    /// </summary>
+    private string? LiveSignature
+    {
+        get
+        {
+            if (Session.LastServerId is not { } serverId)
+            {
+                return null;
+            }
+
+            var model = Slots.Endpoints.FirstOrDefault(e => e.Id == serverId)?.Model;
+            return ChatStyle.AssistantSignature(Session.Agent.ProfileId, model, serverId);
+        }
+    }
+
+    /// <summary>
+    /// Таймер живого тулза: секунды от старта. Обновляется на перерисовках стрима
+    /// (StreamChanged ~100 мс) — для молчаливых тулз тикает по другим событиям хода.
+    /// </summary>
+    private static string FormatElapsed(DateTimeOffset startedAt)
+    {
+        var seconds = (DateTimeOffset.UtcNow - startedAt).TotalSeconds;
+        return $"{Math.Max(0, seconds):0.0}s";
+    }
+}

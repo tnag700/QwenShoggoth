@@ -174,4 +174,50 @@ public class UiPrefsTests
         Assert.Contains("\"NotificationsMax\":10", json);
         Assert.Contains("\"NotificationsPosition\":\"bottom\"", json);
     }
+
+    // — Адаптивный троттлинг стрима: NodeStreamThrottle* / ChatStreamThrottle* —
+
+    [Theory]
+    [InlineData(200, 600, 100, 400)]
+    [InlineData(100, 1000, 150, 350)]
+    [InlineData(300, 300, 250, 250)]
+    public void RoundTrip_ThrottleFields(int nodeMin, int nodeMax, int chatMin, int chatMax)
+    {
+        var original = new UiPrefs.Prefs
+        {
+            NodeStreamThrottleMin = nodeMin,
+            NodeStreamThrottleMax = nodeMax,
+            ChatStreamThrottleMin = chatMin,
+            ChatStreamThrottleMax = chatMax,
+        };
+
+        var parsed = UiPrefs.Parse(UiPrefs.Serialize(original));
+
+        Assert.Equal(nodeMin, parsed.NodeStreamThrottleMin);
+        Assert.Equal(nodeMax, parsed.NodeStreamThrottleMax);
+        Assert.Equal(chatMin, parsed.ChatStreamThrottleMin);
+        Assert.Equal(chatMax, parsed.ChatStreamThrottleMax);
+    }
+
+    [Fact]
+    public void Parse_ThrottleDefaults()
+    {
+        // Дефолты должны совпадать с полями UiPrefs.Prefs и начальными значениями
+        // в UiSettings (иначе при первом открытии настроек ползунры «прыгают»).
+        var prefs = UiPrefs.Parse(null);
+        Assert.Equal(200, prefs.NodeStreamThrottleMin);
+        Assert.Equal(600, prefs.NodeStreamThrottleMax);
+        Assert.Equal(100, prefs.ChatStreamThrottleMin);
+        Assert.Equal(400, prefs.ChatStreamThrottleMax);
+    }
+
+    [Fact]
+    public void Serialize_ThrottleFieldNames()
+    {
+        // Имена полей PascalCase — UiSettings/Workspace/AgentChat читают их из
+        // того же ключа (UiPrefs.StorageKey); camelCase-политика сломала бы молча.
+        var json = UiPrefs.Serialize(new UiPrefs.Prefs { NodeStreamThrottleMin = 250 });
+        Assert.Contains("\"NodeStreamThrottleMin\":250", json);
+        Assert.Contains("\"ChatStreamThrottleMax\":400", json);
+    }
 }

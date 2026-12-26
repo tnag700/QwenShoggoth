@@ -989,6 +989,9 @@ textarea { resize: vertical; min-height: 60px; }
 }
 
 .chat-log {
+    /* Контекст позиционирования для observeHistory: root.offsetTop .chat-history
+       внутри него меряется относительно этого (волна D — оконная история). */
+    position: relative;
     height: 62vh;
     overflow-y: auto;
     background: var(--panel);
@@ -999,6 +1002,22 @@ textarea { resize: vertical; min-height: 60px; }
     flex-direction: column;
     gap: 10px;
 }
+
+/* Оконная история (волна D): ChatHistory монтирует ~20 сообщений вокруг
+   скролла. flex-колонка с gap, унаследованным от лога (.chat-log/.ws-node-body);
+   overflow-anchor: none — якорный скролл ведёт observeHistory по своему якорю
+   (иначе браузерный anchor спорит со сдвигом окна). :empty — без gap от пустой
+   истории в flex-контейнере. */
+.chat-history {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: inherit;
+    position: relative;
+    overflow-anchor: none;
+}
+
+.chat-history:empty { display: none; }
 
 /* Страница чата растягивается на весь экран: лог забирает всё оставшееся
    место (тот же паттерн, что у workspace — .content:has(.ws-canvas)). Без
@@ -1015,6 +1034,9 @@ textarea { resize: vertical; min-height: 60px; }
 }
 
 .content:has(.chat-log) {
+    /* При ширине до 900px shell становится колонкой. Не даём истории
+       растянуть flex-элемент и перенести прокрутку с лога на страницу. */
+    min-height: 0;
     display: flex;
     flex-direction: column;
 }
@@ -1704,5 +1726,36 @@ a.notif-text:hover { color: var(--accent); text-decoration: underline; }
 .attention-size-row input[type="range"] {
     width: 220px;
     accent-color: var(--accent);
+}
+
+/* BoundedSlider: слайдер + связанное числовое поле (ограниченное значение).
+   Тянем слайдер — поле едет; вписываем число — слайдер едет; clamp в [Min,Max]. */
+.bounded-slider {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.bounded-slider .bs-label {
+    color: var(--text);
+}
+
+.bounded-slider .bs-range {
+    width: 160px;
+    accent-color: var(--accent);
+}
+
+.bounded-slider .bs-number {
+    width: 64px;
+    padding: 2px 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+}
+
+.bounded-slider .bs-unit {
+    color: var(--muted);
 }
 

@@ -1,0 +1,46 @@
+@implements IDisposable
+@using Shoggoth.Core.Agents
+@inject LiveHub Hub
+
+@* Счётчик символов/с (рядом с селектором сервера в чате агента). Маленький
+   компонент, сам подписанный на Hub.StreamChanged и перерисовывающий ТОЛЬКО
+   себя: скорость обновляется на каждый токен, а страница чата на тики стрима
+   не перерисовывается (в этом смысл AgentStream + удаления CanvasChanged).
+   Inline в AgentChat бейдж замерзал бы во время чистого стрима. Исчезает,
+   когда генерации нет (тулз, простой, конец хода) — GetGenerationRate → null;
+   на конце хода страницу перерисовывает Hub.Changed, и компонент как её ребёнок
+   перерисовывается вместе с ней. *@
+@if (Hub.GetGenerationRate(AgentId) is { } rate)
+{
+    <span class="badge badge-rate"
+          title="Скорость генерации: ≈ @rate.CharsPerSecond.ToString("0") симв/с за последние 3 секунды (честный счётчик символов — точное число токенов сервер сообщает только в конце генерации)">
+        ⚡ @rate.CharsPerSecond.ToString("0") симв/с
+    </span>
+}
+
+@code {
+    [Parameter, EditorRequired] public AgentId AgentId { get; set; }
+
+    private bool _disposed;
+
+    protected override void OnInitialized() => Hub.StreamChanged += OnStream;
+
+    private void OnStream(AgentId id)
+    {
+        if (id != AgentId || _disposed) return;
+        _ = InvokeAsync(() =>
+        {
+            // D-20: гонка с Dispose между проверкой выше и выполнением —
+            // поздний рендер на disposed-компоненте не должен становиться
+            // unobserved-исключением (тот же guard, что в AgentStream.Repaint).
+            if (_disposed) return;
+            StateHasChanged();
+        });
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        Hub.StreamChanged -= OnStream;
+    }
+}

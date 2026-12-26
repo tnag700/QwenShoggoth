@@ -132,6 +132,11 @@ public partial class AgentChat
     private DotNetObjectReference<AgentChat>? _selfRef;
     private ElementReference _pasteAttachedTo;
 
+    // Оконная история (волна D): ссылка на ChatHistory, чтобы RepeatPanel мог
+    // центрировать окно на сообщении перед подсветкой (flashMessage по id не
+    // найдёт сообщение вне текущего ~20-сообщенческого окна).
+    private ChatHistory? _chatHistory;
+
     // Файлы агента (UI_PLAN §B4).
     private string? filesRoot;
     private IReadOnlyList<string> fileList = [];
@@ -187,7 +192,7 @@ public partial class AgentChat
     // CHAT_VISUALS волна 4: профайлер чата — «чат тормозит, что именно».
     // Браузерная сторона (DOM-узлы скроллера, longtasks) — из chatProfiler.stats
     // (scroll.js); серверная (Hub-события, время рендера) — NoteRender в
-    // RefreshAsync/RepaintAsync.
+    // RefreshAsync и в AgentStream (через OnRender).
     private bool profilerOpen;
     private int _hubEvents;
     private long _lastRenderMs;
@@ -271,6 +276,10 @@ public partial class AgentChat
     private UiPrefs.Prefs _prefs = new();
     private bool ShowSignatures => _prefs.ShowSignatures;
     private bool hideToolMessages => _prefs.HideToolMessages;
+    // Адаптивный троттлинг стрима чата (волна «троттлинг-диапазон»): диапазон из
+    // UiPrefs, AgentStream плавает интервалом реpaint'а внутри него по EMA рендера.
+    private int chatStreamThrottleMin => _prefs.ChatStreamThrottleMin;
+    private int chatStreamThrottleMax => _prefs.ChatStreamThrottleMax;
 
     // Статусная строка: отчёты о действиях (скопировано/сохранено).
     private string statusText = "";
@@ -316,7 +325,6 @@ public partial class AgentChat
         }
 
         Hub.Changed += OnChanged;
-        Hub.StreamChanged += OnStreamChanged;
         Slots.EnabledChanged += OnEnabledChanged;
     }
 
@@ -335,8 +343,10 @@ public partial class AgentChat
         // быть пересоздан (session null↔не null) — вешаем на новый.
         await AttachPasteAsync();
 
-        // T-13: восстановление позиции скролла при первой загрузке.
-        if (firstRender)
+        // T-13: восстановление позиции скролла при первой загрузке. Но если
+        // пришли с целью диагностики (выше _jumpPending уже отфлешен к цели) —
+        // НЕ восстанавливаем старую позицию: она затрёт прыжок к цели.
+        if (firstRender && !TargetCurrent())
         {
             await RestoreScrollPosition();
         }

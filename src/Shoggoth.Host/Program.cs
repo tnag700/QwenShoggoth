@@ -60,6 +60,16 @@ catch
 
 var builder = WebApplication.CreateBuilder(args);
 
+// HTTP 431 (Request Header Fields Too Large): куки браузер хранит на домен
+// localhost БЕЗ учёта порта — после десятка dev-приложений в заголовке Cookie
+// копится десяток чужих кук, и запрос к любому порту localhost упирается в
+// дефолтный лимит Kestrel на размер заголовков. Для локалхост-приложения
+// поднимаем лимиты (клиент-лечение — почистить куки localhost в браузере).
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestHeadersTotalSize = 128 * 1024;
+});
+
 // Enum'ы строками в JSON API.
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(

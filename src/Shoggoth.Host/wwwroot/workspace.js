@@ -132,6 +132,12 @@
     // Экономный режим (SQUIRM_ECO_KEY): кап ~30 fps физики squirm — те же 33 мс,
     // что у пыли (BG_MIN_FRAME_MS): органичное медленное движение не требует 60.
     const SQUIRM_ECO_MIN_FRAME_MS = 33;
+    // Геометрический каллинг щупальцев: запас (ЭКРАННЫХ px) вокруг bbox ребра —
+    // если цепочка точек + якоря (с этим запасом) не пересекает видимый world-
+    // прямоугольник, физику на кадр пропускаем. Запас укрывает толщину щупальца
+    // (основание ~6 px) и качание средних звеньев, чтобы частично видимое ребро
+    // не замирало. Делится на scale — запас постоянен в ЭКРАННЫХ пикселях.
+    const SQUIRM_CULL_MARGIN = 32;
 
     // Щупальце: кубическая Безье. Управляющие точки оттягиваются от якоря по
     // направлению «центр своей ноды → центр чужой», поэтому кривая органична
@@ -257,7 +263,7 @@
         loadSquirmEco();
         loadBg();
         loadSep();
-        applyMotionOverride();
+        applyMotionSettings();
         applyBg();
         applySaved();
         // Реестр «уже видимых» нод: детект спавна (detectSpawns) срабатывает
@@ -454,7 +460,9 @@
         // драге/ресайзе обновляем только якоря, SVG не пересоздаём.
         // prefers-reduced-motion: статичные сужающиеся щупальца.
         if (style.live) {
-            if (prefersReducedMotion()) {
+            // Единый motion-флаг (applyMotionSettings): анимации выключены или
+            // reduced-motion — статичные щупальца вместо физики.
+            if (container && container.hasAttribute('data-motion-off')) {
                 stopSquirm();
                 renderStaticSquirm(style);
             } else {
@@ -546,8 +554,8 @@
         }
     }
 
-    function prefersReducedMotion() {
-        if (ignoreReducedMotion()) return false;
+    function prefersReducedMotion(override = ignoreReducedMotion()) {
+        if (override) return false;
         return !!(window.matchMedia &&
             window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     }
@@ -556,9 +564,19 @@
     // .ws-node--spawn). Класс на <html> включает оверрайд там
     // (html:not(.motion-override)) — ставим при init, опция читается
     // из localStorage, навигация на страницу = свежий init.
-    function applyMotionOverride() {
-        document.documentElement.classList.toggle(
-            'motion-override', ignoreReducedMotion());
+    //
+    // Единый motion-флаг канвы: data-motion-off = «анимации выключены»
+    // (ANIM_KEY) ИЛИ системное reduced-motion (без оверрайда). Щупальца
+    // (drawEdges) и горошины доски (board.js читает атрибут с канвы) смотрят
+    // на него — вместо своего поллинга localStorage/matchMedia. Обновляется
+    // setAnimEnabled, сменой reduced-motion и storage-событием (вкладки).
+    function applyMotionSettings() {
+        const override = ignoreReducedMotion();
+        document.documentElement.classList.toggle('motion-override', override);
+        if (container) {
+            container.toggleAttribute('data-motion-off',
+                !state.animEnabled || prefersReducedMotion(override));
+        }
     }
 
     // Дифф: желаемые рёбра (тот же обход, что в статичном drawEdges:
@@ -663,6 +681,15 @@
                 }
             }
         }
+        // Ссылки на элементы нод для updatePulses (вместо скана nodes() каждый кадр).
+        // Элементы стабильны: Blazor обновляет data-flow-in на месте (оболочка .ws-node
+        // не размонтируется виртуализацией), поэтому ссылки валидны между вызовами
+        // syncSquirm. У flow-рёбер (filled=false) нет parentId/childId — updatePulses
+        // их и так пропускает.
+        state.liveEdges.forEach(sim => {
+            sim.parent = sim.parentId ? byId[sim.parentId] : null;
+            sim.child = sim.childId ? byId[sim.childId] : null;
+        });
         ensureSquirmLoop();
     }
 
@@ -708,6 +735,7 @@
             energy: 0,     // 0..1 — подхлёст физики на время импульса
             ax: from.x, ay: from.y, // якоря (цели для концов цепочки)
             bx: to.x, by: to.y,
+            culled: false, // геометрический каллинг: вне экрана — физику пропускаем (stepSquirm)
             birth: null,   // { start, dur, fx, fy, tx, ty } — выдвигание при рождении
             phase: Math.random() * Math.PI * 2, // у каждого щупальца свой ритм
         };
@@ -716,7 +744,38 @@
     function stepSquirm(dt, now) {
         const t = now * 0.001;
         const dt2 = dt * dt;
+        // Видимый world-прямоугольник (экран → мир через панораму/зум) — считаем
+        // ОДИН раз на кадр для геометрического каллинга всех рёбер.
+        const scale = state.scale || 1;
+        const cw = container ? container.clientWidth : 0;
+        const ch = container ? container.clientHeight : 0;
+        const vLeft = -state.ox / scale;
+        const vTop = -state.oy / scale;
+        const vRight = (cw - state.ox) / scale;
+        const vBottom = (ch - state.oy) / scale;
+        const margin = SQUIRM_CULL_MARGIN / scale;
         state.liveEdges.forEach(sim => {
+            // Геометрический каллинг: пересекает ли ребро экран? Кривая лежит в
+            // выпуклой оболочке цепочки точек (Catmull-Rom проходит через точки),
+            // поэтому bbox точек + якорей с запасом — ОЦЕНКА СЗАДИ: bbox вне
+            // экрана — путь точно вне. Вне экрана — пропускаем физику (путь
+            // остаётся как есть; при возврате в кадр Верле дотянет цепочку к
+            // якорям). sim.culled читает updatePulses (не рисуем комету за кадром).
+            let minX = sim.ax, maxX = sim.ax, minY = sim.ay, maxY = sim.ay;
+            if (sim.bx < minX) minX = sim.bx; else if (sim.bx > maxX) maxX = sim.bx;
+            if (sim.by < minY) minY = sim.by; else if (sim.by > maxY) maxY = sim.by;
+            const pts = sim.pts;
+            for (let i = 0; i < pts.length; i++) {
+                const p = pts[i];
+                if (p.x < minX) minX = p.x; else if (p.x > maxX) maxX = p.x;
+                if (p.y < minY) minY = p.y; else if (p.y > maxY) maxY = p.y;
+            }
+            if (maxX + margin < vLeft || minX - margin > vRight ||
+                maxY + margin < vTop || minY - margin > vBottom) {
+                sim.culled = true;
+                return;
+            }
+            sim.culled = false;
             // Рождение: якорь ребёнка плавно выдвигается от родителя к цели
             // (ease-out). Концы цепочки прибиты к якорям ниже — щупальце
             // «выползает» из родителя, физика тянет средние звенья за ними.
@@ -732,7 +791,6 @@
                     sim.by = sim.birth.fy + (sim.birth.ty - sim.birth.fy) * e;
                 }
             }
-            const pts = sim.pts;
             const n = pts.length;
             const dx = sim.bx - sim.ax;
             const dy = sim.by - sim.ay;
@@ -933,13 +991,15 @@
 
     function updatePulses() {
         const now = Date.now();
-        const byId = {};
-        nodes().forEach(n => { byId[n.dataset.agentId] = n; });
+        // Ссылки на ноды проставляет syncSquirm (sim.parent/sim.child) — скан
+        // nodes() каждый кадр не нужен. isConnected страхует от удалённых нод
+        // (ссылки обновит следующий syncSquirm); нет ссылки (ребро только что
+        // создано) — ребро пропускаем.
         state.liveEdges.forEach(sim => {
             if (!sim.filled || !sim.parentId) return;
-            const child = byId[sim.childId];
-            const parent = byId[sim.parentId];
-            if (!child || !parent) return;
+            const child = sim.child;
+            const parent = sim.parent;
+            if (!child || !parent || !child.isConnected || !parent.isConnected) return;
             const downTs = latestTsCached(child, sim.parentId);
             const upTs = latestTsCached(parent, sim.childId);
             let newPulse = null;
@@ -963,7 +1023,7 @@
                     if (sim.comet) sim.comet.style.display = 'none';
                 } else {
                     sim.energy = 1 - p;
-                    renderComet(sim, p);
+                    if (!sim.culled) renderComet(sim, p); // за экраном комету не рисуем
                 }
             }
         });
@@ -1119,6 +1179,7 @@
         const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
         const onChange = () => {
             if (container && container.isConnected) {
+                applyMotionSettings();
                 drawEdges();
                 // Фон-сцена: «уменьшение движения» включили/выключили —
                 // статичный кадр ↔ живая анимация (startBgLoop сам решает).
@@ -1128,6 +1189,14 @@
         };
         if (mq.addEventListener) mq.addEventListener('change', onChange);
         else if (mq.addListener) mq.addListener(onChange);
+        // Межвкладочная синхронизация: опции анимаций/reduced-motion сменили
+        // в другой вкладке (storage срабатывает только в «чужих») — перечитываем
+        // и применяем. key===null — storage.clear(), грузим всё.
+        window.addEventListener('storage', event => {
+            if (event.key !== ANIM_KEY && event.key !== UI_PREFS_KEY && event.key !== null) return;
+            loadAnim();
+            onChange();
+        });
     }
 
     function pos(node) {
@@ -3131,10 +3200,18 @@
             }
         },
         // Анимации рождения/смерти нод (WORKSPACE_AESTHETICS волна 2): вкл/
-        // выкл. Пишет localStorage; на канве действует со следующего спавна/
-        // смерти (текущие анимации не прерываем).
+        // выкл. Пишет localStorage; спавн/смерть нод действуют со следующего
+        // события (текущие CSS-анимации не прерываем), а рёбра-щупальца
+        // перерисовываются сразу (единый motion-флаг data-motion-off).
         setAnimEnabled(enabled) {
             state.animEnabled = !!enabled;
+            // Единый motion-флаг: обновить data-motion-off канвы и перерисовать
+            // рёбра (squirm: физика ↔ статика) — как при смене reduced-motion.
+            // Без канвы (страница настроек) — no-op.
+            if (container && container.isConnected) {
+                applyMotionSettings();
+                drawEdges();
+            }
             try {
                 localStorage.setItem(ANIM_KEY, state.animEnabled ? '1' : '0');
             } catch {
@@ -3329,3 +3406,36 @@
         },
     };
 })();
+
+// Виртуализация нод канвы (волна C): тело ноды монтируется/размонтируется по
+// видимости — на большом канвасе DOM и рендер-стоимость пропорциональны видимым
+// нодам, а не всем. Оболочка (.ws-node) остаётся всегда (раскладка + рёбра
+// workspace.js), у агента композер и его очередь загрузок живут в AgentBody
+// мимо этого флага. Монтируем сразу (при зуме граница пересекает ноду несколько
+// раз за жест — выгрузка уже видимого тела откладывается на 400 мс, чтобы быстрый
+// пан не дёргал mount/unmount). rootMargin 160 px — запас, чтобы Blazor успел
+// прислать тело до появления ноды в окне. Координаты после pan/zoom учитывает
+// браузер (transform на .ws-world).
+window.observeWorkspaceNode = function (node, owner) {
+    if (!node?.isConnected) return { disconnect() {} };
+    let timer;
+    let visible = false;
+    function setVisible(next) {
+        if (!node.isConnected || visible === next) return;
+        visible = next;
+        owner.invokeMethodAsync('SetVisible', next)
+            .catch(error => { if (node.isConnected) console.warn(error); });
+    }
+    const observer = new IntersectionObserver(entries => {
+        clearTimeout(timer);
+        if (entries.at(-1).isIntersecting) setVisible(true);
+        else if (visible) timer = setTimeout(() => setVisible(false), 400);
+    }, { root: node.closest('.ws-canvas'), rootMargin: '160px' });
+    observer.observe(node);
+    return {
+        disconnect() {
+            clearTimeout(timer);
+            observer.disconnect();
+        }
+    };
+};

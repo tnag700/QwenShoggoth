@@ -136,7 +136,7 @@ else
             @if (!string.IsNullOrWhiteSpace(Message.Content))
             {
                 <div class="chat-content markdown">
-                    @((MarkupString)AgentMarkdown.Render(Message.Content))
+                    @Markdown()
                 </div>
             }
             @* MULTIMODAL (волна 2): вложения-картинки. Ссылка на data-эндпоинт
@@ -514,7 +514,30 @@ else
             ? $"← результат ({Message.ToolCallId})"
             : $"← {call.Name} · {ToolResult.Label(status)}";
 
-    /// <summary>Скролл к сообщению + короткая подсветка (cross-link вызов↔результат).</summary>
-    private async Task FlashAsync(int messageId) =>
-        await JS.InvokeVoidAsync("flashMessage", $"msg-{messageId}");
+    /// <summary>Скролл к сообщению + короткая подсветка (cross-link вызов↔результат).
+    /// Внутри окна ChatHistory — через него (центрирует окно + instant-скролл);
+    /// вне окна (History null) — прямой flashMessage.</summary>
+    private Task FlashAsync(int messageId)
+    {
+        if (History is null) return JS.InvokeVoidAsync("flashMessage", $"msg-{messageId}").AsTask();
+        History.Flash(messageId);
+        return Task.CompletedTask;
+    }
+
+    // Кэш Markdown: рендер только при смене контента (окно ChatHistory перерисует
+    // строки при прокрутке — повторный render одинакового текста не нужен).
+    private string? _source;
+    private MarkupString _html;
+
+    private MarkupString Markdown()
+    {
+        if (_source != Message.Content)
+        {
+            _html = (MarkupString)AgentMarkdown.Render(Message.Content);
+            _source = Message.Content;
+        }
+        return _html;
+    }
+
+    [CascadingParameter] private ChatHistory? History { get; set; }
 }

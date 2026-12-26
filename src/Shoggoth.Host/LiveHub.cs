@@ -35,8 +35,6 @@ public sealed class LiveHub : IDisposable
     private bool _disposed;
     private readonly ProjectRegistry? _projects;
     private readonly TimeProvider _clock = TimeProvider.System;
-    private ProjectContainer? _attachedProject;
-    public event Action<ProjectContainer>? CanvasChanged;
     private AgentSupervisor? _supervisor;
     private Shoggoth.Core.BoardV2.V2KanbanService? _kanbanV2;
     private TodoService? _todos;
@@ -111,7 +109,6 @@ public sealed class LiveHub : IDisposable
     {
         lock (_gate)
         {
-            _attachedProject = container;
             Attach(container?.Supervisor, container?.Todos, container?.KanbanV2);
 
             // Смена проекта: буферы старого проекта чистим (id агентов
@@ -357,7 +354,6 @@ public sealed class LiveHub : IDisposable
     {
         if (state.Notifications is not null) return state.Notifications;
         CanvasRefresh? source = null;
-        var owner = _attachedProject;
         source = new CanvasRefresh(StreamThrottle, () =>
         {
             lock (_gate)
@@ -365,7 +361,6 @@ public sealed class LiveHub : IDisposable
                 if (_disposed || _streams.GetValueOrDefault(id)?.Notifications != source) return;
             }
             SafeEvents.Invoke(StreamChanged, id);
-            if (owner is not null) SafeEvents.Invoke(CanvasChanged, owner);
         }, _clock);
         return state.Notifications = source;
     }

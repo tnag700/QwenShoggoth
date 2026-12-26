@@ -1,0 +1,60 @@
+@* Переиспользуемый контрол «слайдер + связанное числовое поле» (ограниченное
+   значение). Слайдер и число связаны двусторонне: тянем слайдер — поле
+   обновляется, вписываем число — слайдер едет. Значение зажато в [Min, Max]
+   (и притянуто к шагу Step от Min) — дикую цифру не поставить. Нужен там, где
+   юзер задаёт ограниченное число (диапазоны троттлинга и т.п.), чтобы не
+   повторять разметку range+number каждый раз. *@
+<div class="bounded-slider">
+    @if (Label is not null)
+    {
+        <span class="bs-label" title="@(Tooltip ?? Label)">@Label</span>
+    }
+    <input type="range" class="bs-range" min="@Min" max="@Max" step="@Step"
+           value="@Value" @oninput="OnRange" aria-label="@(Label ?? Unit)" />
+    <input type="number" class="bs-number" min="@Min" max="@Max" step="@Step"
+           value="@Value" @onchange="OnNumber" aria-label="@(Label ?? Unit)" />
+    @if (Unit is not null)
+    {
+        <span class="bs-unit">@Unit</span>
+    }
+</div>
+
+@code {
+    /// <summary>Текущее значение (двусторонняя привязка через ValueChanged).</summary>
+    [Parameter] public int Value { get; set; }
+    [Parameter] public EventCallback<int> ValueChanged { get; set; }
+
+    /// <summary>Жёсткая нижняя граница — значение не опустится ниже.</summary>
+    [Parameter] public int Min { get; set; } = 0;
+
+    /// <summary>Жёсткая верхняя граница.</summary>
+    [Parameter] public int Max { get; set; } = 100;
+
+    /// <summary>Шаг (гранулярность); значение притягивается к сетке Min + k*Step.</summary>
+    [Parameter] public int Step { get; set; } = 1;
+
+    [Parameter] public string? Label { get; set; }
+    [Parameter] public string? Unit { get; set; }
+    [Parameter] public string? Tooltip { get; set; }
+
+    private Task OnRange(ChangeEventArgs e) => SetClamped(e.Value);
+
+    // Числовое поле — на @onchange (commit по blur/Enter), а не @oninput:
+    // по-символьный clamp при вводе «5000» дёргал бы поле на «100» посреди набора.
+    private Task OnNumber(ChangeEventArgs e) => SetClamped(e.Value);
+
+    private async Task SetClamped(object? raw)
+    {
+        var s = raw?.ToString() ?? "";
+        if (!int.TryParse(s, out var v)) return;
+        v = Math.Clamp(v, Min, Max);
+        if (Step > 1)
+        {
+            v = Min + (int)Math.Round((v - Min) / (double)Step) * Step;
+            v = Math.Clamp(v, Min, Max);
+        }
+        if (v == Value) return;
+        Value = v;
+        await ValueChanged.InvokeAsync(v);
+    }
+}

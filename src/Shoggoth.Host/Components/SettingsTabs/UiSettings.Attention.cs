@@ -48,6 +48,17 @@ public partial class UiSettings
     // и attention.js, и этот чекбокс).
     private int _notificationsMax = 10;
     private string _notificationsPosition = "top";
+    // Адаптивный троттлинг живого стрима (мс): диапазон [Min, Max] для ноды
+    // (/workspace) и чата (/agents/{id}/chat). AgentStream плавает интервалом
+    // реpaint'а внутри диапазона по времени рендера (EMA): быстрый рендер → Min,
+    // тяжёлый → Max. Жёсткий clamp [ThrottleHardMin, ThrottleHardMax] — safety-
+    // границы (юзер не выставит дикие значения). Хранятся в UiPrefs.
+    private int _nodeStreamThrottleMin = 200;
+    private int _nodeStreamThrottleMax = 600;
+    private int _chatStreamThrottleMin = 100;
+    private int _chatStreamThrottleMax = 400;
+    private const int ThrottleHardMin = 100;
+    private const int ThrottleHardMax = 1000;
     private bool _attentionSounds = true;
     private const string AttentionMuteKey = "shoggoth.attention-mute-v1";
     // ── Внимание (USER_ATTENTION волны 1–3) ──────────────────────────────

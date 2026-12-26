@@ -105,7 +105,6 @@ public partial class AgentChat
     public void Dispose()
     {
         Hub.Changed -= OnChanged;
-        Hub.StreamChanged -= OnStreamChanged;
         Slots.EnabledChanged -= OnEnabledChanged;
         _selfRef?.Dispose();
 

@@ -535,6 +535,15 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
     --ws-bg-vignette: rgba(70, 90, 120, 0.14);
 }
 
+/* Регистр кастомных свойств фона: inherits:false. Зум/панорама (workspace.js)
+   меняет --ws-bg-ox/oy/size на .ws-canvas; ноды — потомки канвы, а кастомные
+   свойства по умолчанию НАСЛЕДУЮТСЯ — каждый тик зума инвалидировал бы стили
+   всех нод. Зарегистрированные с inherits:false не протекают в ноды: зум дёргает
+   только background самой канвы. */
+@property --ws-bg-ox   { syntax: "*"; inherits: false; }
+@property --ws-bg-oy   { syntax: "*"; inherits: false; }
+@property --ws-bg-size { syntax: "*"; inherits: false; }
+
 /* Точки — классический паттерн (бывший дефолт .ws-canvas). */
 .ws-canvas[data-ws-bg="dots"] {
     background-image: radial-gradient(circle, var(--border) 1px, transparent 1px);
@@ -778,6 +787,9 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
 .bg-option-row input[type="range"] { width: 220px; accent-color: var(--accent); }
 
 .ws-node-body {
+    /* Контекст позиционирования для observeHistory: root.offsetTop .chat-history
+       внутри него меряется относительно этого (волна D — оконная история). */
+    position: relative;
     padding: 8px 10px;
     flex: 1;
     min-height: 0;
@@ -785,20 +797,6 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
     display: flex;
     flex-direction: column;
     gap: 6px;
-}
-
-/* Кнопка «↑ показать старше» над хвостом лога ноды: на всю ширину, сдержанная.
-   Хвост рендерится укороченно (MaxMessages) — DOM лога пропорционален числу
-   сообщений, это усилитель тормозов; старое грузится по требованию. */
-.ws-load-older {
-    align-self: stretch;
-    margin: 2px 0;
-    font-size: 12px;
-    color: var(--muted);
-}
-
-.ws-load-older:hover {
-    color: var(--text);
 }
 
 /* Обёртка лога ноды: контейнер позиционирования для замка скролла (🔒/🔓) —
@@ -2694,6 +2692,18 @@ body.rail-reordering { cursor: grabbing; user-select: none; }
 @keyframes board-abyss-pulse {
     0%, 100% { opacity: 0.72; }
     50% { opacity: 1; }
+}
+
+/* data-still (ставит board.js): доска вне экрана или движения выключены —
+   гасим CSS-анимации (пульс Бездны, пузырьки, каустика) и дрейф-переходы.
+   Композитор не тратит кадры на невидимое; при выключенных движениях горошины
+   действительно стоят (смена статуса их не дрейфует). */
+.board-aquarium[data-still] .board-vessel::after,
+.board-aquarium[data-still] .board-bubble,
+.board-aquarium[data-still] .board-pea,
+.board-aquarium[data-still] .pea-Review::after {
+    animation: none;
+    transition: none;
 }
 
 /* prefers-reduced-motion (паритет с остальной канвой): каустика, пульс

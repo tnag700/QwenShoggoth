@@ -30,6 +30,13 @@
     [Parameter, EditorRequired] public AgentSession Session { get; set; } = default!;
     [Parameter] public bool Hidden { get; set; }
     [Parameter] public EventCallback Close { get; set; }
+
+    /// <summary>Переход к сообщению через ChatHistory (центрирует окно на цели +
+    /// подсветка). Нужен из-за оконной истории (волна D): flashMessage по id не
+    /// найдёт сообщение вне текущего ~20-сообщенческого окна. Без колбэка —
+    /// прежний путь (документ-поиск по id).</summary>
+    [Parameter] public Action<int>? JumpToMessage { get; set; }
+
     [Inject] private IJSRuntime JS { get; set; } = default!;
     private IReadOnlyList<RepeatReport.Run> runs = [];
     private bool stale;
@@ -45,6 +52,12 @@
     private async Task Jump(RepeatReport.Run run)
     {
         stale = !run.IsCurrent(Session.ConversationSnapshot());
-        if (!stale) await JS.InvokeVoidAsync("flashMessage", $"msg-{run.First}");
+        if (stale) return;
+        if (JumpToMessage is { } jump)
+        {
+            jump(run.First);
+            return;
+        }
+        await JS.InvokeVoidAsync("flashMessage", $"msg-{run.First}");
     }
 }

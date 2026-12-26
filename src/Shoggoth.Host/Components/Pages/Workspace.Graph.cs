@@ -63,29 +63,10 @@ public partial class Workspace
                 Kind = WorkspaceNodeKind.Agent,
                 State = agent.State.ToString(),
                 Session = session,
-                LiveTail = Hub.GetStream(agent.Id),
-                CurrentTool = Hub.GetCurrentTool(agent.Id),
                 IsHumanCreated = agent.SpawnedBy is null && agent.Id.Value != directorIdValue,
                 Locked = agent.Locked,
                 FlowIn = WorkspaceFlow.FlowInFor(links, agent.Id.Value),
             };
-
-            var conversation = session.ConversationSnapshot();
-            // Хвост = MaxMessages + то, что юзер подгрузил кнопкой «показать
-            // старше» (LoadedOlder). Старое НЕ рендерится по умолчанию — DOM
-            // лога пропорционален числу сообщений, а это главный усилитель
-            // тормозов (см. MaxMessages в Workspace.razor.cs).
-            var extra = _uis.TryGetValue(agent.Id.Value, out var uiState) ? uiState.LoadedOlder : 0;
-            var cap = MaxMessages + extra;
-            if (conversation.Count > cap)
-            {
-                model.Truncated = true;
-                model.Messages = conversation.TakeLast(cap).ToList();
-            }
-            else
-            {
-                model.Messages = conversation.ToList();
-            }
 
             nodes.Add(model);
         }

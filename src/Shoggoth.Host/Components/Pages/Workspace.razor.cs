@@ -59,32 +59,6 @@ public partial class Workspace
     // KanbanV2 (опционален в контейнере — на всякий случай nullable).
     private V2KanbanService? Board => Proj.KanbanV2;
 
-    /// <summary>
-    /// Сколько последних сообщений рендерить в ноде. Хвост истории — это
-    /// страховка от длинных историй И производительность: каждый узел лога —
-    /// это DOM, а пересчёт стиля/лейаута/покраски пропорционален их числу
-    /// (профайлер 2026-12-25: 5500 узлов = тормоза при стриме+драге, 1600 —
-    /// плавно). Старое грузится по требованию кнопкой «показать старше»
-    /// (LoadOlder), а не рендерится целиком.
-    /// </summary>
-    private const int MaxMessages = 40;
-
-    /// <summary>Сколько старых сообщений добавляет одна кнопка «показать старше».</summary>
-    private const int LoadOlderStep = 40;
-
-    /// <summary>
-    /// Подгрузить ещё <see cref="LoadOlderStep"/> старых сообщений в лог ноды
-    /// (кнопка «↑ показать старше» в шапке хвоста). LoadedOlder живёт в
-    /// WorkspaceNodeUi — переживает Rebuild() на каждый hub-тик.
-    /// </summary>
-    private void LoadOlder(string agentId)
-    {
-        var ui = Ui(agentId);
-        ui.LoadedOlder += LoadOlderStep;
-        Rebuild();
-        StateHasChanged();
-    }
-
     private readonly AgentNodeStore NodeStore = new();
 
     /// <summary>ChatComposer нод по id агента: page-level JSInvokable
@@ -146,8 +120,6 @@ public partial class Workspace
     private readonly HashSet<string> _hiddenAuxNodes = [];
 
     private List<WorkspaceNodeModel> Nodes = [];
-    private CanvasRefresh? _streamRefresh;
-    private ProjectContainer? _streamProject;
     private bool _disposed;
 
     /// <summary>Хаб браузеров (BROWSER.md волна 3): null — фича выключена.</summary>
@@ -193,6 +165,14 @@ public partial class Workspace
     private bool ShowTaskChip = true;
 
     /// <summary>
+    /// Адаптивный троттлинг стрима ноды (/workspace) (UiPrefs.NodeStreamThrottle*,
+    /// волна «троттлинг-диапазон»): AgentStream плавает интервалом реpaint'а внутри
+    /// диапазона по времени рендера (EMA). Передаётся в AgentNode → AgentStream.
+    /// </summary>
+    private int NodeStreamThrottleMin = 200;
+    private int NodeStreamThrottleMax = 600;
+
+    /// <summary>
     /// Эстетика ноды-доски (UiPrefs.BoardStyle, KANBAN_VISIBILITY волна 5):
     /// classic / aquarium / spores / abyss. Передаётся в BoardNode (класс стиля
     /// на аквариуме + data-атрибут для board.js). Дефолт classic.
@@ -209,7 +189,6 @@ public partial class Workspace
     {
         _browserHub = Services.GetService<IBrowserHub>();
         Hub.Changed += OnChanged;
-        Hub.CanvasChanged += OnStreamChanged;
         Slots.EnabledChanged += OnEnabledChanged;
         Rebuild();
     }
@@ -267,6 +246,8 @@ public partial class Workspace
                 HideWorkspaceTools = prefs.HideToolMessages; // вынос hide-tools и в workspace
                 InlineToolResults = prefs.InlineToolResults; // CHAT_VISUALS волна 2
                 ShowTaskChip = prefs.ShowTaskChip; // KANBAN_VISIBILITY волна 1
+                NodeStreamThrottleMin = prefs.NodeStreamThrottleMin; // троттлинг-диапазон
+                NodeStreamThrottleMax = prefs.NodeStreamThrottleMax;
                 _boardStyle = prefs.BoardStyle is "aquarium" or "spores" or "abyss"
                     ? prefs.BoardStyle
                     : "classic"; // KANBAN_VISIBILITY волна 5
@@ -339,31 +320,6 @@ public partial class Workspace
         StateHasChanged();
     });
 
-    private void OnStreamChanged(ProjectContainer project)
-    {
-        if (_disposed || Projects.Active != project) return;
-        _ = InvokeAsync(() =>
-        {
-            if (_disposed || Projects.Active != project) return;
-            if (_streamProject != project)
-            {
-                _streamRefresh?.Dispose();
-                _streamProject = project;
-                _streamRefresh = new CanvasRefresh(TimeSpan.FromMilliseconds(250), () =>
-                {
-                    if (_disposed) return;
-                    _ = InvokeAsync(() =>
-                    {
-                        if (_disposed || Projects.Active != project || _streamProject != project) return;
-                        Rebuild();
-                        StateHasChanged();
-                    });
-                });
-            }
-            _streamRefresh?.Request();
-        });
-    }
-
     [JSInvokable]
     public void OnUploadedFileForAgent(
         string agentId,
@@ -397,10 +353,8 @@ public partial class Workspace
     public void Dispose()
     {
         _disposed = true;
-        _streamRefresh?.Dispose();
         _selfRef?.Dispose();
         Hub.Changed -= OnChanged;
-        Hub.CanvasChanged -= OnStreamChanged;
         Slots.EnabledChanged -= OnEnabledChanged;
     }
 }

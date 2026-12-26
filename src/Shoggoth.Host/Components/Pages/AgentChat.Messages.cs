@@ -40,43 +40,13 @@ public partial class AgentChat
 
     private void OnEditContentInput(ChangeEventArgs e) => editContent = e.Value?.ToString() ?? "";
 
-    // — CHAT_STYLE_EDGES (волна 3): цвет и подпись пузыря живого стрима —
+    // — CHAT_STYLE_EDGES (волна 3): цвет пузыря живого стрима —
 
     /// <summary>Цвет рамки живого пузыря = цвет профиля (санитизированный).</summary>
     private string? LiveAccentStyle =>
         ChatStyle.SanitizeColor(session?.Profile.Color) is { } color
             ? $"border-left-color:{color};"
             : null;
-
-    /// <summary>
-    /// Подпись живого стрима: профиль + слот/модель текущего хода
-    /// (LastServerId — реально использованный endpoint; модель — из
-    /// конфигурации серверов; в самом сообщении их ещё нет — оно генерируется).
-    /// </summary>
-    private string? LiveSignature
-    {
-        get
-        {
-            if (session?.LastServerId is not { } serverId)
-            {
-                return null;
-            }
-
-            var model = Slots.Endpoints.FirstOrDefault(e => e.Id == serverId)?.Model;
-            return ChatStyle.AssistantSignature(session.Agent.ProfileId, model, serverId);
-        }
-    }
-
-    /// <summary>
-    /// Таймер живого тулза (TOOL_VISIBILITY волна 3): секунды от старта.
-    /// Обновляется на перерисовках стрима (StreamChanged ~100 мс) — для
-    /// молчаливых тулз тикает по другим событиям хода.
-    /// </summary>
-    private static string FormatElapsed(DateTimeOffset startedAt)
-    {
-        var seconds = (DateTimeOffset.UtcNow - startedAt).TotalSeconds;
-        return $"{Math.Max(0, seconds):0.0}s";
-    }
 
     private void SaveEdit()
     {
@@ -194,16 +164,6 @@ public partial class AgentChat
     private void OnChanged() => _ = InvokeAsync(RefreshAsync);
     private void OnEnabledChanged() => InvokeAsync(StateHasChanged);
 
-    private void OnStreamChanged(AgentId agentId)
-    {
-        if (session is null || session.Agent.Id != agentId)
-        {
-            return;
-        }
-
-        _ = InvokeAsync(RepaintAsync);
-    }
-
     /// <summary>
     /// D-20 (волна 4): один InvokeAsync на событие + наблюдаемые исключения —
     /// поздний пришедший после Dispose рендер не должен становиться unobserved
@@ -240,25 +200,6 @@ public partial class AgentChat
 
             // CHAT_VISUALS волна 1: автоскролл ушёл на клиент (chatPin в
             // scroll.js) — сервер больше не двигает чат на Hub-событиях.
-            StateHasChanged();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Компонент уже disposed — событие пришло поздно (гонка с Dispose).
-        }
-        finally
-        {
-            NoteRender(profiler);
-        }
-    }
-
-    private async Task RepaintAsync()
-    {
-        var profiler = System.Diagnostics.Stopwatch.StartNew();
-        try
-        {
-            // Тики стрима чат не двигают: перемещение вниз — только на новое
-            // сообщение (RefreshAsync) или по действию пользователя (отправка).
             StateHasChanged();
         }
         catch (ObjectDisposedException)

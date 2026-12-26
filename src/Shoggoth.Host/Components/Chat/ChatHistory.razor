@@ -1,0 +1,148 @@
+@implements IAsyncDisposable
+@using Shoggoth.Core.Chat
+@inject IJSRuntime JS
+
+@* Оконная виртуализация истории чата (волна D): монтируется не вся история, а
+   ~Limit сообщений вокруг видимого окна — DOM лога пропорционален окну, а не
+   длине разговора (раньше капился жёстко через MaxMessages + кнопка «Показать
+   старше»; теперь старые подгружаются скроллом вверх через окно). Позиция
+   держится якорем: id первой видимой строки + её реальный offset (scroll.js
+   observeHistory удерживает строку при смене окна). Фильтр «без инструментов»
+   применяется ДО выбора окна — окно считает видимые сообщения, а не сырые.
+   Общий для ноды /workspace и отдельного чата /agents/{id}/chat. *@
+<div @ref="_root" class="chat-history" data-start="@_start" data-count="@_messages.Count"
+     data-tail="@(_messages.Count > 0 ? _messages[_messages.Count - 1].Id : (int?)null)"
+     style="padding-top:@(_start * Estimate)px; padding-bottom:@(Math.Max(0, _messages.Count - _start - Limit) * Estimate)px">
+    <CascadingValue Value="this" IsFixed="true">
+        @* Индексный срез окна: Skip/Take (LINQ) проталкивали бы итератор по всем
+           _start элементам на КАЖДЫЙ рендер — это O(длина разговора), что противоречит
+           смыслу окна (DOM и работа — пропорциональны окну, а не истории). *@
+        @for (var i = _start; i < Math.Min(_start + Limit, _messages.Count); i++)
+        {
+            var message = _messages[i];
+            <div @key="message.Id" data-message="@message.Id">
+                @ChildContent(message)
+            </div>
+        }
+    </CascadingValue>
+</div>
+
+@code {
+    // Оценка нужна только для полосы прокрутки вне окна. Внутри окна
+    // scroll.js удерживает видимую строку по её реальному смещению.
+    private const int Limit = 20;
+    private const int Estimate = 96;
+
+    [Parameter, EditorRequired] public IReadOnlyList<ChatMessage> Conversation { get; set; } = [];
+    [Parameter, EditorRequired] public RenderFragment<ChatMessage> ChildContent { get; set; } = default!;
+    [Parameter] public bool HideTools { get; set; }
+    [Parameter] public bool InlineTools { get; set; }
+    [Parameter] public int? EditingId { get; set; }
+    /// <summary>Цель диагностики (её assistant-ответ не скрываем в режиме «без
+    /// инструментов»); при смене — окно центрируется на цели.</summary>
+    [Parameter] public int? TargetId { get; set; }
+    [Parameter] public int? AssistantId { get; set; }
+
+    private IReadOnlyList<ChatMessage> _messages = [];
+    private int _start;
+    private int? _firstId;
+    private int? _target;
+    private int? _flash;
+    private ElementReference _root;
+    private DotNetObjectReference<ChatHistory>? _self;
+    private IJSObjectReference? _scroll;
+    private int Tail => Math.Max(0, _messages.Count - Limit);
+
+    /// <summary>Виден ли message после фильтра «без инструментов» / инлайн-результатов.
+    /// Цель диагностики и её assistant-ответ — всегда видимы.</summary>
+    private bool Visible(ChatMessage message)
+    {
+        if (message.Id == TargetId || message.Id == AssistantId) return true;
+        if (InlineTools && message.Role == ChatRole.Tool) return false;
+        return !MessageView.IsHiddenInToolMode(message, HideTools, message.Id == EditingId);
+    }
+
+    protected override void OnParametersSet()
+    {
+        _messages = HideTools || InlineTools ? Conversation.Where(Visible).ToArray() : Conversation;
+        if (TargetId is int target && _target != TargetId) Center(target);
+        else if (_firstId is int id && (_start >= _messages.Count || _messages[_start].Id != id))
+            SetWindow(IndexOf(id));
+        else if (_firstId is not null) SetWindow(_start);
+        else _start = Tail;
+        _target = TargetId;
+    }
+
+    private int IndexOf(int id)
+    {
+        for (var i = 0; i < _messages.Count; i++)
+            if (_messages[i].Id == id) return i;
+        return -1;
+    }
+
+    private void Center(int id)
+    {
+        var index = IndexOf(id);
+        SetWindow(index < 0 ? Tail : Math.Max(0, index - Limit / 2));
+    }
+
+    private void SetWindow(int start)
+    {
+        _start = start < 0 ? Tail : Math.Min(start, Tail);
+        _firstId = _start < Tail ? _messages[_start].Id : null;
+    }
+
+    /// <summary>scroll.js двигает окно при прокрутке (оба направления).</summary>
+    [JSInvokable]
+    public void ShowWindow(int start)
+    {
+        SetWindow(start);
+        StateHasChanged();
+    }
+
+    /// <summary>Скролл к сообщению + подсветка (cross-link вызов↔результат):
+    /// центрируем окно на цели и просим flashMessage (instant — плавный переход
+    /// через пустой промежуток запросил бы другое окно раньше цели).</summary>
+    public void Flash(int id)
+    {
+        Center(id);
+        _flash = id;
+        StateHasChanged();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        try
+        {
+            if (firstRender)
+            {
+                _self = DotNetObjectReference.Create(this);
+                _scroll = await JS.InvokeAsync<IJSObjectReference>("observeHistory", _root, _self, Estimate);
+                if (_self is null) await DisposeAsync();
+            }
+            if (_flash is int id)
+            {
+                _flash = null;
+                await JS.InvokeVoidAsync("flashMessage", $"msg-{id}", _root);
+            }
+        }
+        catch (JSException)
+        {
+            // Устаревший JS / сбой интеропа: оконная история молча выключается,
+            // цирклет жив.
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _self?.Dispose();
+        _self = null;
+        if (_scroll is null) return;
+        try
+        {
+            await _scroll.InvokeVoidAsync("disconnect");
+            await _scroll.DisposeAsync();
+        }
+        catch (JSDisconnectedException) { }
+    }
+}

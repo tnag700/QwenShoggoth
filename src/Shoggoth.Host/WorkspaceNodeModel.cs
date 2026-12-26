@@ -1,5 +1,4 @@
 using Shoggoth.Core.Agents;
-using Shoggoth.Core.Chat;
 using Shoggoth.Core.Compaction;
 using Shoggoth.Core.Runtime;
 
@@ -21,12 +20,6 @@ public sealed class WorkspaceNodeModel
     public WorkspaceNodeKind Kind { get; init; }
     public string State { get; init; } = "";
     public AgentSession? Session { get; init; }
-    public List<ChatMessage> Messages { get; set; } = [];
-    public bool Truncated { get; set; }
-    public (string Content, string Reasoning)? LiveTail { get; set; }
-
-    /// <summary>Живой тулз ноды (TOOL_VISIBILITY волна 3): имя, аргументы, вывод, старт.</summary>
-    public LiveTool? CurrentTool { get; set; }
     public double AutoX { get; set; }
     public double AutoY { get; set; }
 
@@ -88,9 +81,6 @@ public sealed class WorkspaceNodeUi
     public bool PromptOpen;
     public string StatusText = "";
     public int Uploads; // #101: идущие загрузки вложений — >0 блокирует отправку
-    /// <summary>Сколько старых сообщений дополнительно подгружено в лог ноды
-    /// кнопкой «показать старше» (к MaxMessages). Переживает Rebuild().</summary>
-    public int LoadedOlder;
     public int? EditMessageId;
     public string EditContent = "";
     public string EditReasoning = "";

@@ -53,6 +53,106 @@ window.scrollToBottom = function (id) {
     requestAnimationFrame(() => requestAnimationFrame(tick));
 };
 
+// Рабочая область может быть масштабирована. offsetTop/offsetHeight и
+// scrollTop измеряются в одних и тех же CSS-пикселях до transform.
+window.observeHistory = function (root, owner, estimate) {
+    if (!root?.isConnected) return { disconnect() {} };
+    const log = root.parentElement;
+    // Оболочка чата остаётся на канве при размонтировании строк.
+    const saved = log.historyPosition;
+    let pending = false;
+    let anchor = null;
+    let frame = 0;
+    const atBottom = () => log.scrollHeight - log.clientHeight - log.scrollTop <= 24;
+
+    function update() {
+        frame = 0;
+        if (!root.isConnected || !root.children.length || !log.clientHeight) return;
+        const rows = [...root.children];
+        const start = Number(root.dataset.start);
+        const tail = Number(root.dataset.count) - rows.length;
+        const top = log.scrollTop - root.offsetTop;
+        const bottom = top + log.clientHeight;
+        const first = rows.find(row => row.offsetTop + row.offsetHeight > top);
+        const last = rows.at(-1);
+        anchor = first && first.offsetTop < bottom
+            ? { row: first, offset: first.offsetTop - log.scrollTop } : null;
+        if (pending) return;
+        log.historyPosition = atBottom() ? null : { start, top: log.scrollTop };
+
+        let next = start;
+        if (atBottom()) next = tail;
+        else if (bottom <= rows[0].offsetTop) next = Math.floor(top / estimate) - 5;
+        else if (top >= last.offsetTop + last.offsetHeight && start < tail)
+            next = start + rows.length + Math.floor((top - last.offsetTop - last.offsetHeight) / estimate) - 5;
+        else {
+            // Сдвиг только при наличии запаса с другой стороны. На высоком
+            // экране обе границы могут попасть в кадр одновременно.
+            const above = rows.filter(row => row.offsetTop + row.offsetHeight <= top).length;
+            const below = rows.filter(row => row.offsetTop >= bottom).length;
+            if (above <= 2 && start > 0 && below > 2) next -= Math.min(8, below - 2);
+            else if (below <= 2 && start < tail && above > 2) next += Math.min(8, above - 2);
+        }
+        next = Math.min(tail, Math.max(0, next));
+        if (next === start) return;
+        requestWindow(next);
+    }
+
+    function requestWindow(next) {
+        pending = true;
+        owner.invokeMethodAsync('ShowWindow', next)
+            .catch(error => { if (root.isConnected) console.warn(error); })
+            .finally(() => { pending = false; });
+    }
+
+    function schedule() {
+        if (!frame) frame = requestAnimationFrame(update);
+    }
+
+    const observer = new MutationObserver(changes => {
+        const pin = window.chatPin._states.get(log.id);
+        const followed = pin?.follow && pin.stick;
+        const tailChange = changes.find(change => change.attributeName === 'data-tail');
+        if (tailChange && pin && !followed) {
+            // Дельта data-tail = число сообщений, дописанных в конец (id
+            // последовательны, MessageIdState.Next++). Раньше (до окон) счёт
+            // шёл по каждому добавленному .chat-message — пачка из N сообщений
+            // давала N; инкремент на запись давал бы 1 и занижал пилюлю.
+            // oldValue === null — атрибут появился впервые (история из пустой
+            // стала непустой): дельта неизвестна, считаем 1 (низкая оценка).
+            const delta = tailChange.oldValue === null
+                ? 1
+                : Number(root.dataset.tail) - Number(tailChange.oldValue);
+            if (delta > 0) {
+                pin.unread += delta;
+                window.chatPin._renderPill(pin);
+            }
+        }
+        if (followed) log.scrollTop = log.scrollHeight;
+        else if (anchor && root.contains(anchor.row))
+            log.scrollTop = anchor.row.offsetTop - anchor.offset;
+        log.historyPosition = atBottom() ? null : { start: Number(root.dataset.start), top: log.scrollTop };
+        schedule();
+    });
+    observer.observe(root, { attributes: true, attributeOldValue: true, attributeFilter: ['data-start', 'data-tail'] });
+    log.addEventListener('scroll', schedule, { passive: true });
+    if (log.classList.contains('ws-node-body')) {
+        log.scrollTop = saved?.top ?? log.scrollHeight;
+        if (saved && saved.start !== Number(root.dataset.start)) {
+            const pin = window.chatPin._states.get(log.id);
+            if (pin) window.chatPin._onScroll(pin);
+            requestWindow(saved.start);
+        }
+    }
+    return {
+        disconnect() {
+            observer.disconnect();
+            log.removeEventListener('scroll', schedule);
+            cancelAnimationFrame(frame);
+        }
+    };
+};
+
 // ── CHAT_VISUALS волна 1: pin-скролл (замок 🔒/🔓) ───────────────────────────
 //
 // Скролл живёт на клиенте: сервер сообщает только состояние замка (follow),
@@ -139,7 +239,7 @@ window.chatPin = {
         let added = 0;
         for (const m of muts) {
             for (const node of m.addedNodes) {
-                if (node.nodeType !== 1) continue;
+                if (node.nodeType !== 1 || node.closest('.chat-history')) continue;
                 if (node.classList?.contains('chat-message')) added++;
                 else added += node.querySelectorAll?.('.chat-message')?.length ?? 0;
             }
@@ -329,10 +429,13 @@ window.copyToClipboard = function (text) {
 
 // Скролл к сообщению + короткая подсветка («↑ вызов» / «↓ результат»).
 // Повторный клик перезапускает анимацию (remove + reflow + add).
-window.flashMessage = function (id) {
-    const el = document.getElementById(id);
+window.flashMessage = function (id, root) {
+    const el = root ? root.querySelector("#" + id) : document.getElementById(id);
     if (!el) return;
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    // Плавный переход через пустой промежуток запросил бы другое окно
+    // раньше, чем мы достигнем цели.
+    const virtual = el.closest('.chat-history');
+    el.scrollIntoView({ behavior: virtual ? 'instant' : 'smooth', block: 'center' });
     el.classList.remove('flash');
     void el.offsetWidth;
     el.classList.add('flash');
@@ -722,23 +825,4 @@ window.clearScrollPosition = function (elementId) {
     } catch (e) {
         // Игнорируем.
     }
-};
-
-// ── Сохранение позиции при подгрузке старых сообщений сверху ─────────────────
-// Кнопка «↑ показать старше» в логе ноды вставляет сообщения СВЕРХУ текущего
-// вида. Без компенсации браузер держит scrollTop прежним — и вид «прыгает» на
-// свежие сообщения. Снимаем scrollTop/scrollHeight ДО перерисовки
-// (captureScrollPos), после — докручиваем на разницу высот
-// (restoreScrollAfterPrepend): вставленная высота = scrollHeight − height.
-window.captureScrollPos = function (elementId) {
-    const el = document.getElementById(elementId);
-    if (!el) return null;
-    return { top: el.scrollTop, height: el.scrollHeight };
-};
-
-window.restoreScrollAfterPrepend = function (elementId, top, height) {
-    const el = document.getElementById(elementId);
-    if (!el) return;
-    const delta = el.scrollHeight - height;
-    if (delta > 0) el.scrollTop = top + delta;
 };

@@ -233,6 +233,30 @@
             <input type="checkbox" checked="@_squirmEco" @onchange="OnSquirmEcoChanged" />
             Экономный режим щупалец (~30 fps)
         </label>
+        <p class="muted" style="margin-top:14px">
+            Адаптивный троттлинг живого стрима (печатающийся ответ): AgentStream
+            меряет время реpaint'а и плавает интервалом обновления внутри заданного
+            вами диапазона — быстрый рендер → чаще, тяжёлый → реже. Диапазон зажат
+            в [100, 1000] мс; min — самая частая обновляемость, max — самая редкая.
+        </p>
+        <div class="bg-option-row">
+            <span>Стрим ноды (/workspace):</span>
+            <BoundedSlider @bind-Value="_nodeStreamThrottleMin" Min="100" Max="1000" Step="10"
+                           Label="min" Unit="ms" @bind-Value:after="OnThrottleRangeChanged"
+                           Tooltip="Минимальный интервал обновления (самая частая обновляемость)" />
+            <BoundedSlider @bind-Value="_nodeStreamThrottleMax" Min="100" Max="1000" Step="10"
+                           Label="max" Unit="ms" @bind-Value:after="OnThrottleRangeChanged"
+                           Tooltip="Максимальный интервал обновления (самая редкая)" />
+        </div>
+        <div class="bg-option-row">
+            <span>Стрим чата (/agents/…/chat):</span>
+            <BoundedSlider @bind-Value="_chatStreamThrottleMin" Min="100" Max="1000" Step="10"
+                           Label="min" Unit="ms" @bind-Value:after="OnThrottleRangeChanged"
+                           Tooltip="Минимальный интервал обновления (самая частая обновляемость)" />
+            <BoundedSlider @bind-Value="_chatStreamThrottleMax" Min="100" Max="1000" Step="10"
+                           Label="max" Unit="ms" @bind-Value:after="OnThrottleRangeChanged"
+                           Tooltip="Максимальный интервал обновления (самая редкая)" />
+        </div>
     </div>
     <div class="panel">
         <h2>Анимации</h2>
@@ -261,7 +285,7 @@
             <label title="Размер стикера над нодой в /workspace (px). Стикер появляется, когда агент закончил или спрашивает; клик — открыть чат.">
                 Размер стикера
                 <input type="range" min="24" max="160" step="2"
-                       @bind="_attentionStickerSize" @bind:after="PersistUiPrefs" />
+                       @bind="_attentionStickerSize" @bind:after="ScheduleUiPrefsPersist" />
             </label>
             <span class="muted">@_attentionStickerSize px</span>
         </div>
@@ -382,7 +406,7 @@
             <label title="Сколько последних уведомлений показывает панель. Серверный буфер держит больше (до 100) — панель это окно.">
                 Максимум отображаемых
                 <input type="range" min="3" max="50" step="1"
-                       @bind="_notificationsMax" @bind:after="PersistUiPrefs" />
+                       @bind="_notificationsMax" @bind:after="ScheduleUiPrefsPersist" />
             </label>
             <span class="muted">@_notificationsMax</span>
         </div>

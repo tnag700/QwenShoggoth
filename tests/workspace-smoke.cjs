@@ -39,20 +39,24 @@ fs.writeFileSync(path.join(configDir, 'toolbar.json'), JSON.stringify({widgets: 
   {surface: 'workspace-node', id: 'priorities', side: 'right', visible: true, order: 1},
 ]}))
 
-const host = spawn('dotnet', [dll, '--urls', 'http://127.0.0.1:0',
-  '--Shoggoth:RepoRoot', root, '--Shoggoth:DataDirectory', dataDir,
-  '--Shoggoth:ConfigDirectory', configDir,
-  '--Shoggoth:ServerUrl', 'http://127.0.0.1:1/v1'],
-  {cwd: path.dirname(dll), windowsHide: true, env: {...process.env, ASPNETCORE_ENVIRONMENT: 'Production'}})
+let host = startHost()
+function startHost() {
+  const child = spawn('dotnet', [dll, '--urls', 'http://127.0.0.1:0',
+    '--Shoggoth:RepoRoot', root, '--Shoggoth:DataDirectory', dataDir,
+    '--Shoggoth:ConfigDirectory', configDir,
+    '--Shoggoth:ServerUrl', 'http://127.0.0.1:1/v1'],
+    {cwd: path.dirname(dll), windowsHide: true, env: {...process.env, ASPNETCORE_ENVIRONMENT: 'Production'}})
+  child.stdout.on('data', chunk => {
+    origin ??= String(chunk).match(/Now listening on: (http:\/\/127\.0\.0\.1:\d+)/)?.[1]
+  })
+  return child
+}
 const chrome = spawn(chromePath, ['--no-first-run', '--disable-gpu', '--remote-debugging-port=0',
   '--user-data-dir=' + path.join(root, 'profile'), 'about:blank'], {windowsHide: true})
 
 let origin, port, socket, requestId = 0
 const waiting = new Map()
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
-host.stdout.on('data', chunk => {
-  origin ??= String(chunk).match(/Now listening on: (http:\/\/127\.0\.0\.1:\d+)/)?.[1]
-})
 chrome.stderr.on('data', chunk => {
   port ??= String(chunk).match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/)?.[1]
 })
@@ -233,6 +237,127 @@ async function check() {
       await send('Page.navigate', {url: origin + route})
       await until(() => run(`!!${field}`), 'composer after send F5')
       assert.equal(await run(`${field}.value`), '', 'Sent draft restored ' + route)
+    }
+  }
+
+  // Длинная история и одна карточка: окно истории (оба направления, якорь) и
+  // нода-доска (data-still, стили, тумблер анимаций). Хост перезапускается с
+  // записанными history.jsonl и карточкой — тесту нужны длинный разговор и
+  // доска, а через API быстро 60 сообщений неwrite.
+  await send('Page.navigate', {url: 'about:blank'})
+  const stopped = new Promise(resolve => host.once('exit', resolve))
+  host.kill()
+  await stopped
+  const lines = Array.from({length: 60}, (_, i) => JSON.stringify({
+    Id: i + 1, Role: i % 2 ? 'assistant' : 'user',
+    Content: 'Строка ' + i + ('\n\nЕщё абзац.').repeat(i % 5),
+    Timestamp: new Date().toISOString(), ToolCalls: []
+  }))
+  const file = path.join(dataDir, 'projects', 'default', 'agents', worker.id, 'history.jsonl')
+  fs.writeFileSync(file, lines.join('\n') + '\n')
+  const card = path.join(dataDir, 'projects', 'default', 'board-v2', 'cards', '1')
+  fs.mkdirSync(path.join(card, 'versions'), {recursive: true})
+  const created = new Date().toISOString()
+  fs.writeFileSync(path.join(card, 'card.json'), JSON.stringify({
+    Id: 1, Title: 'Smoke', CreatedAt: created, CreatedBy: 'human', Revision: 1,
+    ActiveDescription: 'v1.json', Status: 'review'
+  }))
+  fs.writeFileSync(path.join(card, 'versions', 'v1.json'), JSON.stringify({
+    Content: 'Smoke', CreatedAt: created, Source: 'original', Author: 'human'
+  }))
+  origin = null
+  host = startHost()
+  await until(() => origin, 'restart with history')
+  // После перезапуска порт другой — задаём настройки на новом origin до загрузки.
+  await send('Page.enable')
+  await send('Page.addScriptToEvaluateOnNewDocument', {source:
+    `localStorage.setItem('shoggoth.ui-prefs-v1', JSON.stringify({BoardStyle: 'abyss', IgnoreReducedMotion: true}))`})
+  for (const route of ['/workspace', '/agents/' + worker.id + '/chat']) {
+    await send('Page.navigate', {url: origin + route})
+    const canvas = route === '/workspace'
+    const node = `document.querySelector('.ws-node[data-agent-id="${worker.id}"]')`
+    if (canvas) {
+      await until(() => run("!!document.querySelector('.ws-world')?.style.transform"), 'canvas')
+      await run('workspace.fit()')
+    }
+    const log = canvas ? node + ".querySelector('.ws-node-body')" : "document.querySelector('.chat-log')"
+    await until(() => run(`${log}?.querySelectorAll('.chat-message').length === 20`), '20 messages ' + route)
+    // При подключении circuit Blazor заменяет элементы пререндера.
+    await until(() => run(`chatPin._states.get(${log}?.id)?.el === ${log} && ${log}.scrollTop > 0`), 'interactive log ' + route)
+    await delay(250) // Первая прокрутка до конца проходит в несколько rAF.
+    await run(`window.logEl = ${log}; window.historyEl = logEl.querySelector('.chat-history')`)
+    assert.equal(await run('historyEl.firstElementChild.dataset.message'), '41')
+    await run(`{
+      window.anchor = historyEl.children[1]
+      logEl.scrollTop = historyEl.firstElementChild.offsetTop + 40
+      window.offset = anchor.offsetTop - logEl.scrollTop
+    }`)
+    await until(() => run('Number(historyEl.dataset.start) < 40'), 'prepend ' + route)
+    assert.ok(await run('anchor.isConnected && Math.abs(anchor.offsetTop - logEl.scrollTop - offset) <= 1'), 'anchor ' + route)
+    await run('logEl.scrollTop = 0')
+    await until(() => run('historyEl.firstElementChild.dataset.message === "1"'), 'first message')
+    assert.equal(await run('historyEl.children.length'), 20)
+    assert.equal(await run("!!logEl.parentElement.querySelector('.chat-pin-pill')"), false)
+    await run('logEl.scrollTop = logEl.scrollHeight')
+    await until(() => run('historyEl.lastElementChild.dataset.message === "60"'), 'back to tail')
+    if (canvas) {
+      // Краткий уход за экран останавливает движение, но сохраняет DOM.
+      // Пульс Бездны — CSS-keyframes (compositor), а не инлайн-opacity.
+      await until(() => run("getComputedStyle(document.querySelector('.style-abyss .board-pea')).animationName.includes('board-abyss-pulse')"), 'abyss pulse')
+      await run(`window.pea = document.querySelector('.board-pea')
+        window.board = pea.closest('.ws-node-board')
+        window.boardLeft = board.style.left
+        board.style.left = '50000px'`)
+      await until(() => run("!!pea.closest('[data-still]')"), 'pause outside canvas')
+      await run('board.style.left = boardLeft')
+      await delay(550)
+      assert.ok(await run("pea.isConnected && !pea.closest('[data-still]')"), 'same card after short pan')
+      await run('workspace.setAnimEnabled(false)')
+      await until(() => run(`!pea.style.transform &&
+        getComputedStyle(pea, '::after').animationName === 'none'`), 'still board')
+      await run('workspace.setAnimEnabled(true)')
+      await until(() => run('!!pea.style.transform'), 'resume board')
+      // Меняем пресет на той же ссылке. Интервал записей в DOM — по часам кадра.
+      for (const style of ['spores', 'classic', 'aquarium']) {
+        await run(`{
+          const tank = pea.closest('.board-aquarium')
+          tank.classList.replace('style-' + tank.dataset.boardStyle, 'style-${style}')
+          tank.dataset.boardStyle = '${style}'
+          window.draws = []
+          let previous = pea.style.transform
+          window.watchPea = new MutationObserver(() => {
+            if (previous === pea.style.transform) return
+            previous = pea.style.transform
+            draws.push(document.timeline.currentTime)
+          })
+          watchPea.observe(pea, {attributeFilter: ['style']})
+        }`)
+        await until(() => run('draws.length >= 4'), style + ' movement')
+        await run('watchPea.disconnect()')
+        assert.ok(await run('draws.every((t, i) => !i || t - draws[i - 1] >= 63)'), style + ' draw interval')
+        assert.equal(await run('pea.style.opacity'), '')
+        if (style === 'spores') {
+          // Дыхание — transform scale. Морфинга border-radius НЕТ (paint-
+          // нагрузка на плотной доске) — радиус постоянен, инлайн не ставится.
+          assert.ok(await run("pea.style.transform.includes('scale(')"), 'spore breathing')
+          assert.equal(await run('pea.style.borderRadius'), '')
+          await run('workspace.setAnimEnabled(false)')
+          await until(() => run('!pea.style.transform'), 'still spores')
+          await run('workspace.setAnimEnabled(true)')
+          await until(() => run('!!pea.style.transform'), 'resume spores')
+        } else {
+          assert.equal(await run('pea.style.borderRadius'), '')
+          assert.ok(await run("!pea.style.transform.includes('scale(')"), style + ' without spore breathing')
+        }
+      }
+      assert.equal(await run('pea.pathname'), '/tasks/1')
+      await run('logEl.scrollTop = 0')
+      await until(() => run('historyEl.dataset.start === "0"'), 'first page before pan')
+      await run(`window.composer = ${node}.querySelector('textarea'); ${node}.style.left = '50000px'`)
+      await until(() => run('!historyEl.isConnected'), 'offscreen history released')
+      assert.ok(await run('composer.isConnected'), 'composer kept')
+      await run(`${node}.style.left = '0px'`)
+      await until(() => run("logEl.querySelector('.chat-history')?.dataset.start === '0'"), 'first page after pan')
     }
   }
 }

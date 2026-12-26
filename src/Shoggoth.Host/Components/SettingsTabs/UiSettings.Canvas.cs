@@ -210,7 +210,11 @@ public partial class UiSettings
     // юзер перестал двигать (300 мс); число в лейбле обновляется сразу (@bind).
     private System.Threading.Timer? _bgPersistTimer;
 
-    public void Dispose() => _bgPersistTimer?.Dispose();
+    public void Dispose()
+    {
+        _bgPersistTimer?.Dispose();
+        _uiPrefsPersistTimer?.Dispose();
+    }
 
     private void ScheduleBgPersist()
     {

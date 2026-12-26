@@ -22,7 +22,7 @@ else
     <div class="toolbar">
         <button class="btn" @onclick="() => OpenEditor(null)" title="Создать новую задачу">+ Новая задача</button>
         <label title="Показывать карточки с tombstone (удалены человеком)"><input type="checkbox" @bind="includeDeleted" @bind:after="() => StateHasChanged()" /> Показывать удалённые</label>
-        <button class="btn" @onclick="() => StateHasChanged()" title="Перечитать доску с диска">↻ Обновить</button>
+        <button class="btn" @onclick="() => { Board?.InvalidateCache(); StateHasChanged(); }" title="Перечитать доску с диска">↻ Обновить</button>
     </div>
 
     @if (damaged.Count > 0)
@@ -60,7 +60,7 @@ else
                     {
                         var isExpanded = expanded.ContainsKey(card.Id);
                         var attachCount = Board.ListAttachments(card.Id).Count;
-                        <div class="card @(isExpanded ? "card-expanded" : "")" draggable="true"
+                        <div @key="card.Id" class="card @(isExpanded ? "card-expanded" : "")" draggable="true"
                              @ondragstart="() => dragging = card"
                              @ondragend="EndDrag">
                             <div class="card-title">

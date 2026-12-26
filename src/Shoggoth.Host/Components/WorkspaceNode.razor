@@ -1,3 +1,5 @@
+@implements IAsyncDisposable
+@inject IJSRuntime JS
 @* Единая оболочка всех нод канвы «Пространство»: внешний блок с data-атрибутами,
    заголовок, тело и ручка ресайза. Единственный источник истины о структуре
    ноды — новый тип ноды не может «забыть» ручку растягивания или атрибуты,
@@ -9,7 +11,7 @@
    атрибут не рендерится (не-агентские ноды). Комментарий держим ВНЕ тега:
    Razor-комментарии внутри списка атрибутов не вырезаются и уезжают в DOM
    как литеральные атрибуты (инцидент 2026-12-17). *@
-<div class="@CssClass"
+<div @ref="_shell" class="@CssClass"
      data-agent-id="@NodeId"
      data-parent="@ParentId"
      data-flow-in="@FlowIn"
@@ -24,7 +26,14 @@
                     @onclick="() => OnClose.InvokeAsync()">✕</button>
         }
     </div>
-    @Body
+    @if (AgentBody is not null)
+    {
+        @AgentBody(_visible)
+    }
+    else if (_visible)
+    {
+        @Body
+    }
     @if (Resizable)
     {
         <div class="ws-resize" title="потянуть — изменить размер"></div>
@@ -96,4 +105,58 @@
 
     /// <summary>Тело ноды: всё под заголовком (чат, превью, панели, футер).</summary>
     [Parameter] public RenderFragment Body { get; set; } = builder => { };
+
+    /// <summary>
+    /// Тело агента-ноды с флагом видимости (волна C): AgentBody(_visible). У агента
+    /// композер и его очередь загрузок остаются смонтированными мимо этого флага
+    /// (драфты и in-flight uploads не теряются при выгрузке за экран), а тяжёлое
+    /// содержимое чата гасится внутри по visible. Оболочка (.ws-node) нужна раскладке
+    /// и рёбрам даже за экраном — поэтому unmount'ится только тело, не нода.
+    /// </summary>
+    [Parameter] public RenderFragment<bool>? AgentBody { get; set; }
+
+    private ElementReference _shell;
+    private DotNetObjectReference<WorkspaceNode>? _self;
+    private IJSObjectReference? _observer;
+    private bool _visible;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        _self = DotNetObjectReference.Create(this);
+        try
+        {
+            _observer = await JS.InvokeAsync<IJSObjectReference>("observeWorkspaceNode", _shell, _self);
+            if (_self is null) await DisposeAsync();
+        }
+        catch (JSException)
+        {
+            // Устаревший JS (рассинхрон кэша после пересборки) или сбой интеропа:
+            // виртуализация молча выключается (ноды всегда видимы), но цирклет не
+            // умирает от исключения интеропа.
+        }
+    }
+
+    /// <summary>Вызывается из observeWorkspaceNode (IntersectionObserver) при смене
+    /// видимости ноды в кадре. _self null — после Dispose (поздний колбэк).</summary>
+    [JSInvokable]
+    public void SetVisible(bool visible)
+    {
+        if (_self is null || _visible == visible) return;
+        _visible = visible;
+        StateHasChanged();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _self?.Dispose();
+        _self = null;
+        if (_observer is null) return;
+        try
+        {
+            await _observer.InvokeVoidAsync("disconnect");
+            await _observer.DisposeAsync();
+        }
+        catch (JSDisconnectedException) { }
+    }
 }
